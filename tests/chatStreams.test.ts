@@ -11,6 +11,7 @@ import {
   hydrateChatStreamSnapshot,
   loadActiveChatId,
   mergeLoadedMessages,
+  reconcileOptimisticUserMessage,
   resolveRestoredActiveChatId,
   saveActiveChatId,
   setChatStreamPlan,
@@ -388,5 +389,30 @@ describe('chatStreams per-chat state helpers', () => {
         value: prevStorage
       });
     }
+  });
+
+  test('reconciles optimistic pending user messages in-place and drops stale pending entries on reload', () => {
+    const existing = makeMessage('msg-1', 'chat-1', 'Earlier');
+    const pending: ChatMessage = {
+      ...makeMessage('pending-1', 'chat-1', 'Hello!'),
+      role: 'user',
+      pending: true
+    };
+    const confirmed: ChatMessage = {
+      ...makeMessage('msg-2', 'chat-1', 'Hello!'),
+      role: 'user'
+    };
+
+    const reconciled = reconcileOptimisticUserMessage([existing, pending], 'pending-1', confirmed);
+    expect(reconciled.map((m) => m.id)).toEqual(['msg-1', 'msg-2']);
+    expect(reconciled[1].pending).toBeUndefined();
+
+    // Deduplicates if confirmed message was already present
+    const deduped = reconcileOptimisticUserMessage([existing, pending, confirmed], 'pending-1', confirmed);
+    expect(deduped.map((m) => m.id)).toEqual(['msg-1', 'msg-2']);
+
+    // mergeLoadedMessages ignores client-side pending placeholders when DB messages arrive
+    const merged = mergeLoadedMessages([existing, confirmed], [existing, pending], 'chat-1');
+    expect(merged.map((m) => m.id)).toEqual(['msg-1', 'msg-2']);
   });
 });

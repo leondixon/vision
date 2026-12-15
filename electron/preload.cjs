@@ -24,5 +24,13 @@ contextBridge.exposeInMainWorld('clankers', {
     ipcRenderer.on('viewer-open-url', handler);
     return () => ipcRenderer.removeListener('viewer-open-url', handler);
   },
+  onMenuCommand: (callback) => {
+    const handler = (_event, cmd) => callback(cmd);
+    ipcRenderer.on('menu-command', handler);
+    return () => ipcRenderer.removeListener('menu-command', handler);
+  },
+  saveAttachment: (opts) => ipcRenderer.invoke('save-attachment', opts),
+  showItemInFolder: (filePath) => ipcRenderer.invoke('show-item-in-folder', filePath),
+  copyImageFromUrl: (url) => ipcRenderer.invoke('copy-image-from-url', url),
   platform: process.platform
 });

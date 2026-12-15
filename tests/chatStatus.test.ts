@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import {
   collectChatIdsNeedingInput,
+  deriveChatSessionDisplay,
   deriveChatSessionStatus,
   getAnimationDelayOffset,
   getChatSessionStatusMeta,
@@ -155,5 +156,41 @@ describe('getAnimationDelayOffset', () => {
       Array.from({ length: 24 }, (_, i) => getAnimationDelayOffset(`chat-id-${i}`))
     );
     expect(offsets.size).toBeGreaterThan(1);
+  });
+});
+
+describe('deriveChatSessionDisplay', () => {
+  test('reports reconnecting state honestly when disconnected', () => {
+    expect(
+      deriveChatSessionDisplay({ isStreaming: false, hasPendingInput: false, isDisconnected: true })
+    ).toEqual({
+      status: 'ready',
+      isUnread: false,
+      isDisconnected: true,
+      label: 'Reconnecting…',
+      ariaLabel: 'Status: reconnecting'
+    });
+  });
+
+  test('reports unread reply only when ready and connected', () => {
+    expect(
+      deriveChatSessionDisplay({ isStreaming: false, hasPendingInput: false, isUnread: true })
+    ).toEqual({
+      status: 'ready',
+      isUnread: true,
+      isDisconnected: false,
+      label: 'Unread reply',
+      ariaLabel: 'Status: ready, unread reply'
+    });
+
+    expect(
+      deriveChatSessionDisplay({ isStreaming: true, hasPendingInput: false, isUnread: true })
+    ).toEqual({
+      status: 'running',
+      isUnread: false,
+      isDisconnected: false,
+      label: 'Running…',
+      ariaLabel: 'Status: running'
+    });
   });
 });

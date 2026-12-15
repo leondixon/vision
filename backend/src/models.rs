@@ -254,6 +254,9 @@ pub struct UpdateChatReq {
     /// When true, create a new git worktree for this chat (using `branch` or the chat's current branch as base).
     #[serde(default)]
     pub use_worktree: bool,
+    /// When true on a worktree chat, explicitly leave the worktree and switch branches in the primary repo.
+    #[serde(default)]
+    pub leave_worktree: bool,
     /// Optional slug hint for the generated worktree directory & branch name.
     #[serde(default)]
     pub worktree_hint: Option<String>,
@@ -644,12 +647,18 @@ pub struct PermissionDecisionReq {
     pub option_id: Option<String>,
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GitDiffFile {
     pub path: String,
     pub status: String,
     pub additions: usize,
     pub deletions: usize,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

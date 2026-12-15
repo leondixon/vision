@@ -83,6 +83,8 @@ export interface ChatMessage {
   plan?: PlanEntry[];
   context_items: AttachedContextItem[];
   created_at: string;
+  /** True for client-side optimistic messages before backend confirmation. */
+  pending?: boolean;
 }
 
 export interface Project {
@@ -305,6 +307,7 @@ export interface GitDiffFile {
   status: string;
   additions: number;
   deletions: number;
+  truncated?: boolean;
 }
 
 export interface GitDiffResponse {
@@ -549,6 +552,14 @@ export interface PickedFileRef {
   isImage: boolean;
 }
 
+export type MenuCommand =
+  | 'new-chat'
+  | 'settings'
+  | 'search'
+  | 'toggle-sidebar'
+  | 'toggle-panel'
+  | 'stop-generation';
+
 declare global {
   interface Window {
     clankers?: {
@@ -561,6 +572,13 @@ declare global {
       uploadPickedFile?: (token: string) => Promise<Attachment>;
       pickDirectory: () => Promise<string | null>;
       copyText: (text: string) => Promise<void>;
+      onMenuCommand?: (callback: (command: MenuCommand) => void) => () => void;
+      saveAttachment?: (opts: {
+        url: string;
+        filename?: string;
+      }) => Promise<{ saved: boolean; path?: string; canceled?: boolean; error?: string }>;
+      showItemInFolder?: (filePath: string) => Promise<void>;
+      copyImageFromUrl?: (url: string) => Promise<{ copied: boolean; error?: string }>;
       platform: string;
     };
   }

@@ -569,6 +569,39 @@ async fn get_chat(State(state): State<AppState>, Path(id): Path<String>) -> Resp
     }
 }
 
+fn is_git_worktree_branch_conflict(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("already used by worktree") || lower.contains("already checked out")
+}
+
+async fn has_other_active_stream_on_repo(
+    state: &AppState,
+    current_chat_id: &str,
+    project_id: &str,
+) -> bool {
+    let active_ids: Vec<String> = {
+        let map = state.active_streams.lock().await;
+        map.keys()
+            .filter(|cid| cid.as_str() != current_chat_id)
+            .cloned()
+            .collect()
+    };
+    for other_id in active_ids {
+        if let Ok(Some(other_chat)) = state.db.get_chat(&other_id) {
+            let same_project = other_chat.project_id.as_deref() == Some(project_id);
+            let other_in_wt = other_chat
+                .worktree_path
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+            if same_project && !other_in_wt {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 async fn update_chat(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -592,19 +625,42 @@ async fn update_chat(
         .as_deref()
         .map(str::trim)
         .is_some_and(|s| !s.is_empty());
+    let wants_leave_worktree =
+        req.leave_worktree || matches!(req.worktree_path.as_deref().map(str::trim), Some(""));
 
     let existing_wt = existing_chat
         .worktree_path
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let project_changed = match req.project_id.as_deref().map(str::trim) {
+        Some("") => existing_chat.project_id.is_some(),
+        Some(pid) => existing_chat.project_id.as_deref() != Some(pid),
+        None => false,
+    };
+    let active_wt = if project_changed { None } else { existing_wt };
+
     let mut workspace_changed = match req.worktree_path.as_deref().map(str::trim) {
         Some("") => existing_wt.is_some(),
         Some(wt) => existing_wt != Some(wt),
         None => false,
     };
 
-    if wants_worktree || (requested_branch.is_some() && !has_explicit_wt) {
+    let is_branch_or_worktree_op = wants_worktree
+        || (wants_leave_worktree && active_wt.is_some())
+        || (requested_branch.is_some() && !has_explicit_wt);
+
+    if is_branch_or_worktree_op && state.active_streams.lock().await.contains_key(&id) {
+        return err_resp(
+            StatusCode::CONFLICT,
+            "Cannot switch branch while a response is streaming".into(),
+        );
+    }
+
+    if wants_worktree
+        || (req.leave_worktree && active_wt.is_some())
+        || (requested_branch.is_some() && !has_explicit_wt)
+    {
         let effective_project_id = match req.project_id.as_deref().map(str::trim) {
             Some("") => None,
             Some(pid) => Some(pid.to_string()),
@@ -664,9 +720,43 @@ async fn update_chat(
                 Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
             }
         } else if let Some(target_branch) = requested_branch {
-            let already_on_same_wt = existing_wt.is_some()
-                && existing_chat.branch.as_deref() == Some(target_branch.as_str());
-            if !already_on_same_wt {
+            if let Some(wt_str) = active_wt.filter(|_| !wants_leave_worktree) {
+                let already_on_same_wt =
+                    existing_chat.branch.as_deref() == Some(target_branch.as_str());
+                if !already_on_same_wt {
+                    let wt_path = PathBuf::from(wt_str);
+                    if !wt_path.is_dir() {
+                        return err_resp(
+                            StatusCode::CONFLICT,
+                            "Chat is in a worktree whose directory no longer exists; pass leave_worktree: true to switch branches in the primary repository".into(),
+                        );
+                    }
+                    match git_diff::checkout_git_branch(&wt_path, &target_branch).await {
+                        Ok(checked_out) => {
+                            req.branch = Some(checked_out);
+                            // Preserve the worktree path; do not silently eject into primary repo.
+                            req.worktree_path = None;
+                        }
+                        Err(e) => {
+                            if is_git_worktree_branch_conflict(&e) {
+                                return err_resp(
+                                    StatusCode::CONFLICT,
+                                    format!(
+                                        "Chat is in a worktree and branch '{target_branch}' is already checked out elsewhere; pass leave_worktree: true to leave the worktree ({e})"
+                                    ),
+                                );
+                            }
+                            return err_resp(StatusCode::BAD_REQUEST, e);
+                        }
+                    }
+                }
+            } else {
+                if has_other_active_stream_on_repo(&state, &id, &project_id).await {
+                    return err_resp(
+                        StatusCode::CONFLICT,
+                        "Cannot switch branch while a response is streaming in another chat on this repository".into(),
+                    );
+                }
                 match git_diff::checkout_git_branch(&repo_path, &target_branch).await {
                     Ok(checked_out) => {
                         req.branch = Some(checked_out);
@@ -677,17 +767,23 @@ async fn update_chat(
                             workspace_changed = true;
                         }
                     }
-                    Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+                    Err(e) => {
+                        let status = if is_git_worktree_branch_conflict(&e) {
+                            StatusCode::CONFLICT
+                        } else {
+                            StatusCode::BAD_REQUEST
+                        };
+                        return err_resp(status, e);
+                    }
                 }
             }
+        } else if req.leave_worktree && active_wt.is_some() {
+            req.worktree_path = Some(String::new());
+            req.branch = git_diff::current_git_branch(&repo_path).await;
+            workspace_changed = true;
         }
     }
 
-    let project_changed = match req.project_id.as_deref().map(str::trim) {
-        Some("") => existing_chat.project_id.is_some(),
-        Some(pid) => existing_chat.project_id.as_deref() != Some(pid),
-        None => false,
-    };
     let agent_changed = match req.agent_id.as_deref().map(str::trim) {
         Some(aid) if !aid.is_empty() => existing_chat.agent_id != aid,
         _ => false,

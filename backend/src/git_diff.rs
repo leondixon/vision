@@ -320,7 +320,7 @@ pub async fn capture_git_diff(workspace_dir: &Path) -> GitDiffResponse {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let status_out = run_git(workspace_dir, &["status", "--porcelain"])
+    let status_out = run_git(workspace_dir, &["-c", "core.quotePath=false", "status", "--porcelain"])
         .await
         .unwrap_or_default();
 
@@ -353,11 +353,19 @@ pub async fn capture_git_diff(workspace_dir: &Path) -> GitDiffResponse {
         .await
         .unwrap_or_default(),
     };
-    let numstat_out = match run_git(workspace_dir, &["diff", "HEAD", "--numstat"]).await {
+    let numstat_out = match run_git(
+        workspace_dir,
+        &["-c", "core.quotePath=false", "diff", "HEAD", "--numstat"],
+    )
+    .await
+    {
         Ok(d) => d,
-        Err(_) => run_git(workspace_dir, &["diff", "--numstat"])
-            .await
-            .unwrap_or_default(),
+        Err(_) => run_git(
+            workspace_dir,
+            &["-c", "core.quotePath=false", "diff", "--numstat"],
+        )
+        .await
+        .unwrap_or_default(),
     };
 
     let mut stats: HashMap<String, (usize, usize)> = HashMap::new();
@@ -383,23 +391,12 @@ pub async fn capture_git_diff(workspace_dir: &Path) -> GitDiffResponse {
             status: if code.is_empty() { "M".to_string() } else { code },
             additions,
             deletions,
+            truncated: false,
         });
     }
 
-    let truncated = raw_diff_full.len() > MAX_DIFF_BYTES;
-    let raw_diff = if truncated {
-        let mut end = MAX_DIFF_BYTES;
-        while end > 0 && !raw_diff_full.is_char_boundary(end) {
-            end -= 1;
-        }
-        format!(
-            "{}\n\n... [diff truncated at {} bytes] ...",
-            &raw_diff_full[..end],
-            MAX_DIFF_BYTES
-        )
-    } else {
-        raw_diff_full
-    };
+    let (raw_diff, truncated) =
+        truncate_git_diff_with_files(raw_diff_full, &mut files, MAX_DIFF_BYTES);
 
     let total_add: usize = files.iter().map(|f| f.additions).sum();
     let total_del: usize = files.iter().map(|f| f.deletions).sum();
@@ -425,6 +422,114 @@ pub async fn capture_git_diff(workspace_dir: &Path) -> GitDiffResponse {
         summary,
         error: None,
     }
+}
+
+fn parse_diff_section_path(section: &str) -> Option<String> {
+    let mut first_line: Option<&str> = None;
+    let mut from_minus: Option<&str> = None;
+
+    for line in section.lines() {
+        if first_line.is_none() {
+            first_line = Some(line);
+            continue;
+        }
+        if line.starts_with("@@ ") {
+            break;
+        }
+        if let Some(p) = line.strip_prefix("+++ b/") {
+            if !p.is_empty() {
+                return Some(p.to_string());
+            }
+        }
+        if let Some(p) = line.strip_prefix("rename to ") {
+            if !p.is_empty() {
+                return Some(p.to_string());
+            }
+        }
+        if let Some(p) = line.strip_prefix("--- a/") {
+            if !p.is_empty() {
+                from_minus = Some(p);
+            }
+        }
+    }
+
+    if let Some(p) = from_minus {
+        return Some(p.to_string());
+    }
+
+    let header = first_line?;
+    let rest = header.strip_prefix("diff --git a/")?;
+    let mut search_from = 0;
+    let mut last_rhs: Option<&str> = None;
+    while let Some(rel_idx) = rest[search_from..].find(" b/") {
+        let idx = search_from + rel_idx;
+        let lhs = &rest[..idx];
+        let rhs = &rest[idx + 3..];
+        if lhs == rhs && !rhs.is_empty() {
+            return Some(rhs.to_string());
+        }
+        last_rhs = Some(rhs);
+        search_from = idx + 3;
+    }
+    last_rhs.filter(|s| !s.is_empty()).map(str::to_string)
+}
+
+fn find_truncated_diff_paths(raw_diff_full: &str, kept_end: usize) -> HashSet<String> {
+    let mut starts: Vec<usize> = Vec::new();
+    let mut offset = 0;
+    for line in raw_diff_full.split_inclusive('\n') {
+        if line.starts_with("diff --git ") {
+            starts.push(offset);
+        }
+        offset += line.len();
+    }
+
+    let mut truncated_paths = HashSet::new();
+    for (i, &start) in starts.iter().enumerate() {
+        let end = starts.get(i + 1).copied().unwrap_or(raw_diff_full.len());
+        if end > kept_end {
+            if let Some(path) = parse_diff_section_path(&raw_diff_full[start..end]) {
+                truncated_paths.insert(path);
+            }
+        }
+    }
+    truncated_paths
+}
+
+fn normalize_status_path_for_diff(status_path: &str) -> &str {
+    status_path
+        .rsplit_once(" -> ")
+        .map(|(_, new_p)| new_p.trim_matches('"'))
+        .unwrap_or(status_path)
+}
+
+fn truncate_git_diff_with_files(
+    raw_diff_full: String,
+    files: &mut [GitDiffFile],
+    max_bytes: usize,
+) -> (String, bool) {
+    if raw_diff_full.len() <= max_bytes {
+        return (raw_diff_full, false);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !raw_diff_full.is_char_boundary(end) {
+        end -= 1;
+    }
+    let truncated_paths = find_truncated_diff_paths(&raw_diff_full, end);
+    for f in files.iter_mut() {
+        let lookup = normalize_status_path_for_diff(&f.path);
+        if truncated_paths.contains(lookup) || truncated_paths.contains(&f.path) {
+            f.truncated = true;
+        }
+    }
+    (
+        format!(
+            "{}\n\n... [diff truncated at {} bytes] ...",
+            &raw_diff_full[..end],
+            max_bytes
+        ),
+        true,
+    )
 }
 
 // ============================================================================
@@ -1515,6 +1620,104 @@ mod tests {
         }
 
         let _ = fs::remove_file(&outside);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_truncate_git_diff_marks_only_affected_files_and_preserves_json_compat() {
+        let sec1 = "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-old\n+new\n";
+        let sec2 = "diff --git a/b.rs b/b.rs\n--- a/b.rs\n+++ b/b.rs\n@@ -1 +1 @@\n-x\n+yyyyyyyyyyyyyyyyyyyy\n";
+        let sec3 = "diff --git a/c.rs b/c.rs\n--- a/c.rs\n+++ b/c.rs\n@@ -1 +1 @@\n-foo\n+bar\n";
+        let full = format!("{sec1}{sec2}{sec3}");
+
+        let mut files = vec![
+            GitDiffFile {
+                path: "a.rs".into(),
+                status: "M".into(),
+                additions: 1,
+                deletions: 1,
+                truncated: false,
+            },
+            GitDiffFile {
+                path: "b.rs".into(),
+                status: "M".into(),
+                additions: 1,
+                deletions: 1,
+                truncated: false,
+            },
+            GitDiffFile {
+                path: "c.rs".into(),
+                status: "M".into(),
+                additions: 1,
+                deletions: 1,
+                truncated: false,
+            },
+        ];
+
+        // Cap right in the middle of sec2: sec1 fits completely, sec2 is cut off, sec3 is omitted.
+        let cap = sec1.len() + 20;
+        let (out, truncated) = truncate_git_diff_with_files(full, &mut files, cap);
+        assert!(truncated);
+        assert!(out.contains("[diff truncated at"));
+        assert!(!files[0].truncated, "a.rs fit completely before cap");
+        assert!(files[1].truncated, "b.rs was cut mid-patch");
+        assert!(files[2].truncated, "c.rs was completely omitted");
+
+        // JSON serialization omits `truncated` when false (backward compatible) and includes true when truncated.
+        let j0 = serde_json::to_value(&files[0]).unwrap();
+        let j1 = serde_json::to_value(&files[1]).unwrap();
+        let j2 = serde_json::to_value(&files[2]).unwrap();
+        assert!(j0.get("truncated").is_none());
+        assert_eq!(j1["truncated"], true);
+        assert_eq!(j2["truncated"], true);
+
+        // Deserializing legacy JSON without `truncated` defaults to false.
+        let legacy: GitDiffFile = serde_json::from_value(serde_json::json!({
+            "path": "legacy.rs",
+            "status": "M",
+            "additions": 3,
+            "deletions": 1
+        }))
+        .unwrap();
+        assert!(!legacy.truncated);
+    }
+
+    #[tokio::test]
+    async fn test_capture_git_diff_marks_truncated_files_beyond_200kb() {
+        let dir = std::env::temp_dir().join(format!("clankers-git-trunc-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        run_git(&dir, &["init", "-b", "main"]).await.unwrap();
+        run_git(&dir, &["config", "user.email", "test@clankers.local"])
+            .await
+            .unwrap();
+        run_git(&dir, &["config", "user.name", "Clankers Test"])
+            .await
+            .unwrap();
+
+        fs::write(dir.join("01_small.txt"), "small v1\n").unwrap();
+        fs::write(dir.join("02_huge.txt"), "huge v1\n").unwrap();
+        fs::write(dir.join("03_after.txt"), "after v1\n").unwrap();
+        run_git(&dir, &["add", "."]).await.unwrap();
+        run_git(&dir, &["commit", "-m", "init"]).await.unwrap();
+
+        fs::write(dir.join("01_small.txt"), "small v2\n").unwrap();
+        let huge_payload = "0123456789abcdef".repeat(16_000); // ~256 KB
+        fs::write(dir.join("02_huge.txt"), format!("{huge_payload}\n")).unwrap();
+        fs::write(dir.join("03_after.txt"), "after v2\n").unwrap();
+
+        let diff = capture_git_diff(&dir).await;
+        assert!(diff.available);
+        assert!(diff.truncated);
+
+        let f_small = diff.files.iter().find(|f| f.path == "01_small.txt").unwrap();
+        let f_huge = diff.files.iter().find(|f| f.path == "02_huge.txt").unwrap();
+        let f_after = diff.files.iter().find(|f| f.path == "03_after.txt").unwrap();
+
+        assert!(!f_small.truncated, "01_small.txt should not be truncated");
+        assert!(f_huge.truncated, "02_huge.txt should be marked truncated");
+        assert!(f_after.truncated, "03_after.txt should be marked truncated");
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

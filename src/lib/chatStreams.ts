@@ -643,7 +643,33 @@ export function mergeLoadedMessages(
   chatId: string
 ): ChatMessage[] {
   const seen = new Set(loaded.map((m) => m.id));
-  const extra = current.filter((m) => m.chat_id === chatId && !seen.has(m.id));
+  const extra = current.filter((m) => m.chat_id === chatId && !seen.has(m.id) && !m.pending);
   if (extra.length === 0) return loaded;
   return [...loaded, ...extra];
+}
+
+/**
+ * Replaces an optimistic pending user message in-place once the backend confirms
+ * the persisted message, or appends it if the pending message is no longer present.
+ */
+export function reconcileOptimisticUserMessage(
+  messages: ChatMessage[],
+  pendingId: string | null,
+  confirmed: ChatMessage
+): ChatMessage[] {
+  const alreadyHasConfirmed = messages.some((m) => m.id === confirmed.id);
+  if (alreadyHasConfirmed) {
+    return pendingId ? messages.filter((m) => m.id !== pendingId) : messages;
+  }
+  if (pendingId) {
+    const pendingIdx = messages.findIndex((m) => m.id === pendingId);
+    if (pendingIdx >= 0) {
+      return [
+        ...messages.slice(0, pendingIdx),
+        confirmed,
+        ...messages.slice(pendingIdx + 1)
+      ];
+    }
+  }
+  return [...messages, confirmed];
 }

@@ -32,6 +32,55 @@ export function getChatSessionStatusMeta(status: ChatSessionStatus): ChatSession
   return STATUS_META[status] ?? STATUS_META.ready;
 }
 
+export interface ChatSessionDisplayInput extends ChatSessionStatusInput {
+  isUnread?: boolean;
+  isDisconnected?: boolean;
+}
+
+export interface ChatSessionDisplay {
+  status: ChatSessionStatus;
+  isUnread: boolean;
+  isDisconnected: boolean;
+  label: string;
+  ariaLabel: string;
+}
+
+/**
+ * Extends core session status (`running | needs_input | ready`) with
+ * offline-honest disconnection and background-unread metadata for UI surfaces.
+ */
+export function deriveChatSessionDisplay(input: ChatSessionDisplayInput): ChatSessionDisplay {
+  const status = deriveChatSessionStatus(input);
+  const isDisconnected = Boolean(input.isDisconnected);
+  if (isDisconnected) {
+    return {
+      status,
+      isUnread: false,
+      isDisconnected: true,
+      label: 'Reconnecting…',
+      ariaLabel: 'Status: reconnecting'
+    };
+  }
+  const isUnread = Boolean(input.isUnread && status === 'ready');
+  if (isUnread) {
+    return {
+      status,
+      isUnread: true,
+      isDisconnected: false,
+      label: 'Unread reply',
+      ariaLabel: 'Status: ready, unread reply'
+    };
+  }
+  const meta = getChatSessionStatusMeta(status);
+  return {
+    status,
+    isUnread: false,
+    isDisconnected: false,
+    label: meta.label,
+    ariaLabel: meta.ariaLabel
+  };
+}
+
 interface PendingPermissionLike {
   chat_id?: string | null;
 }

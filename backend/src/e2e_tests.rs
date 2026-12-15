@@ -1302,10 +1302,63 @@ async fn test_project_git_branches_defaults_and_worktree_chat() {
     assert!(moved_wt_path.is_dir());
     assert!(moved_wt_path.join("README.md").is_file());
 
-    // 7. PATCH /api/chats/{id} with branch: "dev" switches the worktree chat back to checkout on dev
-    let back_to_checkout_resp = client
+    // 7a. PATCH /api/chats/{id} with branch: "dev" (without leave_worktree) checks out INSIDE the worktree
+    //     and preserves worktree_path without modifying the primary repo checkout.
+    let in_wt_switch_resp = client
         .patch(format!("{base}/api/chats/{direct_chat_id}"))
         .json(&json!({ "branch": "dev" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(in_wt_switch_resp.status(), 200);
+    let in_wt_switch: Value = in_wt_switch_resp.json().await.unwrap();
+    assert_eq!(in_wt_switch["branch"], "dev");
+    assert_eq!(
+        in_wt_switch["worktree_path"].as_str(),
+        Some(moved_wt_path.to_string_lossy().as_ref())
+    );
+    assert!(moved_wt_path.join("dev.txt").is_file());
+    assert!(
+        !repo_dir.join("dev.txt").exists(),
+        "primary repo must remain untouched on main"
+    );
+
+    // 7b. Switching a worktree chat to a branch already checked out in the main repo returns 409 Conflict
+    //     and preserves the chat's worktree_path.
+    let conflict_resp = client
+        .patch(format!("{base}/api/chats/{direct_chat_id}"))
+        .json(&json!({ "branch": "main" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict_resp.status(), 409);
+    let conflict_body: Value = conflict_resp.json().await.unwrap();
+    assert!(
+        conflict_body["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("worktree"),
+        "expected worktree conflict message, got: {conflict_body:?}"
+    );
+
+    // 7c. Switch worktree back to its generated branch (still preserving worktree_path),
+    //     then explicitly pass leave_worktree: true to check out dev in the primary repo.
+    let restore_wt_resp = client
+        .patch(format!("{base}/api/chats/{direct_chat_id}"))
+        .json(&json!({ "branch": moved_wt_branch }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(restore_wt_resp.status(), 200);
+    let restore_wt: Value = restore_wt_resp.json().await.unwrap();
+    assert_eq!(
+        restore_wt["worktree_path"].as_str(),
+        Some(moved_wt_path.to_string_lossy().as_ref())
+    );
+
+    let back_to_checkout_resp = client
+        .patch(format!("{base}/api/chats/{direct_chat_id}"))
+        .json(&json!({ "branch": "dev", "leave_worktree": true }))
         .send()
         .await
         .unwrap();
@@ -1314,6 +1367,79 @@ async fn test_project_git_branches_defaults_and_worktree_chat() {
     assert_eq!(back_to_checkout["branch"], "dev");
     assert!(back_to_checkout["worktree_path"].is_null());
     assert!(repo_dir.join("dev.txt").is_file());
+
+    // 8. Active stream guard blocks branch switching with HTTP 409 while streaming,
+    //    while allowing unrelated metadata updates (like title rename).
+    {
+        let mut streams = state.active_streams.lock().await;
+        streams.insert(
+            direct_chat_id.to_string(),
+            crate::routes::ActiveStreamEntry {
+                stream_id: "test-stream-1".into(),
+                cancel_tx: None,
+                snapshot: ActiveStreamSnapshot {
+                    chat_id: direct_chat_id.to_string(),
+                    content: String::new(),
+                    thoughts: vec![],
+                    tool_calls: vec![],
+                    plan: vec![],
+                    context_usage: None,
+                    started_at_ms: 0,
+                },
+            },
+        );
+    }
+
+    let blocked_switch = client
+        .patch(format!("{base}/api/chats/{direct_chat_id}"))
+        .json(&json!({ "branch": "main" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked_switch.status(), 409);
+    let blocked_body: Value = blocked_switch.json().await.unwrap();
+    assert_eq!(
+        blocked_body["error"],
+        "Cannot switch branch while a response is streaming"
+    );
+
+    // Unrelated updates like title rename still succeed while streaming
+    let rename_while_streaming = client
+        .patch(format!("{base}/api/chats/{direct_chat_id}"))
+        .json(&json!({ "title": "Renamed while streaming" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rename_while_streaming.status(), 200);
+
+    // Another non-worktree chat on the same repo is also blocked while direct_chat_id streams
+    let sibling_chat = state
+        .db
+        .create_chat(CreateChatReq {
+            title: Some("Sibling chat".into()),
+            project_id: Some(proj.id.clone()),
+            branch: Some("dev".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let sibling_blocked = client
+        .patch(format!("{base}/api/chats/{}", sibling_chat.id))
+        .json(&json!({ "branch": "main" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sibling_blocked.status(), 409);
+
+    // Once stream ends, branch switch succeeds again
+    state.active_streams.lock().await.remove(direct_chat_id);
+    let unblocked_switch = client
+        .patch(format!("{base}/api/chats/{direct_chat_id}"))
+        .json(&json!({ "branch": "main" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unblocked_switch.status(), 200);
+    assert!(!repo_dir.join("dev.txt").exists());
 
     let _ = std::fs::remove_dir_all(&repo_dir);
     let _ = std::fs::remove_dir_all(&moved_wt_path);

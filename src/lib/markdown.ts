@@ -636,12 +636,121 @@ function renderBlocks(
 }
 
 const FENCE_LINE_RE = /^[ \t]*```/gm;
+const FENCE_OPEN_LINE_RE = /^[ \t]*```/;
+const FENCE_CLOSE_LINE_RE = /^[ \t]*```[ \t]*$/;
 
 export function closeOpenFence(text: string): string {
   const fenceCount = text.match(FENCE_LINE_RE)?.length ?? 0;
   if (fenceCount % 2 === 0) return text;
   const fence = '```';
   return text.endsWith('\n') ? text + fence : `${text}\n${fence}`;
+}
+
+export interface StreamingMarkdownBlocks {
+  completed: string[];
+  tail: string;
+}
+
+/**
+ * Splits a streaming markdown string into finalized top-level blocks (`completed`)
+ * and the still-growing trailing block (`tail`).
+ *
+ * - Never splits inside an open fenced code block (blank lines inside fences stay
+ *   part of the fence, and an unclosed fence stays in `tail` so `closeOpenFence`
+ *   renders it stably).
+ * - Seals a closed fenced code block as soon as its closing fence line is followed
+ *   by a newline/subsequent line.
+ * - Keeps loose lists (list items separated by blank lines) together in a single
+ *   block so ordered list numbering is preserved.
+ */
+export function splitStreamingMarkdownBlocks(input: string): StreamingMarkdownBlocks {
+  if (!input) return { completed: [], tail: '' };
+  const normalized = input.replace(/\r\n/g, '\n');
+  const lines = normalized.split('\n');
+
+  const completed: string[] = [];
+  let currentLines: string[] = [];
+  let inFence = false;
+  let currentIsList = false;
+
+  const flushCurrent = () => {
+    const joined = currentLines.join('\n').replace(/\n+$/, '');
+    if (joined.trim().length > 0) {
+      completed.push(joined);
+    }
+    currentLines = [];
+    currentIsList = false;
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const isLastElement = i === lines.length - 1;
+
+    if (inFence) {
+      currentLines.push(line);
+      if (FENCE_CLOSE_LINE_RE.test(line)) {
+        inFence = false;
+        if (!isLastElement) {
+          flushCurrent();
+        }
+      }
+      continue;
+    }
+
+    if (FENCE_OPEN_LINE_RE.test(line)) {
+      if (currentLines.length > 0) {
+        flushCurrent();
+      }
+      inFence = true;
+      currentLines = [line];
+      continue;
+    }
+
+    if (line.trim() === '') {
+      if (isLastElement) {
+        if (currentLines.length > 0) {
+          currentLines.push(line);
+        }
+        continue;
+      }
+
+      if (currentLines.length === 0) {
+        continue;
+      }
+
+      if (currentIsList) {
+        let nextNonBlank = i + 1;
+        while (nextNonBlank < lines.length && lines[nextNonBlank].trim() === '') {
+          nextNonBlank += 1;
+        }
+        if (nextNonBlank >= lines.length) {
+          // Stream currently ends with a blank line after a list; keep in tail in case another item follows.
+          currentLines.push(line);
+          continue;
+        }
+        if (LIST_ITEM_RE.test(lines[nextNonBlank])) {
+          // Loose list continues: preserve one blank line and keep in the same block.
+          currentLines.push('');
+          i = nextNonBlank - 1;
+          continue;
+        }
+      }
+
+      flushCurrent();
+      continue;
+    }
+
+    if (currentLines.length === 0) {
+      currentIsList = LIST_ITEM_RE.test(line);
+    }
+    currentLines.push(line);
+  }
+
+  const tail = currentLines.join('\n');
+  return {
+    completed,
+    tail: tail.trim().length > 0 ? tail : ''
+  };
 }
 
 const FENCE_LANG_ALIASES: Record<string, string> = {
@@ -1086,8 +1195,22 @@ function cachedRender(cacheKey: string, compute: () => string): string {
   return html;
 }
 
-export function renderMarkdown(input: string, options?: { imageBaseUrl?: string }): string {
+export function clearMarkdownCache(): void {
+  markdownCache.clear();
+}
+
+export function getMarkdownCacheSize(): number {
+  return markdownCache.size;
+}
+
+export function renderMarkdown(
+  input: string,
+  options?: { imageBaseUrl?: string; cache?: boolean }
+): string {
   if (!input) return '';
+  if (options?.cache === false) {
+    return renderCore(stripAcpActivityMarkers(input), { imageBaseUrl: options?.imageBaseUrl });
+  }
   const base = options?.imageBaseUrl ?? '';
   return cachedRender(`m\0${base}\0${input}`, () =>
     renderCore(stripAcpActivityMarkers(input), { imageBaseUrl: options?.imageBaseUrl })

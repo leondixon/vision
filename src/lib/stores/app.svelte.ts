@@ -17,13 +17,15 @@ import {
   hydrateChatStreamSnapshot,
   loadActiveChatId,
   mergeLoadedMessages,
+  reconcileOptimisticUserMessage,
   resolveRestoredActiveChatId,
   setChatStreamPlan,
   setChatStreamUsage,
   startChatStream,
   upsertChatStreamToolCall,
   type ChatStreamMap,
-  type ChatStreamState
+  type ChatStreamState,
+  type StreamSource
 } from '../chatStreams';
 import { buildWorktreeHint, resolveInitialBranch } from '../gitBranches';
 import {
@@ -165,6 +167,7 @@ export interface ToastOptions {
 const TOAST_DEFAULT_MS = 4000;
 // Undo/Retry toasts stay longer so there is time to reach the action.
 const TOAST_ACTION_MS = 6000;
+const TOAST_ERROR_MS = 8000;
 const TOAST_MAX_QUEUE = 3;
 
 interface ToastTimer {
@@ -200,6 +203,10 @@ class AppStore {
   ready = $state(false);
   initError = $state<string | null>(null);
   wsConnected = $state(false);
+  wsReconnecting = $state(false);
+  wsDisconnectedChatIds = $state<Set<string>>(new Set());
+  unreadChatIds = $state<Set<string>>(new Set());
+  highlightedMessageId = $state<string | null>(null);
 
   chats = $state<Chat[]>([]);
   activeChatId = $state<string | null>(
@@ -213,6 +220,7 @@ class AppStore {
   providerModels = $state<IntegrationsModelsResponse | null>(null);
   antigravityUsage = $state<AntigravityUsageResponse | null>(null);
   antigravityUsageLoading = $state(false);
+  usageError = $state<string | null>(null);
   externalStatus = $state<ExternalIntegrationsStatus | null>(null);
 
   // ACP Agents, streaming artifacts, permissions, approvals, context & diffs
@@ -229,6 +237,7 @@ class AppStore {
 
   // Change Guide (Guide | Diff sub-views of the drawer's diff tab)
   activeChangeGuide = $state<ChangeGuideResponse | null>(null);
+  changeGuideRefreshError = $state<string | null>(null);
   loadingChangeGuide = $state(false);
   generatingChangeGuide = $state(false);
   changeGuideScope = $state<ChangeGuideScope>('auto');
@@ -242,6 +251,14 @@ class AppStore {
   private guideLoadSeq = 0;
   private guideGenerateSeq = 0;
   private guideRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+  private diffLoadSeq = 0;
+  private selectChatSeq = 0;
+  private openSideChatSeq = 0;
+  private pendingMsgSeq = 0;
+  private highlightMessageTimer: ReturnType<typeof setTimeout> | null = null;
+  private pendingDeltas = new Map<string, { text: string; createSource?: StreamSource }>();
+  private deltaRafId: number | ReturnType<typeof setTimeout> | null = null;
+  private deltaRafUsesTimeout = false;
   screenshots = $state<BrowserScreenshot[]>([]);
 
   // Side chats (branched from highlighted text or question options in a main chat)
@@ -276,6 +293,8 @@ class AppStore {
   projectBranches = $state<Record<string, ProjectGitBranchesResponse>>({});
   /** In-flight branch fetch flags keyed by project ID */
   projectBranchesLoading = $state<Record<string, boolean>>({});
+  /** Per-project branch fetch errors keyed by project ID */
+  projectBranchesError = $state<Record<string, string | null>>({});
   /** Skills discovered for the active workspace and agent */
   skills = $state<SkillInfo[]>([]);
   skillsLoading = $state(false);
@@ -331,6 +350,7 @@ class AppStore {
   contextDrawerTab = $state<ContextDrawerTab>(AppStore.initialDrawerState.tab);
   newChatSessionVersion = $state(0);
   handoffModalOpen = $state(false);
+  handoffError = $state<string | null>(null);
   sidebarWidth = $state<number>(
     loadPanelWidth(SIDEBAR_STORAGE_KEY, SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH)
   );
@@ -455,8 +475,70 @@ class AppStore {
     return Boolean(this.projectBranchesLoading[pid]);
   }
 
+  get branchError(): string | null {
+    const pid = this.activeProjectId;
+    if (!pid) return null;
+    return this.projectBranchesError[pid] ?? this.projectBranches[pid]?.error ?? null;
+  }
+
   isChatStreaming(chatId: string | null | undefined): boolean {
     return Boolean(chatId && this.activeStreams[chatId]);
+  }
+
+  isChatWsDisconnected(chatId: string | null | undefined): boolean {
+    return Boolean(chatId && this.wsDisconnectedChatIds.has(chatId));
+  }
+
+  isChatUnread(chatId: string | null | undefined): boolean {
+    return Boolean(chatId && this.unreadChatIds.has(chatId));
+  }
+
+  get unreadChatCount(): number {
+    return this.unreadChatIds.size;
+  }
+
+  private markChatUnread(chatId: string) {
+    if (!chatId) return;
+    const chat = this.chats.find((c) => c.id === chatId);
+    if (chat?.parent_chat_id) return;
+    if (this.activeChatId === chatId && this.workspaceView === 'chat') return;
+    if (this.activeSideChatId === chatId) return;
+    if (this.unreadChatIds.has(chatId)) return;
+    const next = new Set(this.unreadChatIds);
+    next.add(chatId);
+    this.unreadChatIds = next;
+  }
+
+  markChatRead(chatId: string | null | undefined) {
+    if (!chatId || !this.unreadChatIds.has(chatId)) return;
+    const next = new Set(this.unreadChatIds);
+    next.delete(chatId);
+    this.unreadChatIds = next;
+  }
+
+  async jumpToMessage(chatId: string, messageId: string) {
+    if (!chatId || !messageId) return;
+    if (this.highlightMessageTimer) {
+      clearTimeout(this.highlightMessageTimer);
+      this.highlightMessageTimer = null;
+    }
+    await this.selectChat(chatId);
+    if (this.activeChatId !== chatId) return;
+    this.highlightedMessageId = messageId;
+    this.highlightMessageTimer = setTimeout(() => {
+      if (this.highlightedMessageId === messageId) {
+        this.highlightedMessageId = null;
+      }
+      this.highlightMessageTimer = null;
+    }, 3500);
+  }
+
+  clearHighlightedMessage() {
+    if (this.highlightMessageTimer) {
+      clearTimeout(this.highlightMessageTimer);
+      this.highlightMessageTimer = null;
+    }
+    this.highlightedMessageId = null;
   }
 
   get isStreaming(): boolean {
@@ -560,13 +642,20 @@ class AppStore {
    */
   showToast(message: string, options: ToastOptions | number = {}): string {
     const opts: ToastOptions = typeof options === 'number' ? { durationMs: options } : options;
+    const variant: ToastVariant = opts.variant ?? 'info';
+    const defaultDuration =
+      variant === 'error'
+        ? TOAST_ERROR_MS
+        : opts.onAction
+          ? TOAST_ACTION_MS
+          : TOAST_DEFAULT_MS;
     const toast: Toast = {
       id: `toast-${++this.toastSeq}`,
       message,
-      variant: opts.variant ?? 'info',
+      variant,
       actionLabel: opts.onAction ? opts.actionLabel : undefined,
       onAction: opts.onAction,
-      durationMs: opts.durationMs ?? (opts.onAction ? TOAST_ACTION_MS : TOAST_DEFAULT_MS)
+      durationMs: opts.durationMs ?? defaultDuration
     };
 
     const overflow = this.toasts.length + 1 - TOAST_MAX_QUEUE;
@@ -577,6 +666,14 @@ class AppStore {
     this.toastTimers.set(toast.id, { handle: null, remainingMs: toast.durationMs, startedAt: 0 });
     this.resumeToast(toast.id);
     return toast.id;
+  }
+
+  showErrorToast(message: string, options: Omit<ToastOptions, 'variant'> = {}): string {
+    return this.showToast(message, {
+      ...options,
+      variant: 'error',
+      durationMs: options.durationMs ?? TOAST_ERROR_MS
+    });
   }
 
   dismissToast(id: string) {
@@ -628,23 +725,94 @@ class AppStore {
     }
   }
 
+  private queueStreamDelta(chatId: string, text: string, createSource?: StreamSource) {
+    if (!text) return;
+    const existing = this.pendingDeltas.get(chatId);
+    if (existing) {
+      existing.text += text;
+      if (!existing.createSource && createSource) {
+        existing.createSource = createSource;
+      }
+    } else {
+      this.pendingDeltas.set(chatId, { text, createSource });
+    }
+    if (this.deltaRafId === null) {
+      if (typeof requestAnimationFrame === 'function') {
+        this.deltaRafUsesTimeout = false;
+        this.deltaRafId = requestAnimationFrame(() => {
+          this.deltaRafId = null;
+          this.flushPendingDeltas();
+        });
+      } else {
+        this.deltaRafUsesTimeout = true;
+        this.deltaRafId = setTimeout(() => {
+          this.deltaRafId = null;
+          this.flushPendingDeltas();
+        }, 16);
+      }
+    }
+  }
+
+  private flushPendingDeltas(onlyChatId?: string) {
+    if (onlyChatId !== undefined) {
+      const entry = this.pendingDeltas.get(onlyChatId);
+      if (!entry) return;
+      this.pendingDeltas.delete(onlyChatId);
+      this.activeStreams = appendChatStreamDelta(
+        this.activeStreams,
+        onlyChatId,
+        entry.text,
+        entry.createSource
+      );
+      return;
+    }
+    if (this.deltaRafId !== null) {
+      if (this.deltaRafUsesTimeout) {
+        clearTimeout(this.deltaRafId as ReturnType<typeof setTimeout>);
+      } else if (typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(this.deltaRafId as number);
+      }
+      this.deltaRafId = null;
+    }
+    if (this.pendingDeltas.size === 0) return;
+    let next = this.activeStreams;
+    for (const [chatId, entry] of this.pendingDeltas) {
+      next = appendChatStreamDelta(next, chatId, entry.text, entry.createSource);
+    }
+    this.pendingDeltas.clear();
+    this.activeStreams = next;
+  }
+
+  reconnectWs() {
+    this.wsReconnecting = true;
+    wsClient.connect();
+  }
+
   private bindWsListeners() {
     if (this.wsListenersBound) return;
     this.wsListenersBound = true;
     wsClient.onStatus((connected) => {
       this.wsConnected = connected;
       if (!connected) {
+        this.flushPendingDeltas();
+        if (this.hasConnectedWsOnce) {
+          this.wsReconnecting = true;
+        }
+        const disconnected = new Set(this.wsDisconnectedChatIds);
+        for (const [chatId, stream] of Object.entries(this.activeStreams)) {
+          if (stream.source === 'ws') {
+            disconnected.add(chatId);
+          }
+        }
+        this.wsDisconnectedChatIds = disconnected;
         this.activeStreams = clearStreamsBySource(this.activeStreams, 'ws');
       } else {
+        this.wsReconnecting = false;
+        if (this.wsDisconnectedChatIds.size > 0) {
+          this.wsDisconnectedChatIds = new Set();
+        }
         if (this.hasConnectedWsOnce) {
-          void this.refreshPermissions();
-          void this.refreshApprovals();
-          swarmStore.resyncAfterReconnect();
-          if (teamStore.brainConfig.mode === 'local') void teamStore.refresh();
-          const chatId = this.activeChatId;
-          if (chatId && !this.sseStreamingChatIds.has(chatId)) {
-            void this.refreshActiveChatMessages(chatId);
-          }
+          void this.resyncAfterWsReconnect();
         }
         this.hasConnectedWsOnce = true;
       }
@@ -657,15 +825,79 @@ class AppStore {
     });
   }
 
-  private async refreshActiveChatMessages(chatId: string) {
+  private async resyncAfterWsReconnect() {
+    void this.refreshPermissions();
+    void this.refreshApprovals();
+    swarmStore.resyncAfterReconnect();
+    if (teamStore.brainConfig.mode === 'local') void teamStore.refresh();
+
+    const errors: string[] = [];
+
+    try {
+      this.chats = await api.listChats();
+    } catch (e: any) {
+      errors.push(e?.message || 'Failed to refresh chats');
+    }
+
+    try {
+      const snapshots = await api.listActiveStreams();
+      if (snapshots.length > 0) {
+        let nextStreams = this.activeStreams;
+        for (const snapshot of snapshots) {
+          if (!this.sseStreamingChatIds.has(snapshot.chat_id) && !nextStreams[snapshot.chat_id]) {
+            nextStreams = hydrateChatStreamSnapshot(nextStreams, snapshot);
+          }
+        }
+        this.activeStreams = nextStreams;
+      }
+    } catch {
+      // active streams snapshot is best-effort
+    }
+
+    const chatId = this.activeChatId;
+    if (chatId && !this.sseStreamingChatIds.has(chatId)) {
+      const ok = await this.refreshActiveChatMessages(chatId);
+      if (!ok) errors.push('Failed to refresh active chat messages');
+    }
+
+    const sideChatId = this.activeSideChatId;
+    if (sideChatId && !this.sseStreamingChatIds.has(sideChatId)) {
+      const ok = await this.refreshActiveSideChatMessages(sideChatId);
+      if (!ok) errors.push('Failed to refresh side chat messages');
+    }
+
+    if (errors.length > 0) {
+      this.showErrorToast('Reconnected, but failed to sync latest updates', {
+        actionLabel: 'Retry',
+        onAction: () => {
+          void this.resyncAfterWsReconnect();
+        }
+      });
+    }
+  }
+
+  private async refreshActiveChatMessages(chatId: string): Promise<boolean> {
     try {
       const msgs = await api.listMessages(chatId);
       if (this.activeChatId === chatId) {
         this.messages = mergeLoadedMessages(msgs, this.messages, chatId);
         void this.refreshActiveDiff();
       }
+      return true;
     } catch {
-      // ignore reconnect refresh error
+      return false;
+    }
+  }
+
+  private async refreshActiveSideChatMessages(sideChatId: string): Promise<boolean> {
+    try {
+      const msgs = await api.listMessages(sideChatId);
+      if (this.activeSideChatId === sideChatId) {
+        this.sideChatMessages = mergeLoadedMessages(msgs, this.sideChatMessages, sideChatId);
+      }
+      return true;
+    } catch {
+      return false;
     }
   }
 
@@ -696,6 +928,12 @@ class AppStore {
       case 'chat:stream_snapshot': {
         const snapshot = event.payload;
         if (this.sseStreamingChatIds.has(snapshot.chat_id)) return;
+        this.pendingDeltas.delete(snapshot.chat_id);
+        if (this.wsDisconnectedChatIds.has(snapshot.chat_id)) {
+          const next = new Set(this.wsDisconnectedChatIds);
+          next.delete(snapshot.chat_id);
+          this.wsDisconnectedChatIds = next;
+        }
         this.activeStreams = hydrateChatStreamSnapshot(this.activeStreams, snapshot);
         break;
       }
@@ -703,7 +941,7 @@ class AppStore {
         const { chat_id, text } = event.payload;
         // Dedupe with active SSE stream for this chat
         if (this.sseStreamingChatIds.has(chat_id)) return;
-        this.activeStreams = appendChatStreamDelta(this.activeStreams, chat_id, text, 'ws');
+        this.queueStreamDelta(chat_id, text, 'ws');
         break;
       }
       case 'chat:thought': {
@@ -747,6 +985,7 @@ class AppStore {
       case 'chat:done': {
         const { chat_id, message } = event.payload;
         if (this.sseStreamingChatIds.has(chat_id)) return;
+        this.flushPendingDeltas(chat_id);
         if (message && this.activeChatId === chat_id) {
           if (!this.messages.some((m) => m.id === message.id)) {
             this.messages = [...this.messages, message];
@@ -758,6 +997,7 @@ class AppStore {
           }
         }
         this.activeStreams = endChatStream(this.activeStreams, chat_id);
+        this.markChatUnread(chat_id);
         if (this.activeChatId === chat_id) {
           void this.refreshActiveDiff();
         }
@@ -782,13 +1022,14 @@ class AppStore {
       case 'chat:error': {
         const { chat_id, error } = event.payload;
         if (this.sseStreamingChatIds.has(chat_id)) return;
+        this.flushPendingDeltas(chat_id);
         this.activeStreams = endChatStream(this.activeStreams, chat_id);
         this.reportTeamChatOutcome(chat_id, 'blocked', error);
         if (this.activeChatId === chat_id) {
           void this.refreshActiveDiff();
         }
         if (error) {
-          this.showToast(error, 5000);
+          this.showErrorToast(error);
         }
         break;
       }
@@ -981,6 +1222,10 @@ class AppStore {
   }
 
   newChat(presetProjectId?: string | null) {
+    this.selectChatSeq += 1;
+    this.diffLoadSeq += 1;
+    this.loadingGitDiff = false;
+    this.clearHighlightedMessage();
     this.workspaceView = 'chat';
     this.sidebarTab = 'chats';
     this.pendingTeamCardLink = null;
@@ -1038,9 +1283,14 @@ class AppStore {
   async refreshProjectBranches(projectId: string): Promise<ProjectGitBranchesResponse | null> {
     if (!projectId) return null;
     this.projectBranchesLoading = { ...this.projectBranchesLoading, [projectId]: true };
+    this.projectBranchesError = { ...this.projectBranchesError, [projectId]: null };
     try {
       const res = await api.getProjectBranches(projectId);
       this.projectBranches = { ...this.projectBranches, [projectId]: res };
+      this.projectBranchesError = {
+        ...this.projectBranchesError,
+        [projectId]: res.error ?? null
+      };
       if (!this.activeChatId && this.pendingProjectId === projectId) {
         const prevBranch = this.pendingBranch;
         if (!res.is_git_repo) {
@@ -1059,7 +1309,9 @@ class AppStore {
         }
       }
       return res;
-    } catch {
+    } catch (e: any) {
+      const msg = e?.message || 'Failed to load git branches';
+      this.projectBranchesError = { ...this.projectBranchesError, [projectId]: msg };
       return null;
     } finally {
       this.projectBranchesLoading = { ...this.projectBranchesLoading, [projectId]: false };
@@ -1089,7 +1341,7 @@ class AppStore {
       const updated = await api.updateProject(projectId, patch);
       this.projects = this.projects.map((p) => (p.id === projectId ? updated : p));
     } catch (e: any) {
-      this.showToast(e?.message || 'Failed to save repo default');
+      this.showErrorToast(e?.message || 'Failed to save repo default');
     }
   }
 
@@ -1130,7 +1382,7 @@ class AppStore {
       this.showToast(`Switched to ${updated.branch || trimmed}`);
       return true;
     } catch (e: any) {
-      this.showToast(e?.message || 'Failed to switch branch');
+      this.showErrorToast(e?.message || 'Failed to switch branch');
       return false;
     }
   }
@@ -1155,7 +1407,7 @@ class AppStore {
       );
       return true;
     } catch (e: any) {
-      this.showToast(e?.message || 'Failed to create worktree');
+      this.showErrorToast(e?.message || 'Failed to create worktree');
       return false;
     }
   }
@@ -1165,10 +1417,15 @@ class AppStore {
     this.sidebarTab = 'chats';
     this.pendingTeamCardLink = null;
     this.composerPrefill = null;
+    this.markChatRead(chatId);
     if (this.activeChatId === chatId && this.messages.length > 0) return;
+    const seq = ++this.selectChatSeq;
     const switchingChat = this.activeChatId !== chatId;
     if (switchingChat) {
       this.saveCurrentDrawerState();
+      this.clearHighlightedMessage();
+      this.diffLoadSeq += 1;
+      this.loadingGitDiff = false;
     }
     this.activeChatId = chatId;
     if (switchingChat) {
@@ -1188,13 +1445,15 @@ class AppStore {
         api.listMessages(chatId),
         api.listBrowserScreenshots(chatId).catch(() => [] as BrowserScreenshot[])
       ]);
-      if (this.activeChatId === chatId) {
+      if (seq === this.selectChatSeq && this.activeChatId === chatId) {
         this.messages = mergeLoadedMessages(msgs, this.messages, chatId);
         this.screenshots = shots;
         void this.refreshActiveDiff();
       }
     } catch (e: any) {
-      this.showToast(e?.message || 'Failed to load messages');
+      if (seq === this.selectChatSeq && this.activeChatId === chatId) {
+        this.showErrorToast(e?.message || 'Failed to load messages');
+      }
     }
   }
 
@@ -1272,7 +1531,7 @@ class AppStore {
         this.upsertChat(updated);
         this.persistLastChatDefaults();
       } catch (e: any) {
-        this.showToast(e?.message || 'Failed to update subscription');
+        this.showErrorToast(e?.message || 'Failed to update subscription');
       }
     } else {
       this.persistLastChatDefaults();
@@ -1303,7 +1562,7 @@ class AppStore {
         this.upsertChat(updated);
         this.persistLastChatDefaults();
       } catch (e: any) {
-        this.showToast(e?.message || 'Failed to update model');
+        this.showErrorToast(e?.message || 'Failed to update model');
       }
     } else {
       this.persistLastChatDefaults();
@@ -1338,7 +1597,7 @@ class AppStore {
       void this.refreshActiveDiff();
       void this.refreshSkills();
     } catch (e: any) {
-      this.showToast(e?.message || 'Failed to update repo');
+      this.showErrorToast(e?.message || 'Failed to update repo');
     }
   }
 
@@ -1370,7 +1629,7 @@ class AppStore {
       const updated = await api.updateChat(chatId, { title: trimmed });
       this.upsertChat(updated);
     } catch (e: any) {
-      this.showToast(e?.message || 'Failed to rename chat');
+      this.showErrorToast(e?.message || 'Failed to rename chat');
     }
   }
 
@@ -1381,7 +1640,7 @@ class AppStore {
       const updated = await api.updateChat(chatId, { pinned: !chat.pinned });
       this.upsertChat(updated);
     } catch (e: any) {
-      this.showToast(e?.message || 'Failed to update chat');
+      this.showErrorToast(e?.message || 'Failed to update chat');
     }
   }
 
@@ -1391,12 +1650,17 @@ class AppStore {
         await this.stopGeneration(chatId);
       }
       this.clearQueuedMessages(chatId);
+      this.markChatRead(chatId);
       const targetChat = this.chats.find((c) => c.id === chatId) ?? null;
       const targetGitDiffBranch =
         this.activeChatId === chatId ? (this.activeGitDiff?.branch ?? null) : null;
       const updated = await api.updateChat(chatId, { archived: true });
       this.upsertChat(updated);
       if (this.activeChatId === chatId) {
+        this.selectChatSeq += 1;
+        this.diffLoadSeq += 1;
+        this.loadingGitDiff = false;
+        this.clearHighlightedMessage();
         if (targetChat) {
           const inherited = extractChatDefaults(
             targetChat,
@@ -1421,9 +1685,15 @@ class AppStore {
           void this.refreshProjectBranches(this.pendingProjectId);
         }
       }
-      this.showToast('Chat archived');
+      this.showToast('Chat archived', {
+        variant: 'info',
+        actionLabel: 'Undo',
+        onAction: () => {
+          void this.unarchiveChat(chatId);
+        }
+      });
     } catch (e: any) {
-      this.showToast(e?.message || 'Failed to archive chat');
+      this.showErrorToast(e?.message || 'Failed to archive chat');
     }
   }
 
@@ -1431,9 +1701,9 @@ class AppStore {
     try {
       const updated = await api.updateChat(chatId, { archived: false });
       this.upsertChat(updated);
-      this.showToast('Chat restored');
+      this.showToast('Chat restored', { variant: 'success' });
     } catch (e: any) {
-      this.showToast(e?.message || 'Failed to restore chat');
+      this.showErrorToast(e?.message || 'Failed to restore chat');
     }
   }
 
@@ -1443,6 +1713,7 @@ class AppStore {
         await this.stopGeneration(chatId);
       }
       this.clearQueuedMessages(chatId);
+      this.markChatRead(chatId);
       const deletedChat = this.chats.find((c) => c.id === chatId) ?? null;
       const deletedGitDiffBranch =
         this.activeChatId === chatId ? (this.activeGitDiff?.branch ?? null) : null;
@@ -1456,6 +1727,10 @@ class AppStore {
         this.sideChatMessages = [];
       }
       if (this.activeChatId === chatId) {
+        this.selectChatSeq += 1;
+        this.diffLoadSeq += 1;
+        this.loadingGitDiff = false;
+        this.clearHighlightedMessage();
         if (deletedChat) {
           const inherited = extractChatDefaults(
             deletedChat,
@@ -1481,7 +1756,7 @@ class AppStore {
       }
       this.showToast('Chat deleted');
     } catch (e: any) {
-      this.showToast(e?.message || 'Failed to delete chat');
+      this.showErrorToast(e?.message || 'Failed to delete chat');
     }
   }
 
@@ -1506,7 +1781,7 @@ class AppStore {
       }
       this.showToast('Messages cleared');
     } catch (e: any) {
-      this.showToast(e?.message || 'Failed to clear messages');
+      this.showErrorToast(e?.message || 'Failed to clear messages');
     }
   }
 
@@ -1516,16 +1791,25 @@ class AppStore {
       this.updateChatContextUsage(chatId, null);
       this.showToast('Session context reset');
     } catch (e: any) {
-      this.showToast(e?.message || 'Failed to reset context');
+      this.showErrorToast(e?.message || 'Failed to reset context');
     }
   }
 
   // Context items attached to the next prompt
   attachContextItem(item: AttachedContextItem) {
-    const exists = this.pendingContextItems.some(
+    const existingIdx = this.pendingContextItems.findIndex(
       (c) => c.id === item.id || (c.kind === item.kind && c.ref_id === item.ref_id)
     );
-    if (exists) {
+    if (existingIdx >= 0) {
+      if (item.kind === 'diff') {
+        this.pendingContextItems = [
+          ...this.pendingContextItems.slice(0, existingIdx),
+          item,
+          ...this.pendingContextItems.slice(existingIdx + 1)
+        ];
+        this.showToast(`Updated ${item.title}`);
+        return;
+      }
       this.showToast(`"${item.title}" is already attached`);
       return;
     }
@@ -1628,23 +1912,31 @@ class AppStore {
   async openSideChat(sideChatId: string) {
     const target = this.chats.find((c) => c.id === sideChatId);
     if (!target) return;
+    const seq = ++this.openSideChatSeq;
+    const switchingSideChat = this.activeSideChatId !== sideChatId;
     if (target.parent_chat_id && target.parent_chat_id !== this.activeChatId) {
       await this.selectChat(target.parent_chat_id);
+      if (seq !== this.openSideChatSeq) return;
     }
     this.pendingSideChat = null;
+    if (switchingSideChat) {
+      this.sideChatMessages = [];
+    }
     this.activeSideChatId = sideChatId;
     this.contextDrawerTab = 'sidechat';
     this.contextDrawerOpen = true;
     this.sideChatLoading = true;
     try {
       const msgs = await api.listMessages(sideChatId);
-      if (this.activeSideChatId === sideChatId) {
+      if (seq === this.openSideChatSeq && this.activeSideChatId === sideChatId) {
         this.sideChatMessages = mergeLoadedMessages(msgs, this.sideChatMessages, sideChatId);
       }
     } catch (e: any) {
-      this.showToast(e?.message || 'Failed to load side chat');
+      if (seq === this.openSideChatSeq && this.activeSideChatId === sideChatId) {
+        this.showErrorToast(e?.message || 'Failed to load side chat');
+      }
     } finally {
-      if (this.activeSideChatId === sideChatId) {
+      if (seq === this.openSideChatSeq && this.activeSideChatId === sideChatId) {
         this.sideChatLoading = false;
       }
     }
@@ -1703,7 +1995,7 @@ class AppStore {
           })
         ];
       } catch (e: any) {
-        this.showToast(e?.message || 'Failed to start side chat', 5000);
+        this.showErrorToast(e?.message || 'Failed to start side chat');
         return false;
       } finally {
         this.creatingSideChat = false;
@@ -1805,7 +2097,7 @@ class AppStore {
       }
       this.showToast('Side chat deleted');
     } catch (e: any) {
-      this.showToast(e?.message || 'Failed to delete side chat');
+      this.showErrorToast(e?.message || 'Failed to delete side chat');
     }
   }
 
@@ -1817,6 +2109,27 @@ class AppStore {
 
   clearQueuedMessages(chatId: string) {
     this.queuedMessagesByChat = clearChatQueue(this.queuedMessagesByChat, chatId);
+  }
+
+  clearQueueWithUndo(chatId: string) {
+    const snapshot = this.getQueuedMessages(chatId);
+    if (snapshot.length === 0) return;
+    this.clearQueuedMessages(chatId);
+    const label =
+      snapshot.length === 1
+        ? 'Cleared 1 queued message'
+        : `Cleared ${snapshot.length} queued messages`;
+    this.showToast(label, {
+      variant: 'info',
+      actionLabel: 'Undo',
+      onAction: () => {
+        let next = this.queuedMessagesByChat;
+        for (const item of snapshot) {
+          next = enqueueChatMessage(next, item);
+        }
+        this.queuedMessagesByChat = next;
+      }
+    });
   }
 
   sendQueuedMessageNow(chatId: string, messageId?: string): boolean {
@@ -1888,12 +2201,34 @@ class AppStore {
       contextItems: AttachedContextItem[];
     }
   ) {
+    const pendingId = `pending-${Date.now()}-${++this.pendingMsgSeq}`;
+    const optimisticMsg: ChatMessage = {
+      id: pendingId,
+      chat_id: chatId,
+      role: 'user',
+      content: payload.content,
+      model: payload.model,
+      attachments: [...payload.attachments],
+      thoughts: [],
+      tool_calls: [],
+      plan: [],
+      context_items: [...payload.contextItems],
+      created_at: new Date().toISOString(),
+      pending: true
+    };
+    if (this.activeChatId === chatId) {
+      this.messages = [...this.messages, optimisticMsg];
+    }
+    if (this.activeSideChatId === chatId) {
+      this.sideChatMessages = [...this.sideChatMessages, optimisticMsg];
+    }
+
     const abort = new AbortController();
     this.streamAborts.set(chatId, abort);
     this.sseStreamingChatIds.add(chatId);
     this.activeStreams = startChatStream(this.activeStreams, chatId, 'sse');
 
-    void this.runMessageStream(chatId, payload, abort);
+    void this.runMessageStream(chatId, payload, abort, pendingId);
   }
 
   // --- Team workspace ---------------------------------------------------------
@@ -1908,6 +2243,7 @@ class AppStore {
   showChatWorkspace() {
     this.workspaceView = 'chat';
     this.sidebarTab = 'chats';
+    this.markChatRead(this.activeChatId);
     this.persistUiState();
   }
 
@@ -1966,11 +2302,11 @@ class AppStore {
     try {
       url = new URL(raw.trim());
     } catch {
-      this.showToast(`Invalid link: ${raw}`, { variant: 'error' });
+      this.showErrorToast(`Invalid link: ${raw}`);
       return false;
     }
     if (url.protocol !== 'http:' && url.protocol !== 'https:') {
-      this.showToast('Only http:// and https:// links can be opened', { variant: 'error' });
+      this.showErrorToast('Only http:// and https:// links can be opened');
       return false;
     }
     if (window.clankers?.openExternal) {
@@ -1988,7 +2324,7 @@ class AppStore {
         const chatId = card.chatId ?? card.startedChatId;
         const chat = chatId ? this.chats.find((c) => c.id === chatId) : undefined;
         if (!chatId || !chat) {
-          this.showToast(`The chat for ${card.refCode} isn't on this machine`, { variant: 'error' });
+          this.showErrorToast(`The chat for ${card.refCode} isn't on this machine`);
           return false;
         }
         await this.selectChat(chatId);
@@ -2000,7 +2336,7 @@ class AppStore {
       }
       case 'open_url': {
         if (!card.url) {
-          this.showToast(`${card.refCode} has no link to open`, { variant: 'error' });
+          this.showErrorToast(`${card.refCode} has no link to open`);
           return false;
         }
         if (!this.openExternalUrl(card.url)) return false;
@@ -2024,17 +2360,19 @@ class AppStore {
     }
     this.newChat();
     this.applyChatPreset(card);
-    const started = await this.sendMessage(card.suggestedPrompt, [], contextItems);
-    const chatId = this.activeChatId;
-    if (!started || !chatId) {
+    const chatId = await this.sendMessage(card.suggestedPrompt, [], contextItems);
+    if (!chatId) {
       throw new Error(`Could not start a chat for ${card.refCode}`);
     }
-    const chat = this.activeChat;
+    const chat = this.chats.find((c) => c.id === chatId) ?? null;
+    const projectName = chat?.project_id
+      ? (this.projects.find((p) => p.id === chat.project_id)?.name ?? null)
+      : null;
     await teamStore.markCardStarted(
       card.id,
       chatId,
       chat?.title && chat.title !== 'New Chat' ? chat.title : card.title,
-      this.activeProject?.name ?? null
+      projectName
     );
     this.showToast(`Started chat for ${card.refCode}`, { variant: 'success' });
     return true;
@@ -2065,17 +2403,17 @@ class AppStore {
     content: string,
     attachments: Attachment[] = [],
     contextItems?: AttachedContextItem[]
-  ): Promise<boolean> {
+  ): Promise<string | null> {
     if (!this.ready && this.initPromise) {
       await this.initPromise;
     }
 
     const trimmed = content.trim();
     const itemsToSend = contextItems ?? [...this.pendingContextItems];
-    if (!trimmed && attachments.length === 0 && itemsToSend.length === 0) return false;
+    if (!trimmed && attachments.length === 0 && itemsToSend.length === 0) return null;
 
     let chatId = this.activeChatId;
-    if (!chatId && this.creatingChat) return false;
+    if (!chatId && this.creatingChat) return null;
 
     const model = this.activeModel;
     const agentId = this.activeAgentId;
@@ -2096,7 +2434,7 @@ class AppStore {
       if (!contextItems) {
         this.pendingContextItems = [];
       }
-      return true;
+      return chatId;
     }
 
     if (!chatId) {
@@ -2136,8 +2474,8 @@ class AppStore {
           void teamStore.markCardStarted(link.cardId, created.id, link.title, projectName);
         }
       } catch (e: any) {
-        this.showToast(e?.message || 'Failed to create chat', 5000);
-        return false;
+        this.showErrorToast(e?.message || 'Failed to create chat');
+        return null;
       } finally {
         this.creatingChat = false;
       }
@@ -2157,7 +2495,17 @@ class AppStore {
       contextItems: itemsToSend
     });
 
-    return true;
+    return chatId;
+  }
+
+  private rollbackOptimisticMessage(chatId: string, pendingId: string | null) {
+    if (!pendingId) return;
+    if (this.activeChatId === chatId) {
+      this.messages = this.messages.filter((m) => m.id !== pendingId);
+    }
+    if (this.activeSideChatId === chatId) {
+      this.sideChatMessages = this.sideChatMessages.filter((m) => m.id !== pendingId);
+    }
   }
 
   private async runMessageStream(
@@ -2169,9 +2517,11 @@ class AppStore {
       attachments: Attachment[];
       contextItems: AttachedContextItem[];
     },
-    abort: AbortController
+    abort: AbortController,
+    pendingId: string | null = null
   ) {
     let streamErrored = false;
+    let userMessageConfirmed = false;
     try {
       await api.streamMessage(
         chatId,
@@ -2184,21 +2534,23 @@ class AppStore {
         },
         {
           onUserMessage: (msg) => {
-            if (this.activeChatId === chatId && !this.messages.some((m) => m.id === msg.id)) {
-              this.messages = [...this.messages, msg];
+            userMessageConfirmed = true;
+            if (this.activeChatId === chatId) {
+              this.messages = reconcileOptimisticUserMessage(this.messages, pendingId, msg);
             }
-            if (
-              this.activeSideChatId === chatId &&
-              !this.sideChatMessages.some((m) => m.id === msg.id)
-            ) {
-              this.sideChatMessages = [...this.sideChatMessages, msg];
+            if (this.activeSideChatId === chatId) {
+              this.sideChatMessages = reconcileOptimisticUserMessage(
+                this.sideChatMessages,
+                pendingId,
+                msg
+              );
             }
           },
           onChatUpdated: (updated) => {
             this.upsertChat(updated);
           },
           onDelta: (text) => {
-            this.activeStreams = appendChatStreamDelta(this.activeStreams, chatId, text);
+            this.queueStreamDelta(chatId, text);
           },
           onThought: (text) => {
             this.activeStreams = appendChatStreamThought(this.activeStreams, chatId, text);
@@ -2214,6 +2566,7 @@ class AppStore {
             this.activeStreams = setChatStreamUsage(this.activeStreams, chatId, usage);
           },
           onDone: (assistantMsg) => {
+            this.flushPendingDeltas(chatId);
             if (assistantMsg && this.activeChatId === chatId) {
               if (!this.messages.some((m) => m.id === assistantMsg.id)) {
                 this.messages = [...this.messages, assistantMsg];
@@ -2224,6 +2577,7 @@ class AppStore {
                 this.sideChatMessages = [...this.sideChatMessages, assistantMsg];
               }
             }
+            this.markChatUnread(chatId);
             const existing = this.chats.find((c) => c.id === chatId);
             if (existing && assistantMsg) {
               this.upsertChat({
@@ -2235,8 +2589,12 @@ class AppStore {
             }
           },
           onError: (err) => {
+            this.flushPendingDeltas(chatId);
             streamErrored = true;
-            this.showToast(err, 5000);
+            if (!userMessageConfirmed) {
+              this.rollbackOptimisticMessage(chatId, pendingId);
+            }
+            this.showErrorToast(err);
           }
         },
         abort.signal
@@ -2244,9 +2602,16 @@ class AppStore {
     } catch (e: any) {
       if (e?.name !== 'AbortError') {
         streamErrored = true;
-        this.showToast(e?.message || 'Streaming failed', 5000);
+        if (!userMessageConfirmed) {
+          this.rollbackOptimisticMessage(chatId, pendingId);
+        }
+        this.showErrorToast(e?.message || 'Streaming failed');
       }
     } finally {
+      this.flushPendingDeltas(chatId);
+      if (streamErrored && !userMessageConfirmed) {
+        this.rollbackOptimisticMessage(chatId, pendingId);
+      }
       const isCurrentStream = this.streamAborts.get(chatId) === abort;
       if (isCurrentStream) {
         this.streamAborts.delete(chatId);
@@ -2259,17 +2624,24 @@ class AppStore {
       if (payload.agentId === 'agy') {
         void this.refreshAntigravityUsage(true);
       }
-      // Refresh messages from DB if aborted mid-stream so partial saved message appears
+      // Refresh messages from DB if aborted mid-stream so partial saved message appears;
+      // re-check active ids AFTER await so switching chats mid-abort cannot overwrite another chat.
       if (abort.signal.aborted && this.activeChatId === chatId) {
         try {
-          this.messages = await api.listMessages(chatId);
+          const msgs = await api.listMessages(chatId);
+          if (this.activeChatId === chatId) {
+            this.messages = msgs;
+          }
         } catch {
           // ignore
         }
       }
       if (abort.signal.aborted && this.activeSideChatId === chatId) {
         try {
-          this.sideChatMessages = await api.listMessages(chatId);
+          const msgs = await api.listMessages(chatId);
+          if (this.activeSideChatId === chatId) {
+            this.sideChatMessages = msgs;
+          }
         } catch {
           // ignore
         }
@@ -2305,7 +2677,7 @@ class AppStore {
         {
           onChatUpdated: (updated) => this.upsertChat(updated),
           onDelta: (text) => {
-            this.activeStreams = appendChatStreamDelta(this.activeStreams, chatId, text);
+            this.queueStreamDelta(chatId, text);
           },
           onThought: (text) => {
             this.activeStreams = appendChatStreamThought(this.activeStreams, chatId, text);
@@ -2321,15 +2693,18 @@ class AppStore {
             this.activeStreams = setChatStreamUsage(this.activeStreams, chatId, usage);
           },
           onDone: (assistantMsg) => {
+            this.flushPendingDeltas(chatId);
             if (assistantMsg && this.activeChatId === chatId) {
               if (!this.messages.some((m) => m.id === assistantMsg.id)) {
                 this.messages = [...this.messages, assistantMsg];
               }
             }
+            this.markChatUnread(chatId);
           },
           onError: (err) => {
+            this.flushPendingDeltas(chatId);
             streamErrored = true;
-            this.showToast(err, 5000);
+            this.showErrorToast(err);
           }
         },
         abort.signal
@@ -2337,9 +2712,10 @@ class AppStore {
     } catch (e: any) {
       if (e?.name !== 'AbortError') {
         streamErrored = true;
-        this.showToast(e?.message || 'Regeneration failed', 5000);
+        this.showErrorToast(e?.message || 'Regeneration failed');
       }
     } finally {
+      this.flushPendingDeltas(chatId);
       const isCurrentStream = this.streamAborts.get(chatId) === abort;
       if (isCurrentStream) {
         this.streamAborts.delete(chatId);
@@ -2361,6 +2737,7 @@ class AppStore {
   async stopGeneration(targetChatId?: string) {
     const chatId = targetChatId ?? this.activeChatId;
     if (!chatId || !this.isChatStreaming(chatId)) return;
+    this.flushPendingDeltas(chatId);
     try {
       await api.stopChat(chatId);
     } catch {
@@ -2377,7 +2754,7 @@ class AppStore {
       const updated = await api.updateMessage(messageId, content);
       this.messages = this.messages.map((m) => (m.id === messageId ? updated : m));
     } catch (e: any) {
-      this.showToast(e?.message || 'Failed to update message');
+      this.showErrorToast(e?.message || 'Failed to update message');
     }
   }
 
@@ -2386,7 +2763,7 @@ class AppStore {
       await api.deleteMessage(messageId);
       this.messages = this.messages.filter((m) => m.id !== messageId);
     } catch (e: any) {
-      this.showToast(e?.message || 'Failed to delete message');
+      this.showErrorToast(e?.message || 'Failed to delete message');
     }
   }
 
@@ -2448,7 +2825,7 @@ class AppStore {
       await api.respondPermission(id, { outcome, option_id: optionId });
       this.pendingPermissions = this.pendingPermissions.filter((p) => p.id !== id);
     } catch (e: any) {
-      this.showToast(e?.message || 'Failed to send permission response');
+      this.showErrorToast(e?.message || 'Failed to send permission response');
     }
   }
 
@@ -2477,26 +2854,29 @@ class AppStore {
       this.pendingApprovals = this.pendingApprovals.filter((a) => a.id !== id);
       this.showToast(decision === 'approve' ? 'Action approved' : 'Action rejected');
     } catch (e: any) {
-      this.showToast(e?.message || 'Failed to respond to approval');
+      this.showErrorToast(e?.message || 'Failed to respond to approval');
     }
   }
 
   // Git diff & Handoff
   async refreshActiveDiff() {
     const chatId = this.activeChatId;
+    const seq = ++this.diffLoadSeq;
     if (!chatId) {
       this.activeGitDiff = null;
       this.activeChangeGuide = null;
+      this.changeGuideRefreshError = null;
+      this.loadingGitDiff = false;
       return;
     }
     this.loadingGitDiff = true;
     try {
       const diff = await api.getChatDiff(chatId);
-      if (this.activeChatId === chatId) {
+      if (seq === this.diffLoadSeq && this.activeChatId === chatId) {
         this.activeGitDiff = diff;
       }
     } catch (e: any) {
-      if (this.activeChatId === chatId) {
+      if (seq === this.diffLoadSeq && this.activeChatId === chatId) {
         this.activeGitDiff = {
           available: false,
           repo_root: null,
@@ -2509,8 +2889,12 @@ class AppStore {
         };
       }
     } finally {
-      this.loadingGitDiff = false;
-      if (this.activeChatId === chatId && this.isChangesTabOpen()) void this.refreshActiveGuide();
+      if (seq === this.diffLoadSeq) {
+        this.loadingGitDiff = false;
+        if (this.activeChatId === chatId && this.isChangesTabOpen()) {
+          void this.refreshActiveGuide();
+        }
+      }
     }
   }
 
@@ -2535,6 +2919,7 @@ class AppStore {
     if (this.guideRefreshTimer) clearTimeout(this.guideRefreshTimer);
     this.guideRefreshTimer = null;
     this.activeChangeGuide = null;
+    this.changeGuideRefreshError = null;
     this.loadingChangeGuide = false;
     this.generatingChangeGuide = false;
     this.diffFocusPath = null;
@@ -2545,6 +2930,7 @@ class AppStore {
     const chatId = this.activeChatId;
     if (!chatId) {
       this.activeChangeGuide = null;
+      this.changeGuideRefreshError = null;
       return;
     }
     const seq = ++this.guideLoadSeq;
@@ -2563,9 +2949,16 @@ class AppStore {
       this.activeChangeGuide = wouldDowngradeAi
         ? { ...current, reviewed_files: guide.reviewed_files }
         : guide;
+      this.changeGuideRefreshError = null;
     } catch (e: any) {
       if (seq === this.guideLoadSeq && this.activeChatId === chatId) {
-        this.activeChangeGuide = this.failedGuide(requestedScope, e?.message || 'Failed to load change guide');
+        const msg = e?.message || 'Failed to load change guide';
+        if (this.activeChangeGuide?.available) {
+          this.changeGuideRefreshError = msg;
+        } else {
+          this.changeGuideRefreshError = null;
+          this.activeChangeGuide = this.failedGuide(requestedScope, msg);
+        }
       }
     } finally {
       if (seq === this.guideLoadSeq) this.loadingChangeGuide = false;
@@ -2581,12 +2974,13 @@ class AppStore {
       const guide = await api.generateChatGuide(chatId, this.changeGuideScope);
       if (seq !== this.guideGenerateSeq || this.activeChatId !== chatId) return;
       this.activeChangeGuide = guide;
+      this.changeGuideRefreshError = null;
       if (guide.source !== 'ai') {
-        this.showToast(guide.error || 'AI guide unavailable — showing instant guide', 4000);
+        this.showErrorToast(guide.error || 'AI guide unavailable — showing instant guide');
       }
     } catch (e: any) {
       if (seq === this.guideGenerateSeq && this.activeChatId === chatId) {
-        this.showToast(e?.message || 'Failed to generate AI guide', 5000);
+        this.showErrorToast(e?.message || 'Failed to generate AI guide');
       }
     } finally {
       if (seq === this.guideGenerateSeq) this.generatingChangeGuide = false;
@@ -2607,7 +3001,7 @@ class AppStore {
       if (current && current.diff_fingerprint === guide.diff_fingerprint) {
         this.activeChangeGuide = { ...current, reviewed_files: previous };
       }
-      this.showToast(e?.message || 'Failed to save reviewed state', 4000);
+      this.showErrorToast(e?.message || 'Failed to save reviewed state');
     }
   }
 
@@ -2659,19 +3053,22 @@ class AppStore {
   async handoffChat(req: HandoffRequest, autoSend = true): Promise<HandoffResponse | null> {
     const sourceId = this.activeChatId;
     if (!sourceId) return null;
+    this.handoffError = null;
     try {
       const res = await api.createHandoff(sourceId, req);
       this.upsertChat(res.chat);
       this.handoffModalOpen = false;
+      this.handoffError = null;
       await this.selectChat(res.chat.id);
-      this.showToast(`Handed off to ${res.chat.agent_id}`);
+      this.showToast(`Handed off to ${res.chat.agent_id}`, { variant: 'success' });
       if (autoSend && res.initial_prompt.trim()) {
         void this.sendMessage(res.initial_prompt);
       }
       return res;
     } catch (e: any) {
-      this.showToast(e?.message || 'Failed to create handoff thread');
-      return null;
+      const msg = e?.message || 'Failed to create handoff thread';
+      this.handoffError = msg;
+      throw e;
     }
   }
 
@@ -2785,7 +3182,7 @@ class AppStore {
         await this.refreshExternalStatus();
       }
     } catch (e: any) {
-      this.showToast(e?.message || 'Failed to save settings');
+      this.showErrorToast(e?.message || 'Failed to save settings');
     }
   }
 
@@ -2843,10 +3240,13 @@ class AppStore {
   async refreshAntigravityUsage(refresh = false) {
     if (this.antigravityUsageLoading && !refresh) return;
     this.antigravityUsageLoading = true;
+    this.usageError = null;
     try {
-      this.antigravityUsage = await api.getAntigravityUsage(refresh);
-    } catch {
-      // ignore
+      const res = await api.getAntigravityUsage(refresh);
+      this.antigravityUsage = res;
+      this.usageError = res.error ?? null;
+    } catch (e: any) {
+      this.usageError = e?.message || 'Failed to load usage';
     } finally {
       this.antigravityUsageLoading = false;
     }

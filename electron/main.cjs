@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog, clipboard, shell, Notification, Menu, screen, nativeImage } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, clipboard, shell, Notification, Menu, screen, nativeImage, nativeTheme } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
@@ -9,6 +9,7 @@ const { spawn } = require('child_process');
 const APP_NAME = 'Roger';
 const BACKEND_PORT = Number(process.env.CLANKERS_PORT || 47821);
 const BACKEND_URL = `http://127.0.0.1:${BACKEND_PORT}`;
+const BACKEND_ORIGIN = new URL(BACKEND_URL).origin;
 const IS_DEV = process.env.CLANKERS_DEV === '1';
 const DEV_SERVER_ORIGIN = 'http://127.0.0.1:4000';
 const AUTH_TOKEN = process.env.CLANKERS_AUTH_TOKEN || crypto.randomBytes(32).toString('hex');
@@ -234,8 +235,43 @@ function saveWindowState(win, sync = false) {
   }
 }
 
+function sendMenuCommand(cmd) {
+  const win = BrowserWindow.getFocusedWindow() || BrowserWindow.getAllWindows()[0];
+  if (win && !win.isDestroyed()) {
+    if (win.isMinimized()) win.restore();
+    if (!win.isFocused()) win.focus();
+    win.webContents.send('menu-command', cmd);
+  } else if (cmd === 'new-chat') {
+    createWindow();
+  }
+}
+
+function showKeyboardShortcutsDialog() {
+  const mod = process.platform === 'darwin' ? '⌘' : 'Ctrl+';
+  const win = BrowserWindow.getFocusedWindow() || undefined;
+  const detail = [
+    `${mod}N — New Chat`,
+    `${mod}Shift+N — New Window`,
+    `${mod}K — Search`,
+    `${mod}, — Settings`,
+    `${mod}B — Toggle Sidebar`,
+    `${mod}\\ — Toggle Right Panel`,
+    `${mod}. — Stop Generation`
+  ].join('\n');
+  const opts = {
+    type: 'info',
+    title: `${APP_NAME} Keyboard Shortcuts`,
+    message: 'Keyboard Shortcuts',
+    detail,
+    buttons: ['OK']
+  };
+  if (win) dialog.showMessageBox(win, opts);
+  else dialog.showMessageBox(opts);
+}
+
 function buildApplicationMenu() {
   const isMac = process.platform === 'darwin';
+  const showDevItems = IS_DEV && !app.isPackaged;
   const template = [
     ...(isMac
       ? [
@@ -243,6 +279,12 @@ function buildApplicationMenu() {
             label: APP_NAME,
             submenu: [
               { role: 'about' },
+              { type: 'separator' },
+              {
+                label: 'Settings…',
+                accelerator: 'CmdOrCtrl+,',
+                click: () => sendMenuCommand('settings')
+              },
               { type: 'separator' },
               { role: 'services' },
               { type: 'separator' },
@@ -259,10 +301,25 @@ function buildApplicationMenu() {
       label: 'File',
       submenu: [
         {
-          label: 'New Window',
+          label: 'New Chat',
           accelerator: 'CmdOrCtrl+N',
+          click: () => sendMenuCommand('new-chat')
+        },
+        {
+          label: 'New Window',
+          accelerator: 'CmdOrCtrl+Shift+N',
           click: () => createWindow()
         },
+        ...(!isMac
+          ? [
+              { type: 'separator' },
+              {
+                label: 'Settings…',
+                accelerator: 'CmdOrCtrl+,',
+                click: () => sendMenuCommand('settings')
+              }
+            ]
+          : []),
         { type: 'separator' },
         isMac ? { role: 'close' } : { role: 'quit' }
       ]
@@ -282,16 +339,42 @@ function buildApplicationMenu() {
               { role: 'delete' },
               { role: 'selectAll' }
             ]
-          : [{ role: 'delete' }, { type: 'separator' }, { role: 'selectAll' }])
+          : [{ role: 'delete' }, { type: 'separator' }, { role: 'selectAll' }]),
+        { type: 'separator' },
+        {
+          label: 'Search…',
+          accelerator: 'CmdOrCtrl+K',
+          click: () => sendMenuCommand('search')
+        }
       ]
     },
     {
       label: 'View',
       submenu: [
-        { role: 'reload' },
-        { role: 'forceReload' },
-        { role: 'toggleDevTools' },
+        {
+          label: 'Toggle Sidebar',
+          accelerator: 'CmdOrCtrl+B',
+          click: () => sendMenuCommand('toggle-sidebar')
+        },
+        {
+          label: 'Toggle Right Panel',
+          accelerator: 'CmdOrCtrl+\\',
+          click: () => sendMenuCommand('toggle-panel')
+        },
+        {
+          label: 'Stop Generation',
+          accelerator: 'CmdOrCtrl+.',
+          click: () => sendMenuCommand('stop-generation')
+        },
         { type: 'separator' },
+        ...(showDevItems
+          ? [
+              { role: 'reload' },
+              { role: 'forceReload' },
+              { role: 'toggleDevTools' },
+              { type: 'separator' }
+            ]
+          : []),
         { role: 'resetZoom' },
         { role: 'zoomIn' },
         { role: 'zoomOut' },
@@ -307,6 +390,35 @@ function buildApplicationMenu() {
         ...(isMac
           ? [{ type: 'separator' }, { role: 'front' }, { type: 'separator' }, { role: 'window' }]
           : [{ role: 'close' }])
+      ]
+    },
+    {
+      role: 'help',
+      submenu: [
+        {
+          label: 'Keyboard Shortcuts',
+          click: () => showKeyboardShortcutsDialog()
+        },
+        ...(!isMac
+          ? [
+              { type: 'separator' },
+              {
+                label: `About ${APP_NAME}`,
+                click: () => {
+                  const win = BrowserWindow.getFocusedWindow() || undefined;
+                  const opts = {
+                    type: 'info',
+                    title: `About ${APP_NAME}`,
+                    message: APP_NAME,
+                    detail: `Version ${app.getVersion()}`,
+                    buttons: ['OK']
+                  };
+                  if (win) dialog.showMessageBox(win, opts);
+                  else dialog.showMessageBox(opts);
+                }
+              }
+            ]
+          : [])
       ]
     }
   ];
@@ -342,6 +454,10 @@ function createWindow(target = null) {
   const offset = existingCount > 0 ? Math.min(existingCount * 24, 120) : 0;
 
   const appIcon = getAppIcon();
+  const isDark = nativeTheme.shouldUseDarkColors;
+  const bgColor = isDark ? '#08090a' : '#f4f5f7';
+  const isMac = process.platform === 'darwin';
+  const isWin = process.platform === 'win32';
 
   const win = new BrowserWindow({
     width: saved.width,
@@ -352,9 +468,18 @@ function createWindow(target = null) {
     minHeight: 540,
     title: APP_NAME,
     ...(appIcon ? { icon: appIcon } : {}),
-    backgroundColor: '#0e0e0e',
-    titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'default',
-    trafficLightPosition: process.platform === 'darwin' ? { x: 16, y: 16 } : undefined,
+    backgroundColor: bgColor,
+    titleBarStyle: isMac ? 'hiddenInset' : isWin ? 'hidden' : 'default',
+    ...(isMac ? { trafficLightPosition: { x: 16, y: 16 } } : {}),
+    ...(isWin
+      ? {
+          titleBarOverlay: {
+            color: bgColor,
+            symbolColor: isDark ? '#eef0f2' : '#17181c',
+            height: 44
+          }
+        }
+      : {}),
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
@@ -470,6 +595,168 @@ ipcMain.handle('open-new-window', (_event, target) => {
 ipcMain.handle('copy-text', (_event, text) => {
   clipboard.writeText(String(text || ''));
   return true;
+});
+
+function resolveLocalAttachmentUrl(rawUrl) {
+  if (typeof rawUrl !== 'string') return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.includes('\\') || trimmed.startsWith('//')) return null;
+
+  let parsed;
+  try {
+    if (trimmed.startsWith('/')) {
+      parsed = new URL(trimmed, BACKEND_URL);
+    } else {
+      parsed = new URL(trimmed);
+    }
+  } catch {
+    return null;
+  }
+
+  if (parsed.origin !== BACKEND_ORIGIN) return null;
+  if (!parsed.pathname.startsWith('/api/attachments/')) return null;
+  const relName = parsed.pathname.slice('/api/attachments/'.length);
+  if (!relName || relName.includes('/')) return null;
+  let decodedName;
+  try {
+    decodedName = decodeURIComponent(relName);
+  } catch {
+    return null;
+  }
+  if (
+    !decodedName ||
+    decodedName.length > 200 ||
+    decodedName.startsWith('.') ||
+    decodedName.includes('..') ||
+    decodedName.includes('/') ||
+    decodedName.includes('\\')
+  ) {
+    return null;
+  }
+
+  return new URL(`/api/attachments/${encodeURIComponent(decodedName)}`, BACKEND_URL);
+}
+
+function sanitizeSaveFilename(filename, fallback = 'attachment') {
+  const raw = typeof filename === 'string' ? filename : '';
+  const base = path.basename(raw.replace(/\\/g, '/'));
+  const cleaned = base.replace(/[\x00-\x1f\x7f]/g, '').replace(/^\.+/, '').trim();
+  return cleaned || fallback;
+}
+
+function fetchLocalBackendBuffer(targetUrl) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (err, val) => {
+      if (settled) return;
+      settled = true;
+      if (err) reject(err);
+      else resolve(val);
+    };
+
+    const headers = {};
+    if (AUTH_TOKEN) {
+      headers['Authorization'] = `Bearer ${AUTH_TOKEN}`;
+    }
+
+    const req = http.request(
+      {
+        hostname: targetUrl.hostname,
+        port: targetUrl.port,
+        path: `${targetUrl.pathname}${targetUrl.search}`,
+        method: 'GET',
+        headers
+      },
+      (res) => {
+        if (!res.statusCode || res.statusCode < 200 || res.statusCode >= 300) {
+          res.resume();
+          finish(new Error(`Failed to fetch attachment (HTTP ${res.statusCode || 500})`));
+          return;
+        }
+        const chunks = [];
+        let totalBytes = 0;
+        res.on('data', (chunk) => {
+          totalBytes += chunk.length;
+          if (totalBytes > MAX_PICK_FILE_BYTES) {
+            req.destroy();
+            finish(new Error('Attachment exceeds maximum allowed size'));
+            return;
+          }
+          chunks.push(chunk);
+        });
+        res.on('error', (err) => finish(err));
+        res.on('end', () => finish(null, Buffer.concat(chunks)));
+      }
+    );
+
+    req.setTimeout(15000, () => {
+      req.destroy();
+      finish(new Error('Timed out fetching attachment from local backend'));
+    });
+    req.on('error', (err) => finish(err));
+    req.end();
+  });
+}
+
+ipcMain.handle('save-attachment', async (event, opts) => {
+  try {
+    const url = opts && typeof opts === 'object' ? opts.url : undefined;
+    const filename = opts && typeof opts === 'object' ? opts.filename : undefined;
+    const targetUrl = resolveLocalAttachmentUrl(url);
+    if (!targetUrl) {
+      return { saved: false, error: 'Invalid or disallowed attachment URL' };
+    }
+
+    const buffer = await fetchLocalBackendBuffer(targetUrl);
+    const fallbackName = path.basename(targetUrl.pathname) || 'attachment';
+    const safeName = sanitizeSaveFilename(filename, fallbackName);
+    const defaultPath = path.join(app.getPath('downloads'), safeName);
+
+    const win = BrowserWindow.fromWebContents(event.sender) || BrowserWindow.getFocusedWindow() || undefined;
+    const dialogOpts = { defaultPath };
+    const res = win
+      ? await dialog.showSaveDialog(win, dialogOpts)
+      : await dialog.showSaveDialog(dialogOpts);
+    if (res.canceled || !res.filePath) {
+      return { saved: false, canceled: true };
+    }
+
+    await fs.promises.writeFile(res.filePath, buffer);
+    return { saved: true, path: res.filePath };
+  } catch (err) {
+    return {
+      saved: false,
+      error: err instanceof Error ? err.message : String(err)
+    };
+  }
+});
+
+ipcMain.handle('show-item-in-folder', (_event, filePath) => {
+  if (typeof filePath === 'string' && filePath.trim()) {
+    shell.showItemInFolder(filePath);
+  }
+});
+
+ipcMain.handle('copy-image-from-url', async (_event, url) => {
+  try {
+    const targetUrl = resolveLocalAttachmentUrl(url);
+    if (!targetUrl) {
+      return { copied: false, error: 'Invalid or disallowed image URL' };
+    }
+
+    const buffer = await fetchLocalBackendBuffer(targetUrl);
+    const img = nativeImage.createFromBuffer(buffer);
+    if (img.isEmpty()) {
+      return { copied: false, error: 'Unsupported or invalid image data' };
+    }
+    clipboard.writeImage(img);
+    return { copied: true };
+  } catch (err) {
+    return {
+      copied: false,
+      error: err instanceof Error ? err.message : String(err)
+    };
+  }
 });
 
 ipcMain.handle('notify', (_event, { title, body }) => {
@@ -715,6 +1002,21 @@ if (gotSingleInstanceLock) {
       }
     }
     buildApplicationMenu();
+    nativeTheme.on('updated', () => {
+      const dark = nativeTheme.shouldUseDarkColors;
+      const nextBg = dark ? '#08090a' : '#f4f5f7';
+      for (const win of BrowserWindow.getAllWindows()) {
+        if (win.isDestroyed()) continue;
+        win.setBackgroundColor(nextBg);
+        if (process.platform === 'win32' && typeof win.setTitleBarOverlay === 'function') {
+          win.setTitleBarOverlay({
+            color: nextBg,
+            symbolColor: dark ? '#eef0f2' : '#17181c',
+            height: 44
+          });
+        }
+      }
+    });
     try {
       await ensureBackend();
       createWindow();

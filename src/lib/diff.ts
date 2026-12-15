@@ -36,6 +36,34 @@ export interface ParsedDiffFile {
   language: string | null;
   hunks: DiffHunk[];
   notice?: string;
+  truncated?: boolean;
+}
+
+export interface ParseUnifiedDiffOptions {
+  truncated?: boolean;
+}
+
+const TRUNCATED_DIFF_NOTICE = 'Diff truncated (exceeded 200 KB limit)';
+
+function hashPathFnv1a(path: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < path.length; i++) {
+    hash ^= path.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(36);
+}
+
+function makeStableDiffFileId(path: string, seenIdCounts: Map<string, number>): string {
+  const sanitized =
+    path
+      .replace(/[^A-Za-z0-9._-]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 64) || 'file';
+  const baseId = `diff-file-${sanitized}-${hashPathFnv1a(path)}`;
+  const count = seenIdCounts.get(baseId) ?? 0;
+  seenIdCounts.set(baseId, count + 1);
+  return count === 0 ? baseId : `${baseId}-${count + 1}`;
 }
 
 interface CharRange {
@@ -377,13 +405,16 @@ function applyInlineMarkRanges(
 
 export function parseUnifiedDiff(
   rawDiff: string,
-  filesMeta: GitDiffFile[] = []
+  filesMeta: GitDiffFile[] = [],
+  options?: ParseUnifiedDiffOptions
 ): ParsedDiffFile[] {
   const rawFiles: RawFile[] = [];
   let currentFile: RawFile | null = null;
   let currentHunk: RawHunk | null = null;
   let oldLineNum = 0;
   let newLineNum = 0;
+  let sawTruncationFooter = false;
+  let truncatedRawFile: RawFile | null = null;
 
   const ensureFile = (fallbackPath = 'diff'): RawFile => {
     if (!currentFile) {
@@ -409,8 +440,10 @@ export function parseUnifiedDiff(
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
 
-    // Skip backend truncation footer if present
+    // Skip backend truncation footer if present, while recording that the diff was truncated
     if (line.startsWith('... [diff truncated at ')) {
+      sawTruncationFooter = true;
+      truncatedRawFile = currentFile;
       continue;
     }
 
@@ -577,6 +610,8 @@ export function parseUnifiedDiff(
     }
   }
 
+  const isDiffTruncated = Boolean(options?.truncated || sawTruncationFooter);
+
   // Merge metadata from `git status` / `numstat` (e.g. untracked files not in `git diff HEAD`)
   const metaByPath = new Map<string, GitDiffFile>();
   for (const meta of filesMeta) {
@@ -584,7 +619,8 @@ export function parseUnifiedDiff(
   }
 
   const seenPaths = new Set<string>();
-  const result: ParsedDiffFile[] = rawFiles.map((file, index) => {
+  const seenIdCounts = new Map<string, number>();
+  const result: ParsedDiffFile[] = rawFiles.map((file) => {
     const displayPath = file.isDeleted
       ? file.oldPath
       : file.isRenamed && file.oldPath !== file.newPath
@@ -639,8 +675,12 @@ export function parseUnifiedDiff(
       };
     });
 
+    const fileTruncated = Boolean(meta?.truncated || file === truncatedRawFile);
+    const notice =
+      file.notice ?? (fileTruncated && hunks.length === 0 ? TRUNCATED_DIFF_NOTICE : undefined);
+
     return {
-      id: `diff-file-${index}-${lookupPath}`,
+      id: makeStableDiffFileId(lookupPath, seenIdCounts),
       oldPath: file.oldPath,
       newPath: file.newPath,
       displayPath,
@@ -653,16 +693,18 @@ export function parseUnifiedDiff(
       isRenamed: file.isRenamed || meta?.status === 'R',
       language,
       hunks,
-      notice: file.notice
+      notice,
+      ...(fileTruncated ? { truncated: true } : {})
     };
   });
 
-  // Append any files from filesMeta that weren't present in rawDiff (e.g. untracked files)
+  // Append any files from filesMeta that weren't present in rawDiff (e.g. untracked or truncated files)
   for (const meta of filesMeta) {
     if (seenPaths.has(meta.path)) continue;
     const isUntracked = meta.status === '??' || meta.status === '?';
+    const fileTruncated = !isUntracked && Boolean(isDiffTruncated || meta.truncated);
     result.push({
-      id: `diff-file-meta-${result.length}-${meta.path}`,
+      id: makeStableDiffFileId(meta.path, seenIdCounts),
       oldPath: meta.path,
       newPath: meta.path,
       displayPath: meta.path,
@@ -675,7 +717,12 @@ export function parseUnifiedDiff(
       isRenamed: meta.status === 'R',
       language: detectLanguageFromPath(meta.path),
       hunks: [],
-      notice: isUntracked ? 'Untracked file (not yet staged)' : 'No text diff available'
+      notice: isUntracked
+        ? 'Untracked file (not yet staged)'
+        : fileTruncated
+          ? TRUNCATED_DIFF_NOTICE
+          : 'No text diff available',
+      ...(fileTruncated ? { truncated: true } : {})
     });
   }
 

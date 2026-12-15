@@ -10,6 +10,7 @@ import {
   loadComposerDraft,
   loadUiState,
   moveChatDrawerState,
+  sanitizeUiState,
   saveChatDrawerState,
   saveComposerDraft,
   saveUiState,
@@ -65,7 +66,8 @@ describe('uiState persistence helpers', () => {
       activeChatId: 'chat-42',
       contextDrawerOpen: true,
       contextDrawerTab: 'diff',
-      settingsOpen: true,
+      // settingsOpen is intentionally never restored as true across reloads
+      settingsOpen: false,
       settingsTab: 'providers',
       workspaceView: 'team',
       sidebarTab: 'team'
@@ -113,7 +115,7 @@ describe('uiState persistence helpers', () => {
         activeChatId: '  chat-9  ',
         contextDrawerOpen: 1,
         contextDrawerTab: 'invalid-tab',
-        settingsOpen: false,
+        settingsOpen: true,
         settingsTab: 'unknown',
         workspaceView: 'board',
         sidebarTab: 42
@@ -127,6 +129,13 @@ describe('uiState persistence helpers', () => {
       settingsTab: 'general',
       workspaceView: 'chat',
       sidebarTab: 'chats'
+    });
+
+    // sanitizeUiState also always forces settingsOpen: false
+    expect(sanitizeUiState({ settingsOpen: true, settingsTab: 'brain' })).toEqual({
+      ...DEFAULT_UI_STATE,
+      settingsOpen: false,
+      settingsTab: 'brain'
     });
   });
 

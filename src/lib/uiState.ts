@@ -93,6 +93,32 @@ export function getInitialThreadIdFromLocation(): string | null {
   }
 }
 
+export function sanitizeUiState(
+  raw: unknown,
+  fallbackActiveChatId: string | null = null
+): PersistedUiState {
+  if (!raw || typeof raw !== 'object') {
+    return { ...DEFAULT_UI_STATE, activeChatId: fallbackActiveChatId };
+  }
+  const obj = raw as Record<string, unknown>;
+  const activeChatId = 'activeChatId' in obj ? normalizeChatId(obj.activeChatId) : fallbackActiveChatId;
+
+  return {
+    activeChatId,
+    contextDrawerOpen: Boolean(obj.contextDrawerOpen),
+    contextDrawerTab: isContextDrawerTab(obj.contextDrawerTab)
+      ? obj.contextDrawerTab
+      : DEFAULT_UI_STATE.contextDrawerTab,
+    // Never restore Settings modal open across reloads.
+    settingsOpen: false,
+    settingsTab: isSettingsTab(obj.settingsTab) ? obj.settingsTab : DEFAULT_UI_STATE.settingsTab,
+    workspaceView: isWorkspaceView(obj.workspaceView)
+      ? obj.workspaceView
+      : DEFAULT_UI_STATE.workspaceView,
+    sidebarTab: isSidebarTab(obj.sidebarTab) ? obj.sidebarTab : DEFAULT_UI_STATE.sidebarTab
+  };
+}
+
 export function loadUiState(
   storageKey = UI_STATE_STORAGE_KEY,
   legacyActiveChatKey = ACTIVE_CHAT_STORAGE_KEY
@@ -107,32 +133,7 @@ export function loadUiState(
       return { ...DEFAULT_UI_STATE, activeChatId: legacyActiveChatId };
     }
     const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object') {
-      return { ...DEFAULT_UI_STATE, activeChatId: legacyActiveChatId };
-    }
-
-    const activeChatId =
-      'activeChatId' in parsed
-        ? normalizeChatId((parsed as Record<string, unknown>).activeChatId)
-        : legacyActiveChatId;
-
-    return {
-      activeChatId,
-      contextDrawerOpen: Boolean((parsed as Record<string, unknown>).contextDrawerOpen),
-      contextDrawerTab: isContextDrawerTab((parsed as Record<string, unknown>).contextDrawerTab)
-        ? ((parsed as Record<string, unknown>).contextDrawerTab as ContextDrawerTab)
-        : DEFAULT_UI_STATE.contextDrawerTab,
-      settingsOpen: Boolean((parsed as Record<string, unknown>).settingsOpen),
-      settingsTab: isSettingsTab((parsed as Record<string, unknown>).settingsTab)
-        ? ((parsed as Record<string, unknown>).settingsTab as SettingsTab)
-        : DEFAULT_UI_STATE.settingsTab,
-      workspaceView: isWorkspaceView((parsed as Record<string, unknown>).workspaceView)
-        ? ((parsed as Record<string, unknown>).workspaceView as WorkspaceView)
-        : DEFAULT_UI_STATE.workspaceView,
-      sidebarTab: isSidebarTab((parsed as Record<string, unknown>).sidebarTab)
-        ? ((parsed as Record<string, unknown>).sidebarTab as SidebarTab)
-        : DEFAULT_UI_STATE.sidebarTab
-    };
+    return sanitizeUiState(parsed, legacyActiveChatId);
   } catch {
     return { ...DEFAULT_UI_STATE, activeChatId: legacyActiveChatId };
   }
@@ -149,7 +150,8 @@ export function saveUiState(
     contextDrawerTab: isContextDrawerTab(state.contextDrawerTab)
       ? state.contextDrawerTab
       : DEFAULT_UI_STATE.contextDrawerTab,
-    settingsOpen: Boolean(state.settingsOpen),
+    // Do not persist settingsOpen across reloads.
+    settingsOpen: false,
     settingsTab: isSettingsTab(state.settingsTab)
       ? state.settingsTab
       : DEFAULT_UI_STATE.settingsTab,

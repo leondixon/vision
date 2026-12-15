@@ -360,6 +360,11 @@ class TeamStore {
     this.hasOpenedSocket = false;
     this.reconnectAttempts = 0;
     this.closeSocket();
+    if (this.triggerActivityTimer) {
+      clearTimeout(this.triggerActivityTimer);
+      this.triggerActivityTimer = null;
+    }
+    this.clearReplyPending();
     this.connectionStatus = 'disconnected';
     this.isLoading = false;
   }

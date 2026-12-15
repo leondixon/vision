@@ -1,6 +1,7 @@
 import { untrack } from 'svelte';
 import * as swarmApi from '../swarmApi';
 import { resolveAttachmentUrl } from '../api';
+import { applyBoardPostToSnapshot } from '../clankCard';
 import type {
   AddSwarmMemberRequest,
   AddSwarmMemberResponse,
@@ -24,6 +25,22 @@ import { wsClient } from '../ws';
 export type SwarmAlert =
   | { kind: 'stall'; swarm_id: string; seq: number; target: string; reason: string; at: number }
   | { kind: 'quota'; swarm_id: string; member: string; pool: string; detail: string; at: number };
+
+export type SwarmAlertListener = (alert: SwarmAlert) => void;
+
+export interface SwarmBoardViewState {
+  searchQuery: string;
+  postFilter: string;
+  authorFilter: string | null;
+  scrollTop: number;
+}
+
+export const DEFAULT_SWARM_BOARD_VIEW_STATE: SwarmBoardViewState = {
+  searchQuery: '',
+  postFilter: 'all',
+  authorFilter: null,
+  scrollTop: 0
+};
 
 const SNAPSHOT_REFRESH_DEBOUNCE_MS = 500;
 const LIST_REFRESH_DEBOUNCE_MS = 200;
@@ -164,25 +181,45 @@ export class SwarmStore {
 
   // --- Chat scoping ---
   currentChatId = $state<string | null>(null);
+  private allowUnscopedSelection = $state(false);
 
-  // --- Derived (strictly scoped to currentChatId) ---
+  // --- Derived ---
+  /** Every known swarm, including CLI-launched clanks with `chat_id === null`. */
+  allSwarms = $derived<SwarmMeta[]>(this.swarms);
   chatSwarms = $derived<SwarmMeta[]>(
     this.currentChatId ? this.swarms.filter((s) => s.chat_id === this.currentChatId) : []
   );
   activeSwarmMeta = $derived<SwarmMeta | null>(
-    this.chatSwarms.find((s) => s.id === this.selectedSwarmId) ??
-      (this.snapshot &&
-      this.snapshot.meta.id === this.selectedSwarmId &&
-      this.currentChatId !== null &&
-      this.snapshot.meta.chat_id === this.currentChatId
-        ? this.snapshot.meta
-        : null)
+    this.allowUnscopedSelection
+      ? (this.swarms.find((s) => s.id === this.selectedSwarmId) ??
+          (this.snapshot && this.snapshot.meta.id === this.selectedSwarmId
+            ? this.snapshot.meta
+            : null))
+      : (this.chatSwarms.find((s) => s.id === this.selectedSwarmId) ??
+          (this.snapshot &&
+          this.snapshot.meta.id === this.selectedSwarmId &&
+          this.currentChatId !== null &&
+          this.snapshot.meta.chat_id === this.currentChatId
+            ? this.snapshot.meta
+            : null))
   );
   liveSwarmCount = $derived(this.chatSwarms.filter((s) => s.status === 'live').length);
   hasLiveSwarm = $derived(this.liveSwarmCount > 0);
   chatAlerts = $derived<SwarmAlert[]>(
     this.alerts.filter((a) => this.chatSwarms.some((s) => s.id === a.swarm_id))
   );
+  /** Total count of members/alerts needing attention across all swarms. */
+  totalAttentionCount = $derived.by(() => {
+    const swarmIds = new Set<string>();
+    for (const s of this.swarms) swarmIds.add(s.id);
+    for (const a of this.alerts) swarmIds.add(a.swarm_id);
+    if (this.snapshot) swarmIds.add(this.snapshot.meta.id);
+    let total = 0;
+    for (const id of swarmIds) {
+      total += this.attentionCountForSwarm(id);
+    }
+    return total;
+  });
   /** Stall alerts for the selected swarm, newest per target. */
   private stallAlertAt = $derived.by(() => {
     const map = new Map<string, number>();
@@ -236,6 +273,61 @@ export class SwarmStore {
   private selectedByChat = new Map<string, string>();
   private subTabByChat = new Map<string, SwarmSubTab>();
   private channelByChat = new Map<string, string>();
+  private boardViewStateBySwarm = new Map<string, SwarmBoardViewState>();
+  private alertListeners = new Set<SwarmAlertListener>();
+
+  /** Subscribe to new stall/quota alerts as they arrive. Returns an unsubscribe function. */
+  onAlert(listener: SwarmAlertListener): () => void {
+    this.alertListeners.add(listener);
+    return () => {
+      this.alertListeners.delete(listener);
+    };
+  }
+
+  /** Count distinct targets/members needing attention for a specific swarm. */
+  attentionCountForSwarm(swarmId: string | null | undefined): number {
+    if (!swarmId) return 0;
+    const targets = new Set<string>();
+    for (const alert of this.alerts) {
+      if (alert.swarm_id !== swarmId) continue;
+      targets.add(alert.kind === 'stall' ? alert.target : alert.member);
+    }
+    if (this.snapshot && this.snapshot.meta.id === swarmId) {
+      for (const name of this.attentionByName.keys()) {
+        targets.add(name);
+      }
+    }
+    return targets.size;
+  }
+
+  /** Total attention count across all swarms linked to `chatId`. */
+  attentionCountForChat(chatId: string | null | undefined): number {
+    if (!chatId) return 0;
+    let total = 0;
+    for (const swarm of this.swarms) {
+      if (swarm.chat_id === chatId) {
+        total += this.attentionCountForSwarm(swarm.id);
+      }
+    }
+    return total;
+  }
+
+  /** Persisted Board tab UI state (`searchQuery`, `postFilter`, `authorFilter`, `scrollTop`) per swarm. */
+  getBoardViewState(swarmId: string | null | undefined): SwarmBoardViewState {
+    if (!swarmId) return { ...DEFAULT_SWARM_BOARD_VIEW_STATE };
+    const saved = this.boardViewStateBySwarm.get(swarmId);
+    return saved ? { ...saved } : { ...DEFAULT_SWARM_BOARD_VIEW_STATE };
+  }
+
+  setBoardViewState(swarmId: string, patch: Partial<SwarmBoardViewState>): void {
+    if (!swarmId) return;
+    const current = this.getBoardViewState(swarmId);
+    this.boardViewStateBySwarm.set(swarmId, { ...current, ...patch });
+  }
+
+  clearBoardViewState(swarmId: string): void {
+    this.boardViewStateBySwarm.delete(swarmId);
+  }
 
   /** Newest swarm linked to the given chat, if any. */
   linkedSwarmForChat(chatId: string | null | undefined): SwarmMeta | null {
@@ -342,8 +434,13 @@ export class SwarmStore {
         this.selectedSwarmId = null;
         this.snapshot = null;
         this.autoSelected = false;
+        this.allowUnscopedSelection = false;
       }
-      await this.syncForChat(this.currentChatId);
+      if (!this.allowUnscopedSelection) {
+        await this.syncForChat(this.currentChatId);
+      } else if (this.selectedSwarmId && !this.snapshot) {
+        await this.refreshSnapshot(this.selectedSwarmId);
+      }
     } catch (e) {
       this.listError = errMsg(e, 'Failed to load clanks');
     } finally {
@@ -377,6 +474,16 @@ export class SwarmStore {
   }
 
   /**
+   * Select any swarm by ID, including CLI-launched clanks (`chat_id === null`)
+   * or clanks belonging to another chat.
+   */
+  async selectAnySwarm(swarmId: string): Promise<void> {
+    if (!swarmId) return;
+    this.allowUnscopedSelection = true;
+    await this.selectSwarm(swarmId, { auto: false });
+  }
+
+  /**
    * Scope the active swarm selection strictly to `chatId`.
    * If `chatId` has linked swarms, selects the remembered or newest one for this chat.
    * If `chatId` is null (new chat) or has no linked swarms, clears the selection — never
@@ -386,6 +493,9 @@ export class SwarmStore {
     const nextChat = chatId ?? null;
     const chatChanged = nextChat !== this.currentChatId;
     this.currentChatId = nextChat;
+    if (chatChanged) {
+      this.allowUnscopedSelection = false;
+    }
 
     if (chatChanged) {
       this.activeSubTab = (nextChat ? this.subTabByChat.get(nextChat) : undefined) ?? 'overview';
@@ -531,11 +641,13 @@ export class SwarmStore {
     this.actionError = null;
     try {
       await swarmApi.deleteSwarm(id);
+      this.clearBoardViewState(id);
       this.swarms = this.swarms.filter((s) => s.id !== id);
       if (this.selectedSwarmId === id) {
         this.selectedSwarmId = null;
         this.snapshot = null;
         this.autoSelected = false;
+        this.allowUnscopedSelection = false;
         await this.syncForChat(this.currentChatId);
       }
     } catch (e) {
@@ -678,7 +790,22 @@ export class SwarmStore {
   private pushAlert(alert: SwarmAlert) {
     // `at` doubles as a unique key, so keep it strictly monotonic.
     this.lastAlertAt = Math.max(Date.now(), this.lastAlertAt + 1);
-    this.alerts = [...this.alerts, { ...alert, at: this.lastAlertAt }].slice(-MAX_ALERTS);
+    const saved: SwarmAlert = { ...alert, at: this.lastAlertAt };
+    this.alerts = [...this.alerts, saved].slice(-MAX_ALERTS);
+    for (const listener of this.alertListeners) {
+      try {
+        listener(saved);
+      } catch {
+        // isolate listener errors
+      }
+    }
+    if (typeof window !== 'undefined' && typeof CustomEvent !== 'undefined') {
+      try {
+        window.dispatchEvent(new CustomEvent<SwarmAlert>('clankers:swarm-alert', { detail: saved }));
+      } catch {
+        // ignore synthetic environment dispatch errors
+      }
+    }
   }
 
   private applyMeta(meta: SwarmMeta) {
@@ -709,10 +836,7 @@ export class SwarmStore {
       updated_at: message.created_at || m.updated_at
     }));
     this.patchSnapshot(swarmId, (s) => {
-      if (s.board.some((b) => b.seq === message.seq)) return;
-      s.board = [...s.board, message].sort((a, b) => a.seq - b.seq);
-      s.meta.head_seq = Math.max(s.meta.head_seq, message.seq);
-      s.overview.board_count = s.board.length;
+      applyBoardPostToSnapshot(s, message);
     });
   }
 
@@ -769,7 +893,6 @@ export class SwarmStore {
         break;
       case 'board_post':
         this.applyBoardPost(swarmId, event.message);
-        this.scheduleSnapshotRefresh(swarmId);
         break;
       case 'member_added':
         snap.members = upsertByName(snap.members, event.member);
