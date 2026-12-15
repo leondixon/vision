@@ -51,7 +51,8 @@
     FileText,
     Maximize2,
     Minimize2,
-    Terminal
+    Terminal,
+    Globe
   } from 'lucide-svelte';
   import { untrack } from 'svelte';
   import { api } from '../api';
@@ -61,6 +62,7 @@
   import { swarmStore } from '../stores/swarm.svelte';
   import { teamStore } from '../stores/team.svelte';
   import { terminalStore } from '../stores/terminal.svelte';
+  import BrowserPanel from './BrowserPanel.svelte';
   import ChangesPanel from './ChangesPanel.svelte';
   import MarkdownDocViewer from './MarkdownDocViewer.svelte';
   import TerminalPanel from './TerminalPanel.svelte';
@@ -69,19 +71,20 @@
   import SwarmPanel from './swarm/SwarmPanel.svelte';
   import type { SlackChannel } from '../types';
 
-  type PanelTab = 'sidechat' | 'terminal' | 'docs' | 'linear' | 'slack' | 'diff' | 'swarm';
+  type PanelTab = 'sidechat' | 'terminal' | 'docs' | 'browser' | 'linear' | 'slack' | 'diff' | 'swarm';
   const TABS: { id: PanelTab; label: string }[] = [
     { id: 'sidechat', label: 'Side Chat' },
     { id: 'terminal', label: 'Terminal' },
     { id: 'docs', label: 'Docs' },
+    { id: 'browser', label: 'Browser' },
     { id: 'linear', label: 'Linear' },
     { id: 'slack', label: 'Slack' },
     { id: 'diff', label: 'Changes' },
     { id: 'swarm', label: 'Clank' }
   ];
 
-  // Six labelled tabs (~490px) plus the back/expand/close chrome (~117px) need ~606px of drawer.
-  const COMPACT_TABS_WIDTH = 610;
+  // Eight labelled tabs plus the back/expand/close chrome need ~685px of drawer.
+  const COMPACT_TABS_WIDTH = 685;
   // Measured, not the stored width: CSS clamps the drawer below its persisted width in narrow or overlay layouts.
   let renderedWidth = $state(store.contextDrawerWidth);
 
@@ -383,7 +386,7 @@
   function selectTab(tab: 'home' | PanelTab) {
     const changed = store.contextDrawerTab !== tab;
     store.contextDrawerTab = tab;
-    if (changed && tab === 'docs') void store.refreshChatMarkdownFiles();
+    if (changed && (tab === 'docs' || tab === 'browser')) void store.refreshChatMarkdownFiles();
   }
 
   function openHandoff() {
@@ -711,6 +714,8 @@
               <Terminal size={12} />
             {:else if tab.id === 'docs'}
               <FileText size={12} />
+            {:else if tab.id === 'browser'}
+              <Globe size={12} />
             {:else}
               <GitBranch size={12} />
             {/if}
@@ -778,7 +783,7 @@
   <div
     class="drawer-body"
     class:home-body={activeTab === 'home'}
-    class:swarm-body={activeTab === 'swarm' || activeTab === 'sidechat' || activeTab === 'docs' || activeTab === 'terminal'}
+    class:swarm-body={activeTab === 'swarm' || activeTab === 'sidechat' || activeTab === 'docs' || activeTab === 'terminal' || activeTab === 'browser'}
   >
     {#if activeTab === 'home'}
       <div class="launcher-shell">
@@ -829,6 +834,17 @@
                   <span class="launcher-count">{docFileCount}</span>
                 {/if}
               </span>
+            </button>
+
+            <button
+              type="button"
+              class="launcher-item"
+              onclick={() => selectTab('browser')}
+            >
+              <span class="launcher-icon" aria-hidden="true">
+                <Globe size={16} />
+              </span>
+              <span class="launcher-label">Browser</span>
             </button>
 
             <button
@@ -1332,6 +1348,15 @@
         class="swarm-tab-panel"
       >
         <MarkdownDocViewer />
+      </div>
+    {:else if activeTab === 'browser'}
+      <div
+        id="ctx-panel-browser"
+        role="tabpanel"
+        aria-labelledby="ctx-tab-browser"
+        class="swarm-tab-panel"
+      >
+        <BrowserPanel />
       </div>
     {:else if activeTab === 'swarm'}
       <div

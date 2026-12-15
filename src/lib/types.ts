@@ -582,6 +582,7 @@ declare global {
       pickDirectory: () => Promise<string | null>;
       copyText: (text: string) => Promise<void>;
       onMenuCommand?: (callback: (command: MenuCommand) => void) => () => void;
+      onViewerOpenUrl?: (callback: (url: string) => void) => () => void;
       saveAttachment?: (opts: {
         url: string;
         filename?: string;

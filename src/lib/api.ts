@@ -95,6 +95,15 @@ export function resolveAttachmentUrl(url: string): string {
   return `${full}${sep}token=${encodeURIComponent(authToken)}`;
 }
 
+export function resolveHtmlPreviewUrl(rawUrl: string, version?: string): string {
+  const sep = rawUrl.includes('?') ? '&' : '?';
+  let target = `${rawUrl}${sep}preview=1`;
+  if (version) {
+    target += `&v=${encodeURIComponent(version)}`;
+  }
+  return resolveAttachmentUrl(target);
+}
+
 function buildHeaders(extra?: HeadersInit): Record<string, string> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json'
@@ -291,6 +300,10 @@ export const api = {
       download ? '&download=1' : ''
     }`;
     return resolveAttachmentUrl(base);
+  },
+  getChatFilePreviewUrl: (chatId: string, path: string, version?: string) => {
+    const base = `/api/chats/${encodeURIComponent(chatId)}/files/raw?path=${encodeURIComponent(path)}`;
+    return resolveHtmlPreviewUrl(base, version);
   },
   listDocComments: async (chatId: string, filePath?: string): Promise<DocComment[]> => {
     const suffix = filePath ? `?file_path=${encodeURIComponent(filePath)}` : '';

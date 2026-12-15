@@ -3846,13 +3846,14 @@ async fn test_universal_file_viewer_endpoints_e2e() {
         .await
         .unwrap();
     assert_eq!(html_raw.status(), 200);
-    assert!(html_raw
+    let html_raw_csp = html_raw
         .headers()
         .get("content-security-policy")
         .unwrap()
         .to_str()
-        .unwrap()
-        .contains("sandbox"));
+        .unwrap();
+    assert!(html_raw_csp.contains("sandbox"));
+    assert!(!html_raw_csp.contains("allow-scripts"));
     assert!(html_raw
         .headers()
         .get("content-disposition")
@@ -3860,6 +3861,30 @@ async fn test_universal_file_viewer_endpoints_e2e() {
         .to_str()
         .unwrap()
         .starts_with("attachment"));
+
+    // 4b. HTML interactive preview (?preview=1) serves inline with isolated script execution
+    let html_preview = client
+        .get(format!("{base}/api/chats/{}/files/raw", chat.id))
+        .query(&[("path", "preview.html"), ("preview", "1")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(html_preview.status(), 200);
+    let html_preview_csp = html_preview
+        .headers()
+        .get("content-security-policy")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(html_preview_csp.contains("allow-scripts"));
+    assert!(!html_preview_csp.contains("allow-same-origin"));
+    assert!(html_preview
+        .headers()
+        .get("content-disposition")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .starts_with("inline"));
 
     // 5. PDF raw response serves inline without sandbox so browser PDF viewer renders it
     let pdf_raw = client

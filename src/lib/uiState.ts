@@ -29,7 +29,8 @@ export type ContextDrawerTab =
   | 'swarm'
   | 'sidechat'
   | 'docs'
-  | 'terminal';
+  | 'terminal'
+  | 'browser';
 export type SettingsTab = 'general' | 'approvals' | 'agents' | 'providers' | 'integrations' | 'brain';
 export type WorkspaceView = 'chat' | 'team';
 export type SidebarTab = 'chats' | 'team';
@@ -74,7 +75,8 @@ function isContextDrawerTab(value: unknown): value is ContextDrawerTab {
     value === 'swarm' ||
     value === 'sidechat' ||
     value === 'docs' ||
-    value === 'terminal'
+    value === 'terminal' ||
+    value === 'browser'
   );
 }
 

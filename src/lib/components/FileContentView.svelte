@@ -13,16 +13,18 @@
     FileText,
     Film,
     FolderOpen,
+    Globe,
     Maximize2,
     Music,
     RotateCcw,
+    RotateCw,
     Search,
     Type,
     ZoomIn,
     ZoomOut
   } from 'lucide-svelte';
   import { untrack } from 'svelte';
-  import { resolveAttachmentUrl } from '../api';
+  import { resolveAttachmentUrl, resolveHtmlPreviewUrl } from '../api';
   import {
     formatFileSize,
     formatMediaDuration,
@@ -45,6 +47,15 @@
 
   const uid = Math.random().toString(36).slice(2, 9);
   const rawUrl = $derived(resolveAttachmentUrl(file.raw_url));
+  let htmlReloadKey = $state(0);
+  const htmlPreviewUrl = $derived(
+    resolveHtmlPreviewUrl(
+      file.raw_url,
+      htmlReloadKey > 0
+        ? `${file.content_hash ?? ''}-${htmlReloadKey}`
+        : (file.content_hash ?? undefined)
+    )
+  );
   const isMac =
     typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
   const canShowInFolder = typeof window !== 'undefined' && Boolean(window.clankers?.showItemInFolder);
@@ -99,6 +110,7 @@
       csvSortDir = 'asc';
       fontLoadedFamily = null;
       fontLoadError = null;
+      htmlReloadKey = 0;
     });
   });
 
@@ -445,12 +457,40 @@
 {:else if file.viewer_kind === 'html'}
   <div class="frame-shell">
     <div class="frame-notice">
-      <span>Sandboxed HTML preview · scripts and external navigation disabled</span>
+      <span class="frame-notice-text">Interactive HTML preview · isolated sandbox</span>
+      <div class="frame-notice-actions">
+        <button
+          type="button"
+          class="frame-action-btn"
+          onclick={() => (htmlReloadKey += 1)}
+          title="Reload HTML preview"
+        >
+          <RotateCw size={11} aria-hidden="true" /> Reload
+        </button>
+        <button
+          type="button"
+          class="frame-action-btn"
+          onclick={() => store.openInBrowser(htmlPreviewUrl, file.name)}
+          title="Open in in-app Browser tool"
+        >
+          <Globe size={11} aria-hidden="true" /> Open in Browser
+        </button>
+        {#if canOpenInApp}
+          <button
+            type="button"
+            class="frame-action-btn"
+            onclick={onOpenInApp}
+            title="Open in system browser"
+          >
+            <ExternalLink size={11} aria-hidden="true" /> External
+          </button>
+        {/if}
+      </div>
     </div>
     <iframe
       class="sandbox-frame"
-      sandbox=""
-      srcdoc={file.content ?? ''}
+      sandbox="allow-scripts allow-forms allow-popups allow-modals"
+      src={htmlPreviewUrl}
       title={`HTML preview of ${file.name}`}
     ></iframe>
   </div>
@@ -975,11 +1015,49 @@
 
   /* Sandboxed HTML & PDF frames */
   .frame-notice {
-    padding: 5px 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 5px 10px;
     font-size: 11px;
     color: var(--text-secondary);
     border-bottom: 1px solid var(--border-subtle);
     background: var(--bg-subtle, rgba(128, 128, 128, 0.08));
+  }
+
+  .frame-notice-text {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .frame-notice-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
+  .frame-action-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 7px;
+    border-radius: 5px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    color: var(--text-secondary);
+    font-size: 11px;
+    cursor: pointer;
+    transition: color 0.12s ease, background 0.12s ease, border-color 0.12s ease;
+  }
+
+  .frame-action-btn:hover {
+    color: var(--text-primary);
+    background: var(--bg-hover);
+    border-color: var(--border-default);
   }
 
   .sandbox-frame,

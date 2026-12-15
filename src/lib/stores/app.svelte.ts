@@ -429,6 +429,9 @@ class AppStore {
   );
   contextDrawerOpen = $state(AppStore.initialDrawerState.open);
   contextDrawerTab = $state<ContextDrawerTab>(AppStore.initialDrawerState.tab);
+  browserUrl = $state('');
+  browserLabel = $state('');
+  browserNavSeq = $state(0);
   newChatSessionVersion = $state(0);
   handoffModalOpen = $state(false);
   handoffError = $state<string | null>(null);
@@ -3563,6 +3566,13 @@ class AppStore {
     }
   }
 
+  openInBrowser(url: string, label?: string) {
+    this.browserUrl = url;
+    this.browserLabel = label ?? '';
+    this.browserNavSeq += 1;
+    this.openContextDrawer('browser');
+  }
+
   openContextDrawer(tab?: ContextDrawerTab) {
     if (tab) this.contextDrawerTab = tab;
     this.contextDrawerOpen = true;
@@ -3570,7 +3580,7 @@ class AppStore {
     if (this.contextDrawerTab === 'diff') {
       void this.refreshActiveDiff();
     }
-    if (this.contextDrawerTab === 'docs') {
+    if (this.contextDrawerTab === 'docs' || this.contextDrawerTab === 'browser') {
       void this.refreshChatMarkdownFiles();
     }
   }
@@ -3583,21 +3593,25 @@ class AppStore {
       if (tab) this.contextDrawerTab = tab;
       this.persistUiState();
       if (this.contextDrawerTab === 'diff') void this.refreshActiveDiff();
-      if (this.contextDrawerTab === 'docs') void this.refreshChatMarkdownFiles();
+      if (this.contextDrawerTab === 'docs' || this.contextDrawerTab === 'browser') {
+        void this.refreshChatMarkdownFiles();
+      }
       return;
     }
     if (tab && this.contextDrawerOpen && this.contextDrawerTab !== tab) {
       this.contextDrawerTab = tab;
       this.persistUiState();
       if (tab === 'diff') void this.refreshActiveDiff();
-      if (tab === 'docs') void this.refreshChatMarkdownFiles();
+      if (tab === 'docs' || tab === 'browser') void this.refreshChatMarkdownFiles();
       return;
     }
     this.contextDrawerOpen = !this.contextDrawerOpen;
     if (this.contextDrawerOpen) {
       this.contextDrawerTab = tab ?? 'home';
       if (this.contextDrawerTab === 'diff') void this.refreshActiveDiff();
-      if (this.contextDrawerTab === 'docs') void this.refreshChatMarkdownFiles();
+      if (this.contextDrawerTab === 'docs' || this.contextDrawerTab === 'browser') {
+        void this.refreshChatMarkdownFiles();
+      }
     }
     this.persistUiState();
   }

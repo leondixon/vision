@@ -918,6 +918,8 @@ struct ReadChatFileQuery {
     path: String,
     #[serde(default)]
     download: Option<String>,
+    #[serde(default)]
+    preview: Option<String>,
 }
 
 fn map_read_file_err(err: ReadMarkdownError) -> Response {
@@ -1020,10 +1022,13 @@ async fn serve_chat_file_raw(
         };
 
     let total_len = meta.len();
-    let force_download = matches!(
-        q.download.as_deref(),
-        Some("1" | "true" | "yes")
-    ) || matches!(kind, "html" | "binary");
+    let explicit_download = matches!(q.download.as_deref(), Some("1" | "true" | "yes"));
+    let html_preview = kind == "html"
+        && !explicit_download
+        && matches!(q.preview.as_deref(), Some("1" | "true" | "yes"));
+    let force_download = explicit_download
+        || (kind == "html" && !html_preview)
+        || kind == "binary";
 
     let range_header = headers
         .get(header::RANGE)
@@ -1090,13 +1095,18 @@ async fn serve_chat_file_raw(
     );
 
     // Chromium's built-in PDF viewer inside an iframe breaks under `sandbox`, so PDF gets a
-    // PDFium-compatible CSP while SVG/HTML/binary stay strictly sandboxed.
-    let csp = match kind {
-        "pdf" => "default-src 'self'; object-src 'self'; style-src 'unsafe-inline'",
-        "image" | "video" | "audio" | "font" => {
-            "default-src 'none'; media-src 'self'; img-src 'self'; style-src 'unsafe-inline'"
+    // PDFium-compatible CSP. Interactive HTML previews (`?preview=1`) run with scripts enabled
+    // inside an opaque sandbox (no `allow-same-origin`) so mockups work without accessing app origin.
+    let csp = if html_preview {
+        "default-src 'self' data: blob: http: https:; script-src 'unsafe-inline' 'unsafe-eval' data: blob: http: https:; style-src 'unsafe-inline' data: blob: http: https:; img-src 'self' data: blob: http: https:; font-src 'self' data: blob: http: https:; connect-src https: data: blob:; sandbox allow-scripts allow-forms allow-popups allow-modals"
+    } else {
+        match kind {
+            "pdf" => "default-src 'self'; object-src 'self'; style-src 'unsafe-inline'",
+            "image" | "video" | "audio" | "font" => {
+                "default-src 'none'; media-src 'self'; img-src 'self'; style-src 'unsafe-inline'"
+            }
+            _ => "default-src 'none'; sandbox",
         }
-        _ => "default-src 'none'; sandbox",
     };
     if let Ok(v) = csp.parse() {
         hdrs.insert(header::CONTENT_SECURITY_POLICY, v);
