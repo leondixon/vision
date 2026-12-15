@@ -4,6 +4,7 @@
   import { X } from 'lucide-svelte';
   import { focusTrap } from '../focusTrap';
   import { registerEscapeLayer } from '../escapeStack';
+  import { prefersReducedMotion } from '../stickToBottom';
 
   interface Props {
     open: boolean;
@@ -21,6 +22,8 @@
     ariaLabel?: string;
     /** Anchor the card ~18% from the top (command/search palettes) so it doesn't jump as content changes. */
     topAnchored?: boolean;
+    /** Fires once the exit animation finishes and the dialog has unmounted. */
+    onClosed?: () => void;
     children: Snippet;
     footer?: Snippet;
   }
@@ -36,6 +39,7 @@
     ariaLabelledBy,
     ariaLabel,
     topAnchored = false,
+    onClosed,
     children,
     footer
   }: Props = $props();
@@ -52,6 +56,54 @@
   let pointerDownOnBackdrop = false;
 
   const labelledBy = $derived(ariaLabelledBy ?? (title ? titleId : undefined));
+
+  // Fallback only: the card's `animationend` normally finishes the exit sooner.
+  const EXIT_FALLBACK_MS = 160;
+
+  let rendered = $state(untrack(() => open));
+  let closing = $state(false);
+  let exitTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function clearExitTimer() {
+    if (exitTimer) clearTimeout(exitTimer);
+    exitTimer = null;
+  }
+
+  function finishClose() {
+    clearExitTimer();
+    if (!closing && !rendered) return;
+    closing = false;
+    rendered = false;
+    onClosed?.();
+  }
+
+  // Stay mounted through the exit animation however `open` flipped (internal close or parent).
+  $effect(() => {
+    const isOpen = open;
+    untrack(() => {
+      if (isOpen) {
+        clearExitTimer();
+        closing = false;
+        rendered = true;
+        return;
+      }
+      if (!rendered || closing) return;
+      if (prefersReducedMotion()) {
+        finishClose();
+        return;
+      }
+      closing = true;
+      exitTimer = setTimeout(finishClose, EXIT_FALLBACK_MS);
+    });
+  });
+
+  $effect(() => clearExitTimer);
+
+  function handleCardAnimationEnd(e: AnimationEvent) {
+    if (closing && e.target === e.currentTarget && e.animationName.endsWith('modal-card-out')) {
+      finishClose();
+    }
+  }
 
   $effect(() => {
     if (!open) pointerDownOnBackdrop = false;
@@ -133,10 +185,12 @@
   }
 </script>
 
-{#if open}
+{#if rendered}
   <div
     class="modal-backdrop"
     class:top-anchored={topAnchored}
+    class:closing
+    inert={closing}
     role="presentation"
     onpointerdown={handleBackdropPointerDown}
     onpointerup={handleBackdropPointerUp}
@@ -154,6 +208,7 @@
       bind:this={cardEl}
       style:max-width={maxWidth}
       use:focusTrap
+      onanimationend={handleCardAnimationEnd}
     >
       <header class="modal-header">
         <div class="modal-titles">
@@ -215,7 +270,16 @@
     justify-content: center;
     padding: 24px;
     background: rgba(0, 0, 0, 0.5);
-    animation: modal-backdrop-in var(--motion-fast) var(--ease-out);
+    animation: modal-backdrop-in var(--dur-base, 180ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
+  }
+
+  .modal-backdrop.closing {
+    pointer-events: none;
+    animation: modal-backdrop-out var(--dur-fast, 100ms) ease-in forwards;
+  }
+
+  .modal-backdrop.closing .modal-card {
+    animation: modal-card-out var(--dur-fast, 100ms) ease-in forwards;
   }
 
   .modal-backdrop.top-anchored {
@@ -238,7 +302,8 @@
     border-radius: var(--radius-lg);
     box-shadow: var(--shadow-modal);
     color: var(--text-primary);
-    animation: modal-card-in var(--motion-base) var(--ease-out);
+    animation: modal-card-in var(--dur-base, 180ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
+    transition: max-width var(--dur-base, 180ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
   }
 
   .modal-card:focus {
@@ -323,14 +388,25 @@
   }
 
   @keyframes modal-card-in {
-    from { opacity: 0; transform: scale(0.98); }
+    from { opacity: 0; transform: scale(0.95); }
     to { opacity: 1; transform: scale(1); }
+  }
+
+  @keyframes modal-backdrop-out {
+    to { opacity: 0; }
+  }
+
+  @keyframes modal-card-out {
+    to { opacity: 0; transform: scale(0.97); }
   }
 
   @media (prefers-reduced-motion: reduce) {
     .modal-backdrop,
-    .modal-card {
+    .modal-card,
+    .modal-backdrop.closing,
+    .modal-backdrop.closing .modal-card {
       animation: none;
+      transition: none;
     }
   }
 </style>
