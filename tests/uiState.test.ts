@@ -139,6 +139,10 @@ describe('uiState persistence helpers', () => {
     });
   });
 
+  test('keeps the approvals settings tab so openSettings("approvals") survives a reload', () => {
+    expect(sanitizeUiState({ settingsTab: 'approvals' }).settingsTab).toBe('approvals');
+  });
+
   test('migrates the retired team drawer tab to home and defaults the new view fields', () => {
     localStorage.setItem(
       UI_STATE_STORAGE_KEY,

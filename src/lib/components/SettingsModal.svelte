@@ -38,8 +38,7 @@
   import type { SettingsTab } from '../uiState';
   import Modal from './Modal.svelte';
 
-  // 'approvals' is local to this modal: SettingsTab is persisted UI state owned elsewhere.
-  type SectionId = SettingsTab | 'approvals';
+  type SectionId = SettingsTab;
 
   const SECTIONS: { id: SectionId; label: string }[] = [
     { id: 'general', label: 'General' },
@@ -192,22 +191,10 @@
   );
   const entryById = $derived(new Map(entries.map((e) => [e.id, e])));
 
-  let localSection = $state<'approvals' | null>(null);
-  const activeSection = $derived<SectionId>(localSection ?? store.settingsTab);
-
-  // openSettings(tab) from elsewhere must win over a locally selected Approvals section.
-  $effect(() => {
-    void store.settingsTab;
-    untrack(() => (localSection = null));
-  });
+  const activeSection = $derived<SectionId>(store.settingsTab);
 
   function selectSection(id: SectionId) {
-    if (id === 'approvals') {
-      localSection = 'approvals';
-    } else {
-      localSection = null;
-      store.settingsTab = id;
-    }
+    store.settingsTab = id;
   }
 
   let query = $state('');

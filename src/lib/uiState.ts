@@ -22,7 +22,7 @@ const MAX_STORED_DRAFTS = 50;
 const MAX_STORED_DRAWER_STATES = 100;
 
 export type ContextDrawerTab = 'home' | 'linear' | 'slack' | 'diff' | 'swarm' | 'sidechat' | 'docs';
-export type SettingsTab = 'general' | 'agents' | 'providers' | 'integrations' | 'brain';
+export type SettingsTab = 'general' | 'approvals' | 'agents' | 'providers' | 'integrations' | 'brain';
 export type WorkspaceView = 'chat' | 'team';
 export type SidebarTab = 'chats' | 'team';
 
@@ -72,6 +72,7 @@ function isContextDrawerTab(value: unknown): value is ContextDrawerTab {
 function isSettingsTab(value: unknown): value is SettingsTab {
   return (
     value === 'general' ||
+    value === 'approvals' ||
     value === 'agents' ||
     value === 'providers' ||
     value === 'integrations' ||

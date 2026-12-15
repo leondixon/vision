@@ -273,7 +273,9 @@
     <p id={`${titleId}-always-scope`} class="perm-scope-note">
       {#if project}
         <strong>Always allow</strong> saves this exact action for {project.name}. Revoke it anytime in
-        Settings → Approvals.
+        <button type="button" class="perm-settings-link" onclick={() => store.openSettings('approvals')}
+          >Settings → Approvals</button
+        >.
       {:else}
         This chat has no project, so <strong>Always allow</strong> only lasts for this session.
       {/if}
@@ -443,6 +445,33 @@
   .perm-scope-note strong {
     font-weight: 500;
     color: var(--text-secondary);
+  }
+
+  .perm-settings-link {
+    display: inline;
+    padding: 0;
+    border: none;
+    background: none;
+    font: inherit;
+    color: var(--text-secondary);
+    text-decoration: underline;
+    text-decoration-color: var(--border-medium);
+    text-underline-offset: 2px;
+    cursor: pointer;
+    border-radius: 3px;
+    transition:
+      color var(--dur-fast, 120ms) ease,
+      text-decoration-color var(--dur-fast, 120ms) ease;
+  }
+
+  .perm-settings-link:hover {
+    color: var(--text-primary);
+    text-decoration-color: currentColor;
+  }
+
+  .perm-settings-link:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 2px;
   }
 
   .perm-always-badge {
