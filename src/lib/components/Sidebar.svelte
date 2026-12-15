@@ -81,12 +81,12 @@
     count?: number;
   }
 
-  type SidebarGroupBy = 'date' | 'repo' | 'status';
+  type SidebarGroupBy = 'status' | 'date' | 'repo';
 
   function readGroupBy(): SidebarGroupBy {
     const stored = readStorage(GROUP_BY_KEY);
-    if (stored === 'repo' || stored === 'status') return stored;
-    return 'date';
+    if (stored === 'status' || stored === 'date' || stored === 'repo') return stored;
+    return 'status';
   }
 
   const DAY_MS = 86_400_000;
@@ -617,6 +617,7 @@
   {@const unread = !active && store.isChatUnread(chat.id)}
   {@const attention = swarmStore.attentionCountForChat(chat.id)}
   {@const beside = store.splitChatId === chat.id}
+  {@const hideStatusIndicators = !archived && groupBy === 'status'}
   <!-- Key/focus events are delegated from the row's buttons; the <li> itself is never focusable. -->
   <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
   <li
@@ -658,10 +659,10 @@
         onfocus={() => (focusedChatId = chat.id)}
         onclick={() => void store.selectChat(chat.id)}
       >
-        {#if status === 'running' || status === 'needs_input'}
+        {#if !hideStatusIndicators && (status === 'running' || status === 'needs_input')}
           <ChatStatusIcon {status} seed={chat.id} size={15} class="sb-status-icon" />
         {/if}
-        <span class="sb-chat-title" class:unread>{chat.title}</span>
+        <span class="sb-chat-title" class:unread={unread && !hideStatusIndicators}>{chat.title}</span>
         {#if beside}
           <span class="sb-beside-badge" title="Open in split view">
             <Columns2 size={11} aria-hidden="true" />
@@ -674,7 +675,7 @@
             <span class="sr-only">, {attention} clank {attention === 1 ? 'member needs' : 'members need'} attention</span>
           </span>
         {/if}
-        {#if unread}
+        {#if unread && !hideStatusIndicators}
           <span class="sb-unread-dot" aria-hidden="true"></span>
           <span class="sr-only">, unread</span>
         {/if}
@@ -1021,6 +1022,15 @@
             <button
               type="button"
               class="sb-filter-btn"
+              class:active={groupBy === 'status'}
+              aria-pressed={groupBy === 'status'}
+              onclick={() => setGroupBy('status')}
+            >
+              Status
+            </button>
+            <button
+              type="button"
+              class="sb-filter-btn"
               class:active={groupBy === 'date'}
               aria-pressed={groupBy === 'date'}
               onclick={() => setGroupBy('date')}
@@ -1035,15 +1045,6 @@
               onclick={() => setGroupBy('repo')}
             >
               Repo
-            </button>
-            <button
-              type="button"
-              class="sb-filter-btn"
-              class:active={groupBy === 'status'}
-              aria-pressed={groupBy === 'status'}
-              onclick={() => setGroupBy('status')}
-            >
-              Status
             </button>
           </div>
           {#if archivedChats.length > 0}
