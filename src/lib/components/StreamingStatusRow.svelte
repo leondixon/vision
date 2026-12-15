@@ -1,10 +1,11 @@
 <script lang="ts">
-  import { ChevronRight, Wrench } from 'lucide-svelte';
-  import GitDiffView from './GitDiffView.svelte';
+  import { ChevronRight } from 'lucide-svelte';
   import ChatStatusIcon from './ChatStatusIcon.svelte';
+  import ToolStepList from './ToolStepList.svelte';
+  import WorkingSpark from './WorkingSpark.svelte';
   import { formatElapsedDuration } from '../chatStreams';
-  import { isUnifiedDiff } from '../diff';
   import { stickToBottom } from '../stickToBottom';
+  import { store } from '../stores/app.svelte';
   import type { ToolCallRecord } from '../types';
 
   interface Props {
@@ -27,9 +28,11 @@
     onJumpToPending
   }: Props = $props();
 
-  let expanded = $state(false);
+  const detailMode = $derived(store.transcriptDetailMode);
+  // null = follow the transcript detail mode; a click pins the reader's choice for this turn.
+  let userExpanded = $state<boolean | null>(null);
+  const expanded = $derived(userExpanded ?? detailMode === 'verbose');
   let panelInnerEl = $state<HTMLDivElement | null>(null);
-  let openToolIds = $state<Record<string, boolean>>({});
   let now = $state(Date.now());
   const detailsId = `live-status-details-${Math.random().toString(36).slice(2, 9)}`;
 
@@ -43,9 +46,20 @@
   });
 
   const elapsedText = $derived(formatElapsedDuration(Math.max(0, now - startedAt)));
-  const hasActivity = $derived(toolCalls.length > 0 || thoughts.length > 0);
-  const displayLabel = $derived(hasPendingInput ? 'Waiting for your input' : label);
+  const visibleThoughts = $derived(thoughts.filter((t) => t.trim().length > 0));
+  const inlineThought = $derived(
+    detailMode === 'thinking' && visibleThoughts.length > 0
+      ? visibleThoughts[visibleThoughts.length - 1]
+      : null
+  );
+  const panelThoughts = $derived(detailMode === 'thinking' ? [] : visibleThoughts);
+  const hasActivity = $derived(toolCalls.length > 0 || panelThoughts.length > 0);
+  // The shimmer is the motion; a trailing ellipsis would double it up.
+  const displayLabel = $derived(
+    hasPendingInput ? 'Waiting for your input' : label.replace(/(?:\.{3}|…)\s*$/, '')
+  );
   const jumpsToPending = $derived(hasPendingInput && !!onJumpToPending);
+  const panelOpen = $derived(expanded && !jumpsToPending);
 
   // Announce only settled label transitions: tool status can flip several times a second.
   let announcement = $state('');
@@ -62,45 +76,16 @@
       onJumpToPending?.();
       return;
     }
-    expanded = !expanded;
-  }
-
-  function formatJson(val: unknown): string {
-    if (typeof val === 'string') return val;
-    try {
-      return JSON.stringify(val, null, 2);
-    } catch {
-      return String(val);
-    }
-  }
-
-  function statusClass(status: string): string {
-    const s = status.toLowerCase();
-    if (s === 'completed' || s === 'done' || s === 'ok') return 'ok';
-    if (s === 'failed' || s === 'error' || s === 'cancelled') return 'err';
-    return 'pending';
+    userExpanded = !expanded;
   }
 </script>
-
-{#snippet toolSummary(tc: ToolCallRecord)}
-  <Wrench size={11} aria-hidden="true" />
-  <span class="activity-tool-title">{tc.title || tc.id}</span>
-  {#if tc.kind}
-    <span class="activity-tool-kind">{tc.kind}</span>
-  {/if}
-  {#if tc.status}
-    <span class={`activity-tool-status ${statusClass(tc.status)}`}>
-      {tc.status}
-    </span>
-  {/if}
-{/snippet}
 
 <div class="live-status">
   <span class="sr-only" aria-live="polite" aria-atomic="true">{announcement}</span>
   <button
     type="button"
     class="live-status-trigger"
-    class:expanded
+    class:expanded={panelOpen}
     class:blocked={hasPendingInput}
     aria-expanded={jumpsToPending ? undefined : expanded}
     aria-controls={jumpsToPending ? undefined : detailsId}
@@ -109,7 +94,11 @@
       : `${displayLabel}, elapsed ${elapsedText}`}
     onclick={handleTriggerClick}
   >
-    <ChatStatusIcon status={hasPendingInput ? 'needs_input' : 'running'} size={15} decorative />
+    {#if hasPendingInput}
+      <ChatStatusIcon status="needs_input" size={15} decorative />
+    {:else}
+      <WorkingSpark size={15} />
+    {/if}
     <span class="status-shimmer" title={displayLabel}>{displayLabel}</span>
     <span class="status-meta">
       <span class="status-elapsed">{elapsedText}</span>
@@ -121,66 +110,40 @@
     </span>
   </button>
 
-  {#if expanded && !jumpsToPending}
-    <!-- Capped height; stays pinned to the newest tool unless the reader scrolls up inside it. -->
-    <div
-      id={detailsId}
-      class="live-status-panel"
-      role="region"
-      aria-label="Live activity details"
-      use:stickToBottom={{ contentEl: panelInnerEl }}
-    >
-      <div class="live-status-panel-inner" bind:this={panelInnerEl}>
-      {#if toolCalls.length > 0}
-        <div class="activity-tools">
-          {#each toolCalls as tc (tc.id)}
-            {#if tc.input != null || tc.output != null || tc.diff}
-            <details
-              class="activity-tool"
-              ontoggle={(e) => (openToolIds[tc.id] = e.currentTarget.open)}
-            >
-              <summary>{@render toolSummary(tc)}</summary>
-              {#if openToolIds[tc.id]}
-                <div class="activity-tool-body selectable">
-                  {#if tc.input !== undefined && tc.input !== null}
-                    <pre>{formatJson(tc.input)}</pre>
-                  {/if}
-                  {#if tc.output !== undefined && tc.output !== null}
-                    <pre>{formatJson(tc.output)}</pre>
-                  {/if}
-                  {#if tc.diff}
-                    {#if isUnifiedDiff(tc.diff)}
-                      <GitDiffView rawDiff={tc.diff} compact maxHeight="260px" />
-                    {:else}
-                      <pre>{tc.diff}</pre>
-                    {/if}
-                  {/if}
-                </div>
-              {/if}
-            </details>
-            {:else}
-              <div class="activity-tool">
-                <div class="activity-tool-summary">{@render toolSummary(tc)}</div>
-              </div>
-            {/if}
-          {/each}
-        </div>
-      {/if}
+  {#if inlineThought}
+    <p class="live-thought selectable" aria-label="Latest thought">{inlineThought}</p>
+  {/if}
 
-      {#if thoughts.length > 0}
-        <div class="activity-thoughts selectable">
-          {#each thoughts as thought, i (i)}
-            <p class="activity-thought">{thought}</p>
-          {/each}
-        </div>
-      {/if}
+  <div class="disclosure" class:open={panelOpen}>
+    <div class="disclosure-inner" inert={!panelOpen}>
+      <!-- Capped height; stays pinned to the newest tool unless the reader scrolls up inside it. -->
+      <div
+        id={detailsId}
+        class="live-status-panel"
+        role="region"
+        aria-label="Live activity details"
+        use:stickToBottom={{ contentEl: panelInnerEl }}
+      >
+        <div class="live-status-panel-inner" bind:this={panelInnerEl}>
+          {#if toolCalls.length > 0}
+            <ToolStepList {toolCalls} defaultOpen={detailMode === 'verbose'} />
+          {/if}
 
-      {#if !hasActivity}
-        <p class="activity-empty">Working…</p>
-      {/if}
+          {#if panelThoughts.length > 0}
+            <div class="activity-thoughts selectable">
+              {#each panelThoughts as thought, i (i)}
+                <p class="activity-thought">{thought}</p>
+              {/each}
+            </div>
+          {/if}
+
+          {#if !hasActivity}
+            <p class="activity-empty">Working</p>
+          {/if}
+        </div>
       </div>
     </div>
-  {/if}
+  </div>
 </div>
 
 <style>
@@ -188,7 +151,8 @@
     display: flex;
     flex-direction: column;
     align-items: flex-start;
-    gap: 6px;
+    /* No gap: the collapsed disclosure stays in flow, so spacing lives inside it. */
+    gap: 0;
     min-width: 0;
     width: 100%;
     max-width: 100%;
@@ -223,41 +187,56 @@
     outline-offset: 2px;
   }
 
-  .live-status-trigger.blocked .status-shimmer {
-    animation: none;
-    color: var(--warning);
-  }
-
   .status-jump {
     font-size: 11.5px;
     font-weight: 500;
     color: var(--warning);
   }
 
-  /* Composited opacity breathe (the old background-position shimmer repainted text every frame). */
+  /* Left-to-right sweep clipped to the text; label swaps and elapsed seconds stay instant. */
   .status-shimmer {
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    color: var(--text-primary);
-    will-change: opacity;
-    animation: live-status-breathe 2.4s ease-in-out infinite;
+    color: var(--text-secondary);
+    background: linear-gradient(
+      90deg,
+      var(--text-secondary) 0%,
+      var(--text-secondary) 40%,
+      var(--text-primary) 50%,
+      var(--text-secondary) 60%,
+      var(--text-secondary) 100%
+    );
+    background-size: 250% 100%;
+    background-clip: text;
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+    animation: status-shimmer var(--dur-shimmer, 2s) linear infinite;
   }
 
-  @keyframes live-status-breathe {
-    0%,
-    100% {
-      opacity: 1;
+  @keyframes status-shimmer {
+    from {
+      background-position: 100% 0;
     }
-    50% {
-      opacity: 0.62;
+    to {
+      background-position: 0% 0;
     }
+  }
+
+  .live-status-trigger.blocked .status-shimmer {
+    animation: none;
+    background: none;
+    color: var(--warning);
+    -webkit-text-fill-color: currentColor;
   }
 
   @media (prefers-reduced-motion: reduce) {
     .status-shimmer {
       animation: none;
+      background: none;
+      color: var(--text-primary);
+      -webkit-text-fill-color: currentColor;
     }
   }
 
@@ -277,7 +256,9 @@
 
   .live-status-trigger :global(.status-chevron) {
     opacity: 0.72;
-    transition: transform var(--motion-base, 180ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)), opacity var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
+    transition:
+      transform var(--dur-slow, 280ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)),
+      opacity var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
   }
 
   .live-status-trigger:hover :global(.status-chevron) {
@@ -288,14 +269,61 @@
     transform: rotate(90deg);
   }
 
-  .live-status-panel {
+  .live-thought {
+    margin: 4px 0 0 23px;
+    max-width: calc(100% - 23px);
+    color: var(--text-muted);
+    font-size: 12.5px;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    display: -webkit-box;
+    -webkit-line-clamp: 3;
+    line-clamp: 3;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+
+  /* Stays mounted so open/close animates height; `inert` keeps collapsed content out of tab order. */
+  .disclosure {
     align-self: stretch;
+    display: grid;
+    grid-template-rows: 0fr;
+    min-width: 0;
+    transition: grid-template-rows var(--dur-slow, 280ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
+  }
+
+  .disclosure.open {
+    grid-template-rows: 1fr;
+  }
+
+  .disclosure-inner {
+    min-height: 0;
+    min-width: 0;
+    overflow: hidden;
+    opacity: 0;
+    transition: opacity var(--dur-slow, 280ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
+  }
+
+  .disclosure.open .disclosure-inner {
+    opacity: 1;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .disclosure,
+    .disclosure-inner,
+    .live-status-trigger :global(.status-chevron) {
+      transition: none;
+    }
+  }
+
+  .live-status-panel {
     min-width: 0;
     max-width: 100%;
     max-height: min(320px, 42vh);
     overflow-y: auto;
     overscroll-behavior: contain;
-    margin-left: 4px;
+    margin: 6px 0 0 4px;
     padding: 4px 4px 4px 12px;
     border-left: 1.5px solid var(--border-subtle);
   }
@@ -305,104 +333,6 @@
     flex-direction: column;
     gap: 8px;
     min-width: 0;
-  }
-
-  .activity-tools {
-    display: flex;
-    flex-direction: column;
-    gap: 5px;
-    min-width: 0;
-    max-width: 100%;
-  }
-
-  .activity-tool {
-    min-width: 0;
-    max-width: 100%;
-    border: 1px solid var(--border-subtle);
-    border-radius: 8px;
-    background: var(--bg-surface);
-    padding: 6px 9px;
-    font-size: 12px;
-  }
-
-  .activity-tool summary,
-  .activity-tool-summary {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    cursor: pointer;
-    color: var(--text-secondary);
-    font-weight: 500;
-    list-style: none;
-  }
-
-  .activity-tool summary::-webkit-details-marker {
-    display: none;
-  }
-
-  .activity-tool-title {
-    color: var(--text-primary);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .activity-tool-kind {
-    font-family: var(--font-mono);
-    font-size: 10.5px;
-    padding: 1px 6px;
-    border-radius: 999px;
-    background: var(--bg-surface-hover);
-    color: var(--text-secondary);
-    flex-shrink: 0;
-  }
-
-  .activity-tool-status {
-    margin-left: auto;
-    font-family: var(--font-mono);
-    font-size: 10.5px;
-    padding: 1px 6px;
-    border-radius: 999px;
-    flex-shrink: 0;
-  }
-
-  .activity-tool-status.ok {
-    background: var(--success-soft);
-    color: var(--success);
-  }
-
-  .activity-tool-status.err {
-    background: color-mix(in srgb, var(--danger) 14%, transparent);
-    color: var(--danger);
-  }
-
-  .activity-tool-status.pending {
-    background: var(--accent-soft);
-    color: var(--accent-text);
-  }
-
-  .activity-tool-body {
-    margin-top: 6px;
-    padding-top: 6px;
-    border-top: 1px solid var(--border-subtle);
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    min-width: 0;
-    max-width: 100%;
-  }
-
-  .activity-tool-body pre {
-    margin: 0;
-    padding: 7px 8px;
-    border-radius: 7px;
-    background: var(--bg-chat);
-    border: 1px solid var(--border-subtle);
-    font-family: var(--font-mono);
-    font-size: 11px;
-    max-width: 100%;
-    overflow-x: auto;
-    max-height: 180px;
   }
 
   .activity-thoughts {
