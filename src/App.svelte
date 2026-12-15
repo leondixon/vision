@@ -2,19 +2,11 @@
   import { onMount, tick, untrack } from 'svelte';
   import {
     ArrowLeft,
-    Brain,
     CircleAlert,
     CircleCheck,
-    FileText,
-    GitBranch,
     Info,
-    Maximize2,
-    MessagesSquare,
     Minimize2,
-    Network,
     RefreshCw,
-    ScrollText,
-    Terminal,
     WifiOff,
     X
   } from 'lucide-svelte';
@@ -77,6 +69,7 @@
   }
 
   let shellEl = $state<HTMLElement | null>(null);
+  let mainEl = $state<HTMLElement | null>(null);
   let sidebarCollapsed = $state(readSidebarCollapsed());
   let sidebarAutoCollapsed = false;
   let shellWidth = $state(typeof window !== 'undefined' ? window.innerWidth : 1280);
@@ -146,8 +139,6 @@
   let clankAnchorChatId: string | null = null;
   const clankView = $derived(clankWorkspaceId !== null && !teamView);
   const terminalView = $derived(terminalStore.fullscreen && !teamView && !clankView);
-  const terminalRunningCount = $derived(terminalStore.runningCountForChat(store.activeChatId));
-  const terminalTotalCount = $derived(terminalStore.sessionsForChat(store.activeChatId).length);
   const clankWorkspaceMeta = $derived(
     clankWorkspaceId ? (swarmStore.allSwarms.find((s) => s.id === clankWorkspaceId) ?? null) : null
   );
@@ -185,14 +176,7 @@
   const isMacElectron = isElectron && isMac;
   const isWinElectron = isElectron && isWin;
   const diffFileCount = $derived(store.activeGitDiff?.files?.length ?? 0);
-  const sideChatCount = $derived(store.activeChatSideChats.length);
   const chatWorkspaceActive = $derived(!teamView && !clankView && !terminalView);
-  const showSideChatPill = $derived(
-    sideChatCount > 0 || (chatWorkspaceActive && Boolean(store.activeChatId))
-  );
-  const sideChatTabOpen = $derived(
-    chatWorkspaceActive && store.contextDrawerOpen && store.contextDrawerTab === 'sidechat'
-  );
   const splitOpen = $derived(chatWorkspaceActive && Boolean(store.splitChatId));
   const drawerOpenInChat = $derived(!teamView && !clankView && !terminalView && store.contextDrawerOpen);
   const splitLayout = $derived(
@@ -202,45 +186,7 @@
     )
   );
   const splitStacked = $derived(splitLayout.stacked);
-  /** Swarm to surface in the titlebar: strictly the clank linked to the active chat. */
   const pillSwarm = $derived(swarmStore.linkedSwarmForChat(store.activeChatId));
-  const pillSwarmLive = $derived(pillSwarm?.status === 'live');
-  /** Prefer live snapshot states so stopped/killed members don't inflate the active count. */
-  const pillSwarmActive = $derived.by(() => {
-    if (!pillSwarm) return 0;
-    const snap = swarmStore.snapshot;
-    if (snap && snap.meta.id === pillSwarm.id) {
-      return snap.members.filter(
-        (m) => m.name !== 'coordinator' && (m.state === 'working' || m.state === 'waiting')
-      ).length;
-    }
-    return pillSwarm.active_members;
-  });
-  const pillAttention = $derived(swarmStore.attentionCountForChat(store.activeChatId));
-  const otherClankAttention = $derived(Math.max(0, swarmStore.totalAttentionCount - pillAttention));
-  const docFileCount = $derived(store.chatMarkdownFiles.length);
-  const docOpenCommentCount = $derived(store.totalOpenDocCommentCount);
-  const docsTabOpen = $derived(
-    !teamView && !clankView && store.contextDrawerOpen && store.contextDrawerTab === 'docs'
-  );
-  const showDocsPill = $derived(
-    Boolean(store.activeChatId) && (docFileCount > 0 || docOpenCommentCount > 0 || docsTabOpen)
-  );
-  const docsPillLabel = $derived.by(() => {
-    const files = `${docFileCount} markdown ${docFileCount === 1 ? 'document' : 'documents'}`;
-    const comments =
-      docOpenCommentCount > 0
-        ? `, ${docOpenCommentCount} draft ${docOpenCommentCount === 1 ? 'comment' : 'comments'}`
-        : '';
-    return `Open Docs (${files}${comments})`;
-  });
-
-  function openDocsPanel() {
-    clankWorkspaceId = null;
-    terminalStore.fullscreen = false;
-    store.showChatWorkspace();
-    store.openContextDrawer('docs');
-  }
 
   /** Drawer controls belong to the chat workspace; using them from Team / Clank switches back first. */
   function openDrawerTab(tab: 'sidechat' | 'diff' | 'swarm' | 'terminal') {
@@ -259,25 +205,9 @@
     if (!started) store.showToast('Open a chat to start a side chat');
   }
 
-  function handleSideChatPill() {
-    if (sideChatCount === 0) {
-      void startSideChat();
-      return;
-    }
-    if (sideChatTabOpen) store.contextDrawerOpen = false;
-    else openDrawerTab('sidechat');
-  }
-
   function cycleTranscriptDetail() {
     const mode = store.cycleTranscriptDetailMode();
     store.showToast(`Transcript detail: ${TRANSCRIPT_MODE_LABELS[mode]}`);
-  }
-
-  function openSwarmPanel() {
-    if (pillSwarm && pillSwarm.id !== swarmStore.selectedSwarmId) {
-      void swarmStore.selectSwarm(pillSwarm.id);
-    }
-    openDrawerTab('swarm');
   }
 
   async function openClankWorkspace(swarmId: string) {
@@ -301,23 +231,22 @@
     openDrawerTab('swarm');
   }
 
-  /** Like Team view: from the expanded clank the drawer isn't visible, so this always opens it. */
+  /** Like Team view: from the expanded clank or fullscreen terminal the drawer isn't visible, so this always opens it. */
   function toggleRightPanel() {
-    if (clankView) {
+    const opening = clankView || teamView || terminalView || !store.contextDrawerOpen;
+    if (opening) {
+      const mainWidth =
+        mainEl?.clientWidth ??
+        shellWidth - (sidebarCollapsed || sidebarOverlay ? SIDEBAR_RAIL_WIDTH : store.sidebarWidth);
+      store.setContextDrawerWidth(Math.round(mainWidth / 2), false);
+    }
+    if (clankView || terminalView) {
       clankWorkspaceId = null;
+      terminalStore.fullscreen = false;
       store.openContextDrawer();
       return;
     }
     store.toggleContextDrawer();
-  }
-
-  function toggleClankExpanded() {
-    if (clankView) {
-      void collapseClankToDrawer();
-      return;
-    }
-    const id = swarmStore.selectedSwarmId ?? pillSwarm?.id;
-    if (id) void openClankWorkspace(id);
   }
 
   // Picking another chat (or leaving the chat workspace) exits the expanded clank.
@@ -359,11 +288,6 @@
       await openClankWorkspace(swarmId);
     }
     swarmStore.openMembers('attention');
-  }
-
-  function viewFirstAttention() {
-    const target = swarmStore.allSwarms.find((s) => swarmStore.attentionCountForSwarm(s.id) > 0);
-    if (target) void viewSwarmAttention(target.id);
   }
 
   function describeAlert(alert: SwarmAlert): string {
@@ -524,12 +448,6 @@
     void teamStore.messages;
     teamStore.markSeen();
   });
-
-  /** Same behaviour as the sidebar rail's Team toggle. */
-  function toggleTeamWorkspace() {
-    if (teamView) store.showChatWorkspace();
-    else store.openTeam('all');
-  }
 
   $effect(() => {
     const themeSetting = store.settings.theme;
@@ -742,182 +660,6 @@
     {/if}
 
     <div class="titlebar-actions">
-      {#if chatWorkspaceActive && store.transcriptDetailMode !== 'normal'}
-        <button
-          type="button"
-          class="titlebar-diff-pill titlebar-detail-pill"
-          aria-label={`Transcript detail: ${TRANSCRIPT_MODE_LABELS[store.transcriptDetailMode]}. Change detail level`}
-          aria-keyshortcuts="Control+O"
-          title="Transcript detail level (Ctrl+O to cycle)"
-          onclick={cycleTranscriptDetail}
-        >
-          {#if store.transcriptDetailMode === 'thinking'}
-            <Brain size={13} aria-hidden="true" />
-          {:else}
-            <ScrollText size={13} aria-hidden="true" />
-          {/if}
-          <span class="pill-word">{TRANSCRIPT_MODE_LABELS[store.transcriptDetailMode]}</span>
-        </button>
-      {/if}
-
-      {#if showSideChatPill}
-        <button
-          type="button"
-          class="titlebar-diff-pill"
-          class:active={sideChatTabOpen}
-          aria-pressed={sideChatCount > 0 ? sideChatTabOpen : undefined}
-          aria-label={sideChatCount > 0
-            ? `Side chats (${sideChatCount})`
-            : 'Start a side chat'}
-          aria-keyshortcuts={isMac ? 'Meta+;' : 'Control+;'}
-          title={sideChatCount > 0
-            ? `${sideChatTabOpen ? 'Hide' : 'View'} ${sideChatCount} side ${sideChatCount === 1 ? 'chat' : 'chats'}`
-            : `Start a side chat (${shortcut(';')})`}
-          onclick={handleSideChatPill}
-        >
-          <MessagesSquare size={13} aria-hidden="true" />
-          {#if sideChatCount > 0}
-            <span
-              >{sideChatCount}<span class="pill-word"
-                >&nbsp;side {sideChatCount === 1 ? 'chat' : 'chats'}</span
-              ></span
-            >
-          {:else}
-            <span class="pill-word">Side chat</span>
-          {/if}
-        </button>
-      {/if}
-
-      <button
-        type="button"
-        class="titlebar-team-pill"
-        class:active={teamView}
-        aria-pressed={teamView}
-        aria-label={teamStore.pendingCount > 0
-          ? `Bots workspace (${teamStore.pendingCount} pending ${teamStore.pendingCount === 1 ? 'suggestion' : 'suggestions'})`
-          : 'Bots workspace'}
-        title={teamView ? 'Back to chat' : 'Open Bots'}
-        onclick={toggleTeamWorkspace}
-      >
-        {#if teamStore.pendingCount > 0}
-          <span class="team-pill-dot" aria-hidden="true"></span>
-        {/if}
-        <span>Bots{teamStore.pendingCount > 0 ? ` · ${teamStore.pendingCount}` : ''}</span>
-      </button>
-
-      {#if showDocsPill}
-        <button
-          type="button"
-          class="titlebar-diff-pill"
-          class:active={docsTabOpen}
-          aria-label={docsPillLabel}
-          title={docsPillLabel.replace(/^Open /, '')}
-          onclick={openDocsPanel}
-        >
-          <FileText size={13} aria-hidden="true" />
-          {#if docFileCount > 0}
-            <span><span class="pill-word">Docs&nbsp;·&nbsp;</span>{docFileCount}</span>
-          {:else}
-            <span class="pill-word">Docs</span>
-          {/if}
-          {#if docOpenCommentCount > 0}
-            <span class="docs-pill-count" aria-hidden="true">{docOpenCommentCount}</span>
-          {/if}
-        </button>
-      {/if}
-
-      {#if terminalTotalCount > 0}
-        <button
-          type="button"
-          class="titlebar-diff-pill"
-          class:active={(drawerOpenInChat && store.contextDrawerTab === 'terminal') || terminalView}
-          aria-pressed={(drawerOpenInChat && store.contextDrawerTab === 'terminal') || terminalView}
-          aria-label={`Open Terminal (${terminalRunningCount} running)`}
-          title="Open Terminal"
-          onclick={() => openDrawerTab('terminal')}
-        >
-          <Terminal size={13} aria-hidden="true" />
-          <span
-            ><span class="pill-word">Terminal</span>{#if terminalRunningCount > 0}&nbsp;·&nbsp;{terminalRunningCount}{/if}</span
-          >
-        </button>
-      {/if}
-
-      {#if diffFileCount > 0}
-        <button
-          type="button"
-          class="titlebar-diff-pill"
-          class:active={drawerOpenInChat && store.contextDrawerTab === 'diff'}
-          aria-pressed={drawerOpenInChat && store.contextDrawerTab === 'diff'}
-          aria-label={`Open Git Diff (${diffFileCount} changed ${diffFileCount === 1 ? 'file' : 'files'})`}
-          title={`View ${diffFileCount} changed ${diffFileCount === 1 ? 'file' : 'files'}`}
-          onclick={() => openDrawerTab('diff')}
-        >
-          <GitBranch size={13} aria-hidden="true" />
-          <span
-            >{diffFileCount}<span class="pill-word"
-              >&nbsp;{diffFileCount === 1 ? 'file' : 'files'}</span
-            ></span
-          >
-        </button>
-      {/if}
-
-      {#if pillSwarm}
-        <span class="titlebar-swarm-group">
-          <button
-            type="button"
-            class="titlebar-swarm-pill"
-            class:live={pillSwarmLive}
-            class:active={drawerOpenInChat && store.contextDrawerTab === 'swarm'}
-            aria-pressed={drawerOpenInChat && store.contextDrawerTab === 'swarm'}
-            aria-label={`Open Clank: ${pillSwarm.title || pillSwarm.id} (${pillSwarmLive ? 'live' : String(pillSwarm.status)}${pillSwarmActive > 0 ? `, ${pillSwarmActive} active` : ''}${pillAttention > 0 ? `, ${pillAttention} need attention` : ''})`}
-            title={pillSwarm.title || 'Clank'}
-            onclick={openSwarmPanel}
-          >
-            <Network size={13} aria-hidden="true" />
-            {#if pillSwarmLive}
-              <span class="swarm-pill-dot" aria-hidden="true"></span>
-            {/if}
-            {#if pillSwarmLive && pillSwarmActive > 0}
-              <span><span class="pill-word">Clank&nbsp;·&nbsp;</span>{pillSwarmActive}</span>
-            {:else}
-              <span class="pill-word">Clank</span>
-            {/if}
-            {#if pillAttention > 0}
-              <span class="attention-badge" aria-hidden="true">▲ {pillAttention}</span>
-            {/if}
-          </button>
-          <button
-            type="button"
-            class="titlebar-swarm-expand"
-            class:active={clankView}
-            aria-pressed={clankView}
-            aria-label={clankView ? 'Collapse clank to drawer' : 'Expand clank to full workspace'}
-            title={clankView ? 'Collapse to drawer' : 'Expand clank'}
-            onclick={toggleClankExpanded}
-          >
-            {#if clankView}
-              <Minimize2 size={12} aria-hidden="true" />
-            {:else}
-              <Maximize2 size={12} aria-hidden="true" />
-            {/if}
-          </button>
-        </span>
-      {/if}
-
-      {#if otherClankAttention > 0}
-        <button
-          type="button"
-          class="titlebar-attention-pill"
-          aria-label={`${otherClankAttention} clank ${otherClankAttention === 1 ? 'member needs' : 'members need'} attention in other chats`}
-          title="Clank members need attention"
-          onclick={viewFirstAttention}
-        >
-          <span aria-hidden="true">▲ {otherClankAttention}</span>
-          <span class="sr-only">View</span>
-        </button>
-      {/if}
-
       <button
         type="button"
         class="titlebar-panel-toggle"
@@ -1028,7 +770,7 @@
     />
     {/if}
 
-    <main class="workspace-main">
+    <main class="workspace-main" bind:this={mainEl}>
       {#if teamView}
         <TeamPanel variant="full" />
       {:else if clankView}
@@ -1321,197 +1063,8 @@
     gap: 6px;
   }
 
-  .titlebar-team-pill {
-    height: 24px;
-    padding: 0 9px;
-    border-radius: 999px;
-    border: 1px solid var(--border-subtle);
-    background: var(--bg-surface);
-    color: var(--text-secondary);
-    font-size: 11.5px;
-    font-weight: 500;
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    cursor: pointer;
-    font-variant-numeric: tabular-nums;
-    transition: background-color var(--motion-fast) ease, color var(--motion-fast) ease, border-color var(--motion-fast) ease;
-  }
-
-  .titlebar-team-pill:hover,
-  .titlebar-team-pill.active {
-    background: var(--accent-soft);
-    border-color: var(--accent-border);
-    color: var(--accent-text);
-  }
-
-  .titlebar-team-pill:focus-visible {
-    outline: 2px solid var(--focus-ring);
-    outline-offset: 1px;
-  }
-
-  .team-pill-dot {
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background: var(--accent-color);
-  }
-
-  .titlebar-diff-pill {
-    height: 24px;
-    padding: 0 8px;
-    border-radius: 999px;
-    border: 1px solid var(--border-subtle);
-    background: var(--bg-surface);
-    color: var(--text-secondary);
-    font-size: 11.5px;
-    font-weight: 500;
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    cursor: pointer;
-    transition: background-color var(--motion-fast) ease, color var(--motion-fast) ease, border-color var(--motion-fast) ease;
-  }
-
-  .titlebar-diff-pill:hover,
-  .titlebar-diff-pill.active {
-    background: var(--accent-soft);
-    border-color: var(--accent-border);
-    color: var(--accent-text);
-  }
-
-  .docs-pill-count {
-    min-width: 15px;
-    height: 15px;
-    padding: 0 4px;
-    border-radius: 999px;
-    background: var(--accent-color);
-    color: var(--text-on-accent);
-    font-size: 9.5px;
-    font-weight: 600;
-    line-height: 15px;
-    text-align: center;
-    font-variant-numeric: tabular-nums;
-  }
-
-  .titlebar-swarm-pill {
-    height: 24px;
-    padding: 0 9px;
-    border-radius: 999px;
-    border: 1px solid var(--border-subtle);
-    background: var(--bg-surface);
-    color: var(--text-secondary);
-    font-size: 11.5px;
-    font-weight: 500;
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    cursor: pointer;
-    font-variant-numeric: tabular-nums;
-    transition: background-color var(--motion-fast) ease, color var(--motion-fast) ease, border-color var(--motion-fast) ease;
-  }
-
-  .titlebar-swarm-pill.live {
-    border-color: var(--success-border);
-    color: var(--text-primary);
-  }
-
-  .titlebar-swarm-pill:hover,
-  .titlebar-swarm-pill.active {
-    background: var(--accent-soft);
-    border-color: var(--accent-border);
-    color: var(--accent-text);
-  }
-
-  .titlebar-swarm-pill:focus-visible,
-  .titlebar-diff-pill:focus-visible {
-    outline: 2px solid var(--focus-ring);
-    outline-offset: 1px;
-  }
-
-  .titlebar-swarm-group {
-    display: inline-flex;
-    align-items: center;
-    gap: 2px;
-  }
-
-  .titlebar-swarm-expand {
-    width: 24px;
-    height: 24px;
-    border-radius: 999px;
-    border: 1px solid var(--border-subtle);
-    background: var(--bg-surface);
-    color: var(--text-secondary);
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    cursor: pointer;
-    transition: background-color var(--motion-fast) ease, color var(--motion-fast) ease;
-  }
-
-  .titlebar-swarm-expand:hover,
-  .titlebar-swarm-expand.active {
-    background: var(--accent-soft);
-    border-color: var(--accent-border);
-    color: var(--accent-text);
-  }
-
-  .attention-badge {
-    font-size: var(--text-2xs);
-    font-weight: 700;
-    color: var(--warning);
-    font-variant-numeric: tabular-nums;
-  }
-
-  .titlebar-attention-pill {
-    height: 24px;
-    padding: 0 8px;
-    border-radius: 999px;
-    border: 1px solid var(--warning-border);
-    background: var(--warning-soft);
-    color: var(--warning);
-    font-size: 11px;
-    font-weight: 700;
-    display: inline-flex;
-    align-items: center;
-    cursor: pointer;
-    font-variant-numeric: tabular-nums;
-  }
-
-  .titlebar-attention-pill:hover {
-    border-color: var(--warning);
-  }
-
-  .swarm-pill-dot {
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background: var(--success);
-    box-shadow: 0 0 0 0 var(--success-border);
-    animation: swarm-pill-ring 1.8s ease-out infinite;
-  }
-
-  @media (prefers-reduced-motion: reduce) {
-    .swarm-pill-dot {
-      animation: none;
-    }
-  }
-
-  @keyframes swarm-pill-ring {
-    0% {
-      box-shadow: 0 0 0 0 color-mix(in srgb, var(--success) 55%, transparent);
-    }
-    80%,
-    100% {
-      box-shadow: 0 0 0 5px color-mix(in srgb, var(--success) 0%, transparent);
-    }
-  }
-
-  /* Narrow windows: pills drop their words (each keeps its aria-label and title) so the panel
-     toggle never gets pushed off the right edge. */
   @media (max-width: 680px) {
-    .app-titlebar-brand,
-    .pill-word {
+    .app-titlebar-brand {
       display: none;
     }
 
@@ -1521,12 +1074,6 @@
 
     .titlebar-actions {
       gap: 4px;
-    }
-
-    .titlebar-team-pill,
-    .titlebar-diff-pill,
-    .titlebar-swarm-pill {
-      padding: 0 7px;
     }
   }
 
