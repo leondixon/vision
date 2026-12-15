@@ -427,7 +427,7 @@ pub fn is_valid_persona_id(id: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 }
 
-pub const VALID_PERSONA_AVATARS: [&str; 8] = [
+pub const VALID_PERSONA_AVATARS: [&str; 20] = [
     "roger",
     "envoy",
     "vanguard",
@@ -436,6 +436,18 @@ pub const VALID_PERSONA_AVATARS: [&str; 8] = [
     "spectre",
     "forge",
     "nova",
+    "bolt",
+    "echo",
+    "pixel",
+    "titan",
+    "spark",
+    "orbit",
+    "gizmo",
+    "cipher",
+    "atlas",
+    "prism",
+    "flux",
+    "zenith",
 ];
 
 pub fn is_valid_persona_avatar(s: &str) -> bool {
@@ -459,7 +471,7 @@ pub fn normalize_persona_avatar(raw: Option<&str>) -> Result<Option<String>, Str
     Ok(Some(norm))
 }
 
-/// Deterministically selects one of the 8 canonical avatar IDs from a seed (persona ID or name).
+/// Deterministically selects one of the 20 canonical avatar IDs from a seed (persona ID or name).
 pub fn default_persona_avatar(seed: &str) -> &'static str {
     match seed {
         "pm" => "envoy",

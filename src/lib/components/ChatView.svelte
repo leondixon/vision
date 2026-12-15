@@ -1454,10 +1454,11 @@
     height: 52px;
     border-radius: 14px;
     object-fit: cover;
+    image-rendering: pixelated;
     margin-bottom: -2px;
     box-shadow:
-      0 0 0 1px color-mix(in srgb, #d99b52 35%, transparent),
-      0 0 18px -4px color-mix(in srgb, #d99b52 45%, transparent),
+      0 0 0 1px color-mix(in srgb, #d49a24 35%, transparent),
+      0 0 18px -4px color-mix(in srgb, #d49a24 45%, transparent),
       0 6px 16px -8px rgba(0, 0, 0, 0.5);
     user-select: none;
   }

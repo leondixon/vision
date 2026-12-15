@@ -1,4 +1,6 @@
 import { describe, expect, test } from 'bun:test';
+import { existsSync } from 'node:fs';
+import { resolve } from 'node:path';
 import {
   ROBOT_AVATARS,
   getRobotAvatar,
@@ -7,11 +9,13 @@ import {
 } from '../src/lib/robotAvatars';
 
 describe('ROBOT_AVATARS', () => {
-  test('has 8 unique avatars with relative png paths', () => {
-    expect(ROBOT_AVATARS).toHaveLength(8);
-    expect(new Set(ROBOT_AVATARS.map((a) => a.id)).size).toBe(8);
+  test('has 20 unique avatars with relative png paths and existing assets', () => {
+    expect(ROBOT_AVATARS).toHaveLength(20);
+    expect(ROBOT_AVATARS[0].id).toBe('roger');
+    expect(new Set(ROBOT_AVATARS.map((a) => a.id)).size).toBe(20);
     for (const a of ROBOT_AVATARS) {
       expect(a.src).toBe(`./avatars/${a.id}.png`);
+      expect(existsSync(resolve(import.meta.dir, '..', 'public', 'avatars', `${a.id}.png`))).toBe(true);
       expect(a.defaultAccent).toMatch(/^#[0-9a-f]{6}$/i);
       expect(a.name.length).toBeGreaterThan(0);
       expect(a.archetype.length).toBeGreaterThan(0);
@@ -20,9 +24,11 @@ describe('ROBOT_AVATARS', () => {
 
   test('getRobotAvatar / isRobotAvatarId', () => {
     expect(getRobotAvatar('roger')?.name).toBe('Roger');
+    expect(getRobotAvatar('zenith')?.name).toBe('Zenith');
     expect(getRobotAvatar('nope')).toBeUndefined();
     expect(getRobotAvatar(null)).toBeUndefined();
     expect(isRobotAvatarId('nova')).toBe(true);
+    expect(isRobotAvatarId('bolt')).toBe(true);
     expect(isRobotAvatarId('Nova')).toBe(false);
     expect(isRobotAvatarId(undefined)).toBe(false);
   });

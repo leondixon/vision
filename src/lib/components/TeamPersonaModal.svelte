@@ -66,7 +66,7 @@
   let listEl = $state<HTMLUListElement | null>(null);
   let swatchesEl = $state<HTMLDivElement | null>(null);
   let avatarsEl = $state<HTMLDivElement | null>(null);
-  const AVATAR_COLUMNS = 4;
+  const AVATAR_COLUMNS = 5;
 
   let editingId = $state<string | null>(
     untrack(() => (openAsNew ? null : (initialPersonaId ?? teamStore.personas[0]?.id ?? null)))
@@ -787,7 +787,7 @@
                   name={opt.name}
                   initials={opt.name.slice(0, 2)}
                   accent={checked ? accent : opt.defaultAccent}
-                  size={44}
+                  size={40}
                   rounded="rounded"
                 />
                 <span class="avatar-option-name">{opt.name}</span>
@@ -1309,8 +1309,11 @@
 
   .avatar-options {
     display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-template-columns: repeat(5, minmax(0, 1fr));
     gap: 6px;
+    max-height: 260px;
+    overflow-y: auto;
+    padding: 2px;
   }
 
   .avatar-option {
@@ -1318,8 +1321,8 @@
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: 3px;
-    padding: 8px 4px 7px;
+    gap: 2px;
+    padding: 6px 3px 5px;
     border-radius: 9px;
     border: 1px solid var(--border-subtle);
     background: var(--bg-surface);

@@ -77,7 +77,7 @@
     border-radius: calc(var(--ra-size) * 0.27);
     overflow: hidden;
     box-sizing: border-box;
-    background: #111316;
+    background: #151619;
     user-select: none;
   }
 
@@ -94,6 +94,7 @@
     width: 100%;
     height: 100%;
     object-fit: cover;
+    image-rendering: pixelated;
     border-radius: inherit;
   }
 

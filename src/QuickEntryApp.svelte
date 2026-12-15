@@ -285,6 +285,7 @@
     height: 18px;
     border-radius: 5px;
     object-fit: cover;
+    image-rendering: pixelated;
     box-shadow: 0 0 0 1px color-mix(in srgb, var(--qe-rim) 35%, transparent);
     user-select: none;
     -webkit-user-drag: none;
