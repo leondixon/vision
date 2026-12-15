@@ -62,7 +62,7 @@
     agents: 'ACP and CLI coding agents configured in agents.json.',
     providers: 'Models are discovered from your local Antigravity and Claude CLIs.',
     integrations: 'External tools available to agents via the Roger CLI and approval gate.',
-    brain: `Choose where your Team personas think. Coding chats always run ${LOCAL_MACHINE}.`
+    brain: `Choose where your bots think. Coding chats always run ${LOCAL_MACHINE}.`
   };
 
   interface SettingEntry {
@@ -176,9 +176,9 @@
     {
       id: 'cloud-brain',
       section: 'brain',
-      label: 'Team brain location',
-      description: 'Run Team personas locally or on an always-on cloud VM.',
-      keywords: 'cloud vm remote local backend tailscale url auth token team connection'
+      label: 'Bot brain location',
+      description: 'Run bots locally or on an always-on cloud VM.',
+      keywords: 'cloud vm remote local backend tailscale url auth token team bots connection'
     }
   ];
 
@@ -839,16 +839,16 @@
       brainToken = config.authToken;
       // setBrainConfig reports connection failures via connectionStatus rather than throwing.
       if (teamStore.connectionStatus === 'error') {
-        brainError = teamStore.connectionError || 'Saved, but the team backend could not be reached.';
-        store.showToast('Saved, but could not connect to the team backend', { variant: 'error' });
+        brainError = teamStore.connectionError || 'Saved, but the bots backend could not be reached.';
+        store.showToast('Saved, but could not connect to the bots backend', { variant: 'error' });
       } else if (teamStore.connectionStatus === 'connected') {
         store.showToast(
-          config.mode === 'remote' ? 'Saved — Team connected to Cloud VM' : `Saved — Team running ${LOCAL_MACHINE}`,
+          config.mode === 'remote' ? 'Saved — Bots connected to Cloud VM' : `Saved — Bots running ${LOCAL_MACHINE}`,
           { variant: 'success' }
         );
       } else {
         store.showToast(
-          config.mode === 'remote' ? 'Saved — connecting to Cloud VM…' : `Saved — Team running ${LOCAL_MACHINE}`,
+          config.mode === 'remote' ? 'Saved — connecting to Cloud VM…' : `Saved — Bots running ${LOCAL_MACHINE}`,
           { variant: 'success' }
         );
       }
@@ -2030,13 +2030,13 @@
       </div>
 
       <fieldset class="brain-modes">
-        <legend class="sr-only">Team brain location</legend>
+        <legend class="sr-only">Bot brain location</legend>
         <label class="brain-mode" class:selected={brainMode === 'local'}>
           <input type="radio" name="brain-mode" value="local" bind:group={brainMode} onchange={resetBrainFeedback} />
           <span class="brain-mode-icon" aria-hidden="true"><Laptop size={15} /></span>
           <span class="brain-mode-text">
             <strong>Local backend</strong>
-            <span>Runs personas {LOCAL_MACHINE}. Default — no setup required.</span>
+            <span>Runs bots {LOCAL_MACHINE}. Default — no setup required.</span>
           </span>
         </label>
         <label class="brain-mode" class:selected={brainMode === 'remote'}>
@@ -2044,7 +2044,7 @@
           <span class="brain-mode-icon" aria-hidden="true"><Cloud size={15} /></span>
           <span class="brain-mode-text">
             <strong>Remote cloud VM</strong>
-            <span>Team rail connects to your always-on VM over Tailscale/HTTPS; coding chats stay local.</span>
+            <span>Bots connect to your always-on VM over Tailscale/HTTPS; coding chats stay local.</span>
           </span>
         </label>
       </fieldset>
@@ -2139,7 +2139,7 @@
     </form>
 
     <p class="provider-detail brain-note">
-      New to the Team VM? See <code>docs/team-vm-setup.md</code> to run the Roger backend on an
+      New to the bots VM? See <code>docs/team-vm-setup.md</code> to run the Roger backend on an
       always-on VM and reach it privately over Tailscale (or HTTPS behind an auth token).
     </p>
   {/if}

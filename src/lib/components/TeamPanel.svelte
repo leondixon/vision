@@ -16,6 +16,7 @@
     Cloud,
     Laptop,
     Square,
+    Pause,
     Pencil,
     Zap,
     FolderOpen,
@@ -41,8 +42,10 @@
   import {
     PERSONA_HEALTH_LABELS,
     cardActionLabel,
+    formatAge,
     formatAgo,
     formatDayLabel,
+    formatScheduleInterval,
     messageDayKey,
     personaHealth,
     personaScheduleLine,
@@ -72,6 +75,12 @@
     pr: 'PR',
     qa: 'QA',
     chat: 'Chat'
+  };
+
+  // Mirrors the source ids the bot editor offers; unknown ids render verbatim.
+  const SOURCE_LABELS: Record<string, string> = {
+    linear: 'Linear',
+    chats: 'Chats'
   };
 
   const TRIGGER_STATUS_LABELS: Record<TeamTrigger['status'], string> = {
@@ -112,6 +121,7 @@
   let resetting = $state(false);
   let resetCancelBtn = $state<HTMLButtonElement | null>(null);
   let runsOpen = $state(false);
+  let togglingEnabled = $state(false);
   let nowMs = $state(Date.now());
 
   const selectedPersona = $derived(
@@ -154,8 +164,8 @@
       return selectedRunning ? `${selectedPersona.name} is working…` : '';
     }
     if (runningPersonas.length === 1) return `${runningPersonas[0].name} is working…`;
-    if (runningPersonas.length > 1) return `${runningPersonas.length} teammates are working…`;
-    if (teamStore.replyPendingPersonaId) return 'Team is typing…';
+    if (runningPersonas.length > 1) return `${runningPersonas.length} bots are working…`;
+    if (teamStore.replyPendingPersonaId) return 'A bot is typing…';
     return '';
   });
   const activityPersona = $derived(replyPersona ?? selectedPersona ?? runningPersonas[0]);
@@ -181,11 +191,11 @@
   );
 
   const runCheckLabel = $derived(
-    selectedPersona ? `Run check for ${selectedPersona.name}` : 'Run check for all enabled personas'
+    selectedPersona ? `Run check for ${selectedPersona.name}` : 'Run check for all active bots'
   );
 
   const composerPlaceholder = $derived(
-    selectedPersona ? `Message ${selectedPersona.name} (${selectedPersona.role})…` : 'Message your team…'
+    selectedPersona ? `Message ${selectedPersona.name} (${selectedPersona.role})…` : 'Message your bots…'
   );
 
   // Keyed on the id: the persona object is rebuilt whenever its running state changes.
@@ -197,6 +207,23 @@
   );
   const activeRun = $derived(selectedPersonaId ? teamStore.activeTriggerFor(selectedPersonaId) : undefined);
   const failedRunCount = $derived(recentRuns.filter((t) => t.status === 'failed').length);
+
+  const scheduleInterval = $derived(
+    selectedPersona ? formatScheduleInterval(selectedPersona.scheduleMinutes) : ''
+  );
+  const lastRunAge = $derived.by(() => {
+    const at = selectedPersona?.lastRunAt;
+    const t = at ? Date.parse(at) : NaN;
+    return Number.isNaN(t) ? '' : formatAge(nowMs - t);
+  });
+  const botMessageCount = $derived(
+    selectedPersonaId ? teamStore.messages.filter((m) => m.personaId === selectedPersonaId).length : 0
+  );
+  const feedMessageCount = $derived(teamStore.filteredMessages.length);
+  const enabledCount = $derived(teamStore.personas.filter((p) => p.enabled).length);
+  const firstPendingCardId = $derived(
+    teamStore.filteredMessages.find((m) => m.actionCard?.status === 'pending')?.actionCard?.id ?? null
+  );
 
   const feedSize = $derived(teamStore.filteredMessages.length + teamPermissions.length);
 
@@ -273,6 +300,35 @@
     if (confirmingReset && resetCancelBtn) resetCancelBtn.focus();
   });
 
+  function jumpToPending() {
+    if (!firstPendingCardId) return;
+    const el = document.getElementById(`team-card-${firstPendingCardId}`);
+    if (!el) return;
+    const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    el.scrollIntoView({ block: 'center', behavior: reduceMotion ? 'auto' : 'smooth' });
+    el.focus({ preventScroll: true });
+  }
+
+  function openEditor(personaId: string) {
+    personaModal = { personaId, startNew: false };
+  }
+
+  async function toggleEnabled() {
+    const persona = selectedPersona;
+    if (!persona || togglingEnabled) return;
+    togglingEnabled = true;
+    const next = !persona.enabled;
+    try {
+      await teamStore.updatePersona(persona.id, { enabled: next });
+      if (!next) triggerOpen = false;
+      store.showToast(next ? `Resumed ${persona.name}` : `Paused ${persona.name}`);
+    } catch (err) {
+      reportError(err, `Failed to update ${persona.name}`);
+    } finally {
+      togglingEnabled = false;
+    }
+  }
+
   function jumpToLatest() {
     newCount = 0;
     scroller?.scrollToBottom({ smooth: true, forcePin: true });
@@ -331,7 +387,7 @@
       if (selectedPersona) await teamStore.runPersona(selectedPersona.id);
       else await teamStore.runAllPersonas();
     } catch (err) {
-      reportError(err, 'Team check failed');
+      reportError(err, 'Bot check failed');
     }
   }
 
@@ -470,9 +526,9 @@
     try {
       await teamStore.resetDemo();
       confirmingReset = false;
-      store.showToast('Team feed cleared', { variant: 'success' });
+      store.showToast('Bots feed cleared', { variant: 'success' });
     } catch (err) {
-      reportError(err, 'Failed to reset team feed');
+      reportError(err, 'Failed to reset bots feed');
     } finally {
       resetting = false;
     }
@@ -541,7 +597,7 @@
     <div class="team-column" bind:this={columnEl}>
       {#if selectedPersona && selectedHealth}
         {@const persona = selectedPersona}
-        <header class="persona-header" aria-labelledby="team-persona-heading">
+        <header class="persona-header bot-header" aria-labelledby="team-persona-heading">
           <div class="ph-main">
             <span class="ph-avatar persona-avatar" aria-hidden="true">
               <RobotAvatar
@@ -550,7 +606,7 @@
                 name={persona.name}
                 initials={persona.initials}
                 accent={persona.accent}
-                size={40}
+                size={44}
                 rounded="rounded"
               />
               <span class="ph-status" data-health={selectedHealth}></span>
@@ -560,51 +616,34 @@
                 <h1 id="team-persona-heading" class="ph-name">{persona.name}</h1>
                 <span class="ph-role">{persona.role}</span>
                 <span class="ph-health" data-health={selectedHealth}>
-                  {PERSONA_HEALTH_LABELS[selectedHealth]}
+                  {selectedHealth === 'off' ? 'Paused' : PERSONA_HEALTH_LABELS[selectedHealth]}
                 </span>
               </div>
               <div class="ph-chips">
                 <span
-                  class="meta-chip runtime"
+                  class="ph-chip runtime"
                   data-runtime={persona.runtime}
                   title={personaRuntimeDescription(persona, store.agents)}
                 >
                   {#if persona.runtime === 'llm'}
-                    <Cloud size={11} aria-hidden="true" />
+                    <Cloud size={12} aria-hidden="true" />
                   {:else}
-                    <Bot size={11} aria-hidden="true" />
+                    <Bot size={12} aria-hidden="true" />
                   {/if}
                   <span class="sr-only">Runtime:</span>
                   {selectedAgentName}
                 </span>
-                <span class="meta-item schedule-item" title={persona.lastRunAt ? `Last run ${absoluteTime(persona.lastRunAt)}` : 'Never run'}>
-                  <Clock size={11} aria-hidden="true" />
+                <span class="ph-chip schedule-item" title={persona.lastRunAt ? `Last run ${absoluteTime(persona.lastRunAt)}` : 'Never run'}>
+                  <Clock size={12} aria-hidden="true" />
                   <span class="sr-only">Schedule:</span>
                   {scheduleLine}
                 </span>
                 {#if persona.model}
-                  <span class="meta-item mono" title="Model">
-                    <Cpu size={11} aria-hidden="true" />
+                  <span class="ph-chip mono" title="Model">
+                    <Cpu size={12} aria-hidden="true" />
                     <span class="sr-only">Model:</span>
                     {persona.model}
                   </span>
-                {/if}
-                {#if persona.workspaceDir}
-                  <button
-                    type="button"
-                    class="meta-item path-chip"
-                    onclick={() => void copyWorkspacePath(persona.workspaceDir)}
-                    title={`${persona.workspaceDir} — click to copy`}
-                    aria-label={`Copy workspace path ${persona.workspaceDir}`}
-                  >
-                    <FolderOpen size={11} aria-hidden="true" />
-                    <span class="path-text">{shortenHomePath(persona.workspaceDir)}</span>
-                    {#if pathCopied}
-                      <Check size={11} aria-hidden="true" />
-                    {:else}
-                      <Copy size={11} aria-hidden="true" class="path-copy-icon" />
-                    {/if}
-                  </button>
                 {/if}
               </div>
             </div>
@@ -618,7 +657,7 @@
               aria-expanded={triggerOpen}
               aria-controls="team-trigger-form"
               disabled={!persona.enabled}
-              title={persona.enabled ? `Send a test event to ${persona.name}` : `${persona.name} is disabled`}
+              title={persona.enabled ? `Send a test event to ${persona.name}` : `${persona.name} is paused`}
               onclick={toggleTrigger}
             >
               <Zap size={12} aria-hidden="true" />
@@ -652,8 +691,29 @@
             <button
               type="button"
               class="tool-btn"
+              class:warn={!persona.enabled}
+              onclick={() => void toggleEnabled()}
+              disabled={togglingEnabled}
+              aria-busy={togglingEnabled}
+              aria-pressed={!persona.enabled}
+              aria-label={persona.enabled ? `Pause ${persona.name}` : `Resume ${persona.name}`}
+              title={persona.enabled
+                ? 'Pause: skip scheduled runs and Run Check'
+                : 'Resume scheduled runs and Run Check'}
+            >
+              {#if persona.enabled}
+                <Pause size={11} aria-hidden="true" />
+                <span>Pause</span>
+              {:else}
+                <Play size={11} aria-hidden="true" />
+                <span>Resume</span>
+              {/if}
+            </button>
+            <button
+              type="button"
+              class="tool-btn"
               aria-haspopup="dialog"
-              onclick={() => (personaModal = { personaId: persona.id, startNew: false })}
+              onclick={() => openEditor(persona.id)}
               aria-label={`Edit ${persona.name}`}
             >
               <Pencil size={12} aria-hidden="true" />
@@ -661,6 +721,98 @@
             </button>
           </div>
         </header>
+
+        <section class="scope-bar" aria-label={`${persona.name}'s workspace scope`}>
+          <span class="scope-label">
+            <FolderOpen size={13} aria-hidden="true" />
+            Scope
+          </span>
+          <ul class="scope-chips" role="list">
+            {#if persona.workspaceDir}
+              <li>
+                <button
+                  type="button"
+                  class="scope-chip path-chip"
+                  onclick={() => void copyWorkspacePath(persona.workspaceDir)}
+                  title={`${persona.workspaceDir} — click to copy`}
+                  aria-label={`Copy workspace path ${persona.workspaceDir}`}
+                >
+                  <Folder size={12} aria-hidden="true" />
+                  <span class="path-text">{shortenHomePath(persona.workspaceDir)}</span>
+                  {#if pathCopied}
+                    <Check size={11} aria-hidden="true" />
+                  {:else}
+                    <Copy size={11} aria-hidden="true" class="path-copy-icon" />
+                  {/if}
+                </button>
+              </li>
+            {/if}
+            {#each persona.sources as source (source)}
+              <li class="scope-chip" title={`Watches ${SOURCE_LABELS[source] ?? source}`}>
+                {#if source === 'linear'}
+                  <Ticket size={12} aria-hidden="true" />
+                {:else if source === 'chats'}
+                  <MessageSquare size={12} aria-hidden="true" />
+                {:else}
+                  <Zap size={12} aria-hidden="true" />
+                {/if}
+                <span class="sr-only">Source:</span>
+                {SOURCE_LABELS[source] ?? source}
+              </li>
+            {:else}
+              <li class="scope-chip muted">No sources</li>
+            {/each}
+            {#if !persona.enabled}
+              <li class="scope-chip warn">
+                <Pause size={11} aria-hidden="true" />
+                Paused
+              </li>
+            {/if}
+          </ul>
+          <button
+            type="button"
+            class="scope-configure"
+            aria-haspopup="dialog"
+            onclick={() => openEditor(persona.id)}
+            aria-label={`Configure ${persona.name}'s scope`}
+          >
+            <SlidersHorizontal size={12} aria-hidden="true" />
+            <span>Configure</span>
+          </button>
+        </section>
+
+        <dl class="stats" aria-label={`${persona.name} at a glance`}>
+          <div class="stat">
+            <dt>Pending</dt>
+            <dd>{pendingTotal}<small>{pendingTotal === 1 ? 'suggestion' : 'suggestions'}</small></dd>
+          </div>
+          <div class="stat">
+            <dt>Messages</dt>
+            <dd>{botMessageCount}</dd>
+          </div>
+          <div class="stat">
+            <dt>Schedule</dt>
+            <dd>
+              {#if scheduleInterval}
+                {scheduleInterval}<small>interval</small>
+              {:else}
+                Manual<small>{persona.runtime === 'llm' ? 'run check' : 'triggers'}</small>
+              {/if}
+            </dd>
+          </div>
+          <div class="stat">
+            <dt>Last run</dt>
+            <dd title={persona.lastRunAt ? absoluteTime(persona.lastRunAt) : undefined}>
+              {#if selectedRunning}
+                Now<small>running</small>
+              {:else if lastRunAge}
+                {lastRunAge}{#if lastRunAge !== 'just now'}<small>ago</small>{/if}
+              {:else}
+                Never
+              {/if}
+            </dd>
+          </div>
+        </dl>
 
         {#if triggerOpen}
           <!-- Escape is delegated from the form's own controls. -->
@@ -734,7 +886,7 @@
 
         {#if recentRuns.length > 0}
           <section class="runs-section" aria-labelledby="team-runs-heading">
-            <h2 id="team-runs-heading" class="runs-heading">
+            <h2 id="team-runs-heading" class="sec-h">
               <button
                 type="button"
                 class="runs-toggle"
@@ -744,7 +896,7 @@
               >
                 <ChevronRight size={12} aria-hidden="true" class="runs-chevron" />
                 <span>Recent runs</span>
-                <span class="runs-count">{recentRuns.length}</span>
+                <span class="sec-count">{recentRuns.length}</span>
                 {#if activeRun}
                   <span class="run-status" data-status={activeRun.status}>
                     {TRIGGER_STATUS_LABELS[activeRun.status]}
@@ -753,6 +905,7 @@
                   <span class="run-status" data-status="failed">{failedRunCount} failed</span>
                 {/if}
               </button>
+              <span class="sec-rule" aria-hidden="true"></span>
             </h2>
             {#if runsOpen}
               <ul id="team-runs-list" class="runs-list" role="list">
@@ -777,15 +930,15 @@
         <header class="persona-header" aria-labelledby="team-all-heading">
           <div class="ph-main">
             <span class="ph-avatar team-avatar" aria-hidden="true">
-              <MessageSquare size={16} />
+              <Bot size={20} />
             </span>
             <div class="ph-text">
               <div class="ph-title-row">
-                <h1 id="team-all-heading" class="ph-name" tabindex="-1">All Team</h1>
+                <h1 id="team-all-heading" class="ph-name" tabindex="-1">All Bots</h1>
               </div>
               <p class="ph-sub">
                 {teamStore.personas.length}
-                {teamStore.personas.length === 1 ? 'persona' : 'personas'}
+                {teamStore.personas.length === 1 ? 'bot' : 'bots'}
                 {#if pendingTotal > 0}· {pendingTotal} pending{/if}
               </p>
             </div>
@@ -796,10 +949,10 @@
               class="conn-pill"
               data-tone={connectionTone}
               onclick={openBrainSettings}
-              aria-label={`Team brain: ${connectionLabel}, ${connectionStatusText}. Open Cloud Brain settings`}
+              aria-label={`Bots brain: ${connectionLabel}, ${connectionStatusText}. Open Cloud Brain settings`}
               title={isRemote && teamStore.brainConfig.remoteUrl
                 ? `${teamStore.brainConfig.remoteUrl} · ${connectionStatusText}`
-                : `Personas run on this Mac · ${connectionStatusText}`}
+                : `Bots run on this Mac · ${connectionStatusText}`}
             >
               <span class="conn-dot" class:pulse={teamStore.connectionStatus === 'connecting'} aria-hidden="true"
               ></span>
@@ -814,10 +967,10 @@
               type="button"
               class="tool-btn"
               onclick={() => teamStore.openPersonaBuilder()}
-              title="Create a new persona in chat"
+              title="Create a new bot in chat"
             >
               <UserPlus size={12} aria-hidden="true" />
-              <span>New persona</span>
+              <span>New bot</span>
             </button>
             <button
               type="button"
@@ -841,8 +994,8 @@
               class="tool-btn icon-only"
               onclick={() => (personaModal = { personaId: null, startNew: false })}
               aria-haspopup="dialog"
-              aria-label="Manage team personas"
-              title="Manage personas"
+              aria-label="Manage bots"
+              title="Manage bots"
             >
               <SlidersHorizontal size={13} aria-hidden="true" />
             </button>
@@ -853,13 +1006,36 @@
               aria-expanded={confirmingReset}
               aria-controls="team-reset-confirm"
               onclick={() => (confirmingReset ? cancelReset() : (confirmingReset = true))}
-              aria-label="Reset team feed…"
-              title="Reset team feed…"
+              aria-label="Reset bots feed…"
+              title="Reset bots feed…"
             >
               <RotateCcw size={12} aria-hidden="true" />
             </button>
           </div>
         </header>
+
+        {#if teamStore.personas.length > 0}
+          <dl class="stats" aria-label="All bots at a glance">
+            <div class="stat">
+              <dt>Bots</dt>
+              <dd>{teamStore.personas.length}<small>{enabledCount} active</small></dd>
+            </div>
+            <div class="stat">
+              <dt>Running</dt>
+              <dd>{runningPersonas.length}</dd>
+            </div>
+            <div class="stat">
+              <dt>Pending</dt>
+              <dd>{pendingTotal}<small>{pendingTotal === 1 ? 'suggestion' : 'suggestions'}</small></dd>
+            </div>
+            <div class="stat">
+              <dt>Brain</dt>
+              <dd class="stat-brain" data-tone={connectionTone}>
+                {connectionLabel}<small>{connectionStatusText}</small>
+              </dd>
+            </div>
+          </dl>
+        {/if}
 
         {#if confirmingReset}
           <div
@@ -871,9 +1047,9 @@
           >
             <AlertTriangle size={14} aria-hidden="true" />
             <div class="banner-text">
-              <strong id="team-reset-title">Reset the team feed?</strong>
+              <strong id="team-reset-title">Reset the bots feed?</strong>
               <span id="team-reset-desc">
-                This permanently deletes all team messages and action cards. Your personas and their
+                This permanently deletes all bot messages and action cards. Your bots and their
                 settings are kept. This can't be undone.
               </span>
             </div>
@@ -905,8 +1081,8 @@
         <div class="error-banner" role="alert">
           <AlertTriangle size={14} aria-hidden="true" />
           <div class="banner-text">
-            <strong>{isRemote ? 'Cloud Brain unreachable' : 'Team brain offline'}</strong>
-            <span>{teamStore.connectionError || 'The team backend did not respond.'}</span>
+            <strong>{isRemote ? 'Cloud Brain unreachable' : 'Bots brain offline'}</strong>
+            <span>{teamStore.connectionError || 'The bots backend did not respond.'}</span>
           </div>
           <button
             type="button"
@@ -921,10 +1097,28 @@
         </div>
       {/if}
 
+      <h2 id="team-feed-heading" class="sec-h">
+        <span>{selectedPersona ? 'Activity' : 'All activity'}</span>
+        <span class="sec-count">{feedMessageCount}</span>
+        <span class="sec-rule" aria-hidden="true"></span>
+        {#if firstPendingCardId}
+          <button
+            type="button"
+            class="sec-link"
+            onclick={jumpToPending}
+            aria-label={`Jump to the first of ${pendingTotal} pending ${pendingTotal === 1 ? 'suggestion' : 'suggestions'}`}
+          >
+            <span class="sec-link-dot" aria-hidden="true"></span>
+            <span>{pendingTotal} pending</span>
+            <ArrowDown size={11} aria-hidden="true" />
+          </button>
+        {/if}
+      </h2>
+
       <div
         class="team-feed"
         role="log"
-        aria-label={selectedPersona ? `Messages from ${selectedPersona.name}` : 'Team messages'}
+        aria-label={selectedPersona ? `Messages from ${selectedPersona.name}` : 'Bot messages'}
         aria-busy={teamStore.isLoading}
       >
         {#if teamStore.isLoading && teamStore.filteredMessages.length === 0}
@@ -935,12 +1129,12 @@
         {:else if teamStore.filteredMessages.length === 0}
           <div class="feed-empty">
             <p class="empty-title">
-              {selectedPersona ? `No messages from ${selectedPersona.name} yet` : 'Your team is quiet'}
+              {selectedPersona ? `No messages from ${selectedPersona.name} yet` : 'Your bots are quiet'}
             </p>
             <p class="empty-hint">
               {selectedPersona && selectedPersona.runtime !== 'llm'
-                ? 'Fire a trigger or run a check to wake this persona up.'
-                : 'Run a check to have your personas scan Linear and recent chats.'}
+                ? 'Fire a trigger or run a check to wake this bot up.'
+                : 'Run a check to have your bots scan Linear and recent chats.'}
             </p>
           </div>
         {/if}
@@ -963,7 +1157,7 @@
             </div>
           {:else}
             {@const persona = teamStore.getPersona(msg.personaId)}
-            {@const authorName = persona?.name ?? 'Team'}
+            {@const authorName = persona?.name ?? 'Bot'}
             <article
               class="feed-row persona-row"
               aria-label={`Message from ${authorName}${persona ? `, ${persona.role}` : ''}`}
@@ -1026,10 +1220,12 @@
         {/each}
 
         {#if teamPermissions.length > 0}
-          <section class="perm-section" aria-label="Team approvals waiting for you">
-            <h2 class="perm-heading">
+          <section class="perm-section" aria-label="Bot approvals waiting for you">
+            <h2 class="sec-h perm-heading">
               <ShieldCheck size={12} aria-hidden="true" />
-              Waiting for your approval
+              <span>Waiting for your approval</span>
+              <span class="sec-count">{teamPermissions.length}</span>
+              <span class="sec-rule" aria-hidden="true"></span>
             </h2>
             {#each teamPermissions as permission (permission.id)}
               {@const owner = teamStore.getPersona(permission.chat_id.slice('team:'.length))}
@@ -1095,7 +1291,7 @@
         }}
       >
         <label for="team-composer-input" class="sr-only">
-          {selectedPersona ? `Message ${selectedPersona.name}` : 'Message your AI team'}
+          {selectedPersona ? `Message ${selectedPersona.name}` : 'Message your bots'}
         </label>
         <textarea
           id="team-composer-input"
@@ -1111,7 +1307,7 @@
           class="send-btn"
           disabled={draft.trim().length === 0 || sending}
           aria-busy={sending}
-          aria-label={selectedPersona ? `Send message to ${selectedPersona.name}` : 'Send message to team'}
+          aria-label={selectedPersona ? `Send message to ${selectedPersona.name}` : 'Send message to bots'}
           title="Send (Enter)"
         >
           <Send size={13} aria-hidden="true" />
@@ -1145,9 +1341,12 @@
     </div>
   {:else}
     <div
+      id={`team-card-${card.id}`}
       class="action-card"
+      class:pending={card.status === 'pending'}
       class:started={card.status === 'started'}
       class:approved={card.status === 'approved'}
+      tabindex="-1"
       role="group"
       aria-label={`${KIND_LABELS[card.kind]} suggestion ${card.refCode}: ${card.title}`}
     >
@@ -1342,6 +1541,7 @@
     flex: 1;
     min-height: 0;
     overflow-y: auto;
+    container-type: inline-size;
   }
 
   .team-column {
@@ -1356,7 +1556,7 @@
     padding-top: 28px;
     display: flex;
     flex-direction: column;
-    gap: 12px;
+    gap: 14px;
   }
 
   /* --- Persona header ------------------------------------------------------ */
@@ -1365,25 +1565,23 @@
     display: flex;
     align-items: flex-start;
     justify-content: space-between;
-    gap: 16px;
-    padding-bottom: 14px;
-    border-bottom: 1px solid var(--border-subtle);
+    gap: 14px 16px;
     flex-wrap: wrap;
   }
 
   .ph-main {
     display: flex;
-    align-items: center;
-    gap: 12px;
+    align-items: flex-start;
+    gap: 14px;
     min-width: 0;
     flex: 1 1 320px;
   }
 
   .ph-avatar {
     position: relative;
-    width: 40px;
-    height: 40px;
-    border-radius: 11px;
+    width: 44px;
+    height: 44px;
+    border-radius: 12px;
     flex-shrink: 0;
     color: #ffffff;
     font-size: 14px;
@@ -1392,36 +1590,35 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.18);
-  }
-
-  .ph-avatar.persona-avatar {
-    box-shadow: none;
   }
 
   .ph-avatar.team-avatar {
     background: var(--accent-soft);
     color: var(--accent-text);
     border: 1px solid var(--accent-border);
-    box-shadow: none;
+    box-sizing: border-box;
   }
 
   .ph-status,
   .status-dot {
     --health: var(--success);
     position: absolute;
+    right: -3px;
+    bottom: -3px;
+    width: 12px;
+    height: 12px;
+    border-radius: 50%;
+    background: var(--health);
+    border: 2.5px solid var(--bg-chat);
+    box-sizing: border-box;
+  }
+
+  .status-dot {
     right: -2px;
     bottom: -2px;
     width: 10px;
     height: 10px;
-    border-radius: 50%;
-    background: var(--health);
-    border: 2px solid var(--bg-chat);
-  }
-
-  .status-dot {
-    width: 8px;
-    height: 8px;
+    border-width: 2px;
   }
 
   [data-health='idle'] {
@@ -1446,25 +1643,34 @@
   }
 
   .ph-text {
+    flex: 1;
     min-width: 0;
     display: flex;
     flex-direction: column;
     gap: 6px;
+    padding-top: 1px;
   }
 
   .ph-title-row {
     display: flex;
-    align-items: center;
-    gap: 8px;
+    align-items: baseline;
+    gap: 6px 10px;
     flex-wrap: wrap;
   }
 
   .ph-name {
     margin: 0;
-    font-size: 17px;
-    font-weight: 650;
-    letter-spacing: -0.01em;
+    font-size: 20px;
+    font-weight: 600;
+    letter-spacing: -0.02em;
+    line-height: 1.25;
     color: var(--text-strong);
+    outline: none;
+  }
+
+  .ph-role {
+    font-size: 13px;
+    color: var(--text-secondary);
   }
 
   .ph-sub {
@@ -1474,11 +1680,18 @@
   }
 
   .ph-health {
+    --tone: var(--success);
+    align-self: center;
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    font-size: 11.5px;
-    color: var(--text-secondary);
+    height: 20px;
+    padding: 0 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--tone);
+    background: color-mix(in srgb, var(--tone) 14%, transparent);
   }
 
   .ph-health::before {
@@ -1486,19 +1699,61 @@
     width: 6px;
     height: 6px;
     border-radius: 50%;
-    background: var(--health);
+    background: currentColor;
+  }
+
+  .ph-health[data-health='running'] {
+    --tone: var(--accent-text);
+  }
+
+  .ph-health[data-health='idle'] {
+    --tone: var(--warning);
+  }
+
+  .ph-health[data-health='off'] {
+    --tone: var(--text-muted);
   }
 
   .ph-health[data-health='error'] {
-    color: var(--danger);
+    --tone: var(--danger);
   }
 
   .ph-chips {
     display: flex;
     align-items: center;
-    gap: 5px;
+    gap: 4px 14px;
     flex-wrap: wrap;
     min-width: 0;
+    font-size: 12px;
+    color: var(--text-muted);
+  }
+
+  .ph-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+    max-width: 100%;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .ph-chip.mono {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+  }
+
+  .ph-chip.runtime {
+    color: var(--text-secondary);
+  }
+
+  .ph-chip.runtime[data-runtime='acp'] :global(svg) {
+    color: var(--accent-text);
+  }
+
+  .ph-chip.runtime[data-runtime='cursor'] :global(svg) {
+    color: var(--warning);
   }
 
   .ph-actions {
@@ -1529,37 +1784,240 @@
     box-sizing: border-box;
   }
 
+  /* --- Scope bar ----------------------------------------------------------- */
 
-  .meta-chip.runtime[data-runtime='acp'] {
-    color: var(--accent-text);
-    border-color: var(--accent-border);
-    background: var(--accent-soft);
+  .scope-bar {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-height: 44px;
+    padding: 8px 8px 8px 12px;
+    margin-top: 8px;
+    border: 1px solid var(--border-subtle);
+    border-radius: 11px;
+    background: var(--glass-card-bg);
+    box-sizing: border-box;
   }
 
-  .meta-chip.runtime[data-runtime='cursor'] {
+  .scope-label {
+    flex-shrink: 0;
+    align-self: flex-start;
+    height: 26px;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--text-muted);
+  }
+
+  .scope-chips {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .scope-chips > li {
+    display: flex;
+    min-width: 0;
+  }
+
+  .scope-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    max-width: 100%;
+    height: 26px;
+    padding: 0 9px 0 8px;
+    border-radius: 7px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    color: var(--text-primary);
+    font-size: 12px;
+    white-space: nowrap;
+    box-sizing: border-box;
+  }
+
+  .scope-chip :global(svg) {
+    flex-shrink: 0;
+    color: var(--text-muted);
+  }
+
+  .scope-chip.muted {
+    color: var(--text-muted);
+    border-style: dashed;
+    background: transparent;
+  }
+
+  .scope-chip.warn {
     color: var(--warning);
     border-color: var(--warning-border);
     background: var(--warning-soft);
   }
 
+  .scope-chip.warn :global(svg) {
+    color: currentColor;
+  }
+
+  .scope-configure {
+    flex-shrink: 0;
+    align-self: flex-start;
+    height: 26px;
+    padding: 0 8px;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 12px;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    cursor: pointer;
+    transition: background-color 120ms ease, color 120ms ease;
+  }
+
+  .scope-configure:hover {
+    background: var(--bg-surface-hover);
+    color: var(--text-primary);
+  }
+
+  /* --- Stats strip --------------------------------------------------------- */
+
+  .stats {
+    margin: 0;
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 1px;
+    border-radius: 11px;
+    overflow: hidden;
+    border: 1px solid var(--border-subtle);
+    background: var(--border-subtle);
+  }
+
+  .stat {
+    min-width: 0;
+    padding: 12px 14px;
+    background: var(--bg-chat);
+  }
+
+  .stat dt {
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  .stat dd {
+    margin: 2px 0 0;
+    font-size: 17px;
+    font-weight: 600;
+    letter-spacing: -0.02em;
+    color: var(--text-strong);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .stat dd small {
+    margin-left: 5px;
+    font-size: 11.5px;
+    font-weight: 500;
+    letter-spacing: 0;
+    color: var(--text-muted);
+  }
+
+  .stat-brain {
+    --tone: var(--success);
+  }
+
+  .stat-brain[data-tone='warn'] {
+    --tone: var(--warning);
+  }
+
+  .stat-brain[data-tone='bad'] {
+    --tone: var(--danger);
+  }
+
+  .stat-brain small {
+    color: var(--tone);
+  }
+
+  @container (max-width: 560px) {
+    .stats {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+
+    .scope-bar {
+      flex-wrap: wrap;
+    }
+  }
+
+  /* --- Section headers ----------------------------------------------------- */
+
+  .sec-h {
+    margin: 10px 0 0;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-secondary);
+  }
+
+  .sec-count {
+    color: var(--text-muted);
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .sec-rule {
+    flex: 1;
+    height: 1px;
+    background: var(--border-subtle);
+  }
+
+  .sec-link {
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 22px;
+    padding: 0 7px;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--accent-text);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+
+  .sec-link:hover {
+    background: var(--accent-soft);
+  }
+
+  .sec-link-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent-color);
+  }
 
   .path-chip {
     cursor: pointer;
-    height: 21px;
-    padding: 0 5px;
-    margin-left: -5px;
-    border: none;
-    border-radius: 5px;
-    background: transparent;
+    max-width: 320px;
     font-family: var(--font-mono);
-    font-size: 10.5px;
-    max-width: 340px;
-    transition: background-color 120ms ease, color 120ms ease;
+    font-size: 11.5px;
+    transition: background-color 120ms ease, border-color 120ms ease;
   }
 
   .path-chip:hover {
     background: var(--bg-surface-hover);
-    color: var(--text-primary);
+    border-color: var(--border-medium);
   }
 
   .path-text {
@@ -1607,28 +2065,22 @@
   /* --- Recent runs -------------------------------------------------------- */
 
   .runs-section {
-    border: 1px solid var(--border-subtle);
-    border-radius: 9px;
-    background: var(--bg-surface);
-  }
-
-  .runs-heading {
-    margin: 0;
-    font-size: inherit;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
   }
 
   .runs-toggle {
-    width: 100%;
-    display: flex;
+    display: inline-flex;
     align-items: center;
     gap: 6px;
-    padding: 7px 10px;
+    margin-left: -4px;
+    padding: 2px 4px;
     border: none;
-    border-radius: 9px;
+    border-radius: 5px;
     background: transparent;
-    color: var(--text-secondary);
-    font-size: 11.5px;
-    font-weight: 600;
+    color: inherit;
+    font: inherit;
     cursor: pointer;
     text-align: left;
   }
@@ -1646,16 +2098,13 @@
     transform: rotate(90deg);
   }
 
-  .runs-count {
-    font-weight: 500;
-    color: var(--text-muted);
-    font-variant-numeric: tabular-nums;
-  }
-
   .runs-list {
     list-style: none;
     margin: 0;
-    padding: 0 10px 8px;
+    padding: 2px 12px 8px;
+    border: 1px solid var(--border-subtle);
+    border-radius: 11px;
+    background: var(--glass-card-bg);
     display: flex;
     flex-direction: column;
     gap: 6px;
@@ -1666,6 +2115,9 @@
     flex-direction: column;
     gap: 3px;
     padding-top: 6px;
+  }
+
+  .run-row + .run-row {
     border-top: 1px solid var(--border-subtle);
   }
 
@@ -1947,11 +2399,6 @@
     font-style: italic;
   }
 
-  .ph-role {
-    font-size: 11.5px;
-    color: var(--text-muted);
-  }
-
   .card-prompt {
     border-radius: 7px;
     background: var(--bg-surface);
@@ -1999,14 +2446,6 @@
   }
 
   .perm-heading {
-    margin: 0;
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    font-size: 11px;
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
     color: var(--warning);
   }
 
@@ -2147,10 +2586,10 @@
     padding: 0 10px;
     border-radius: 7px;
     border: 1px solid var(--border-subtle);
-    background: transparent;
+    background: var(--glass-card-bg);
     color: var(--text-secondary);
     font-size: 12px;
-    font-weight: 600;
+    font-weight: 500;
     display: inline-flex;
     align-items: center;
     gap: 5px;
@@ -2167,12 +2606,26 @@
 
   .tool-btn.subtle {
     border-color: transparent;
+    background: transparent;
     color: var(--text-muted);
   }
 
   .tool-btn:hover:not(:disabled) {
-    background: var(--bg-surface-hover);
+    background: var(--glass-card-hover);
+    border-color: var(--border-medium);
     color: var(--text-strong);
+  }
+
+  .tool-btn.warn {
+    color: var(--warning);
+    border-color: var(--warning-border);
+    background: var(--warning-soft);
+  }
+
+  .tool-btn.warn:hover:not(:disabled) {
+    color: var(--warning);
+    border-color: var(--warning);
+    background: var(--warning-soft);
   }
 
   .tool-btn:disabled {
@@ -2235,6 +2688,8 @@
   .undo-btn:focus-visible,
   .send-btn:focus-visible,
   .path-chip:focus-visible,
+  .scope-configure:focus-visible,
+  .sec-link:focus-visible,
   .author-link:focus-visible,
   .card-prompt summary:focus-visible,
   .runs-toggle:focus-visible,
@@ -2385,13 +2840,28 @@
 
   .action-card {
     margin-top: 2px;
-    padding: 10px 11px;
-    border-radius: 9px;
-    border: 1px solid var(--border-medium);
-    background: var(--bg-chat);
+    padding: 11px 13px 12px;
+    border-radius: 11px;
+    border: 1px solid var(--border-subtle);
+    background: var(--glass-card-bg);
     display: flex;
     flex-direction: column;
     gap: 6px;
+    transition: border-color 120ms ease, box-shadow 120ms ease;
+  }
+
+  .action-card.pending {
+    border-color: var(--border-medium);
+  }
+
+  .action-card.pending:hover {
+    border-color: var(--accent-border);
+  }
+
+  .action-card:focus {
+    outline: none;
+    border-color: var(--accent-border);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent-color) 18%, transparent);
   }
 
   .action-card.started {
@@ -2474,7 +2944,7 @@
   }
 
   .card-title {
-    font-size: 12.5px;
+    font-size: 13px;
     font-weight: 600;
     line-height: 1.35;
     color: var(--text-strong);

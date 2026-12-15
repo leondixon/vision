@@ -31,6 +31,7 @@
     personaRuntimeLabel
   } from '../teamDisplay';
   import type { SidebarTab } from '../uiState';
+  import type { TeamPersona } from '../teamTypes';
   import {
     collectChatIdsNeedingInput,
     deriveChatSessionStatus,
@@ -132,13 +133,13 @@
 
   const SIDEBAR_TABS: { id: SidebarTab; label: string }[] = [
     { id: 'chats', label: 'Chats' },
-    { id: 'team', label: 'Team' }
+    { id: 'team', label: 'Bots' }
   ];
 
   const teamView = $derived(store.workspaceView === 'team');
   const teamUnread = $derived(!teamView && teamStore.hasUnread);
   const teamTabLabel = $derived.by(() => {
-    const parts = ['Team'];
+    const parts = ['Bots'];
     if (teamStore.pendingCount > 0) parts.push(`${teamStore.pendingCount} pending`);
     if (teamUnread) parts.push('new messages');
     return parts.join(', ');
@@ -173,8 +174,45 @@
     tablistEl?.querySelectorAll<HTMLButtonElement>('[role="tab"]')[nextIdx]?.focus();
   }
 
-  const teamIds = $derived(['all', ...teamStore.personas.map((p) => p.id)]);
-  /** The one Team row that is reachable with Tab (roving tabindex). */
+  type BotFilter = 'all' | 'active' | 'running' | 'pending' | 'failed' | 'paused';
+  const BOT_FILTERS: { id: BotFilter; label: string }[] = [
+    { id: 'all', label: 'All' },
+    { id: 'active', label: 'Active' },
+    { id: 'running', label: 'Running' },
+    { id: 'pending', label: 'Pending' },
+    { id: 'failed', label: 'Failed' },
+    { id: 'paused', label: 'Paused' }
+  ];
+  let botFilter = $state<BotFilter>('all');
+
+  function matchesBotFilter(persona: TeamPersona, filter: BotFilter): boolean {
+    switch (filter) {
+      case 'all':
+        return true;
+      case 'active':
+        return persona.enabled;
+      case 'running':
+        return teamStore.isPersonaRunning(persona.id);
+      case 'pending':
+        return teamStore.pendingCountByPersona(persona.id) > 0;
+      case 'failed':
+        return Boolean(persona.lastError);
+      case 'paused':
+        return !persona.enabled;
+    }
+  }
+
+  // Bots have no project scope yet, so pills filter by state. Empty filters are hidden to keep
+  // the row to one line, but the selected one stays put so it can't vanish under the cursor.
+  const visibleBotFilters = $derived(
+    BOT_FILTERS.filter(
+      (f) => f.id === 'all' || f.id === botFilter || teamStore.personas.some((p) => matchesBotFilter(p, f.id))
+    )
+  );
+  const filteredPersonas = $derived(teamStore.personas.filter((p) => matchesBotFilter(p, botFilter)));
+
+  const teamIds = $derived(['all', ...filteredPersonas.map((p) => p.id)]);
+  /** The one Bots row that is reachable with Tab (roving tabindex). */
   const teamTabStopId = $derived.by(() => {
     if (focusedTeamId && teamIds.includes(focusedTeamId)) return focusedTeamId;
     const selected = teamView ? teamStore.selectedPersona : null;
@@ -206,7 +244,7 @@
     try {
       await teamStore.runAllPersonas();
     } catch (err) {
-      store.showToast(err instanceof Error && err.message ? err.message : 'Team check failed', {
+      store.showToast(err instanceof Error && err.message ? err.message : 'Bot check failed', {
         variant: 'error'
       });
     }
@@ -949,7 +987,7 @@
       class:active={teamView}
       aria-current={teamView ? 'page' : undefined}
       onclick={() => (teamView ? store.showChatWorkspace() : store.openTeam('all'))}
-      data-tip={teamView ? 'Back to chat' : 'Team'}
+      data-tip={teamView ? 'Back to chat' : 'Bots'}
       aria-label={teamTabLabel}
     >
       <Users size={16} aria-hidden="true" />
@@ -1036,14 +1074,6 @@
           onkeydown={(e) => handleSidebarTabKeydown(e, idx)}
         >
           <span>{tab.label}</span>
-          {#if tab.id === 'team'}
-            {#if teamStore.pendingCount > 0}
-              <span class="sb-tab-badge" aria-hidden="true">{teamStore.pendingCount}</span>
-            {/if}
-            {#if teamUnread}
-              <span class="sb-tab-unread" aria-hidden="true"></span>
-            {/if}
-          {/if}
         </button>
       {/each}
     </div>
@@ -1267,7 +1297,23 @@
     role="tabpanel"
     aria-labelledby="sidebar-tab-team"
   >
-    <nav class="sb-scroll" aria-label="Team personas">
+    {#if teamStore.personas.length > 0}
+      <div class="sb-pills" role="group" aria-label="Filter bots">
+        {#each visibleBotFilters as filter (filter.id)}
+          <button
+            type="button"
+            class="sb-pill"
+            class:on={botFilter === filter.id}
+            aria-pressed={botFilter === filter.id}
+            onclick={() => (botFilter = filter.id)}
+          >
+            {filter.label}
+          </button>
+        {/each}
+      </div>
+    {/if}
+
+    <nav class="sb-scroll" aria-label="Bots">
       <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
       <ul class="sb-list" role="list" bind:this={teamListEl} onkeydown={handleTeamListKeydown}>
         <li class="sb-item" class:active={teamView && !teamStore.builderVisible && teamStore.selectedPersona === 'all'}>
@@ -1277,17 +1323,17 @@
             tabindex={teamTabStopId === 'all' ? 0 : -1}
             onfocus={() => (focusedTeamId = 'all')}
             aria-current={teamView && !teamStore.builderVisible && teamStore.selectedPersona === 'all' ? 'page' : undefined}
-            aria-label={`All Team, ${teamStore.personas.length} personas${teamStore.pendingCount > 0 ? `, ${teamStore.pendingCount} pending` : ''}`}
+            aria-label={`All Bots, ${teamStore.personas.length} ${teamStore.personas.length === 1 ? 'bot' : 'bots'}${teamStore.pendingCount > 0 ? `, ${teamStore.pendingCount} pending` : ''}`}
             onclick={() => store.openTeam('all')}
           >
             <span class="sb-team-avatar all" aria-hidden="true">
               <Users size={13} />
             </span>
             <span class="sb-team-text">
-              <span class="sb-team-name">All Team</span>
+              <span class="sb-team-name">All Bots</span>
               <span class="sb-team-role">
                 {teamStore.personas.length}
-                {teamStore.personas.length === 1 ? 'persona' : 'personas'}
+                {teamStore.personas.length === 1 ? 'bot' : 'bots'}
               </span>
             </span>
             {#if teamStore.pendingCount > 0}
@@ -1296,7 +1342,7 @@
           </button>
         </li>
 
-        {#each teamStore.personas as persona (persona.id)}
+        {#each filteredPersonas as persona (persona.id)}
           {@const running = teamStore.isPersonaRunning(persona.id)}
           {@const health = personaHealth(persona, running)}
           {@const pending = teamStore.pendingCountByPersona(persona.id)}
@@ -1349,13 +1395,15 @@
       {#if teamStore.personas.length === 0}
         <div class="sb-empty">
           {#if teamStore.isLoading}
-            Loading team…
+            Loading bots…
           {:else if teamStore.connectionStatus === 'error'}
-            Team brain unreachable
+            Bot brain unreachable
           {:else}
-            No personas yet — chat to create one
+            No bots yet — chat to create one
           {/if}
         </div>
+      {:else if filteredPersonas.length === 0}
+        <div class="sb-empty">No bots match this filter</div>
       {/if}
     </nav>
 
@@ -1367,10 +1415,10 @@
           class:active={teamView && teamStore.builderVisible}
           aria-current={teamView && teamStore.builderVisible ? 'page' : undefined}
           onclick={() => store.openTeamBuilder()}
-          title="Create a new persona in chat"
+          title="Create a new bot in chat"
         >
           <UserPlus size={14} aria-hidden="true" />
-          <span>New persona</span>
+          <span>New bot</span>
         </button>
         <button
           type="button"
@@ -1378,7 +1426,7 @@
           onclick={() => void runTeamCheck()}
           disabled={teamStore.isAnyRunning || teamStore.personas.length === 0}
           aria-busy={teamStore.isAnyRunning}
-          title="Run a check for all enabled personas"
+          title="Run a check for all enabled bots"
         >
           {#if teamStore.isAnyRunning}
             <span class="sb-spinner" aria-hidden="true"></span>
@@ -1394,10 +1442,10 @@
         class="sb-brain-pill"
         data-tone={brainTone}
         onclick={openBrainSettings}
-        aria-label={`Team brain: ${isRemoteBrain ? 'Cloud Brain' : 'Local'}, ${teamStore.connectionStatus}. Open brain settings`}
+        aria-label={`Bot brain: ${isRemoteBrain ? 'Cloud Brain' : 'Local'}, ${teamStore.connectionStatus}. Open brain settings`}
         title={isRemoteBrain && teamStore.brainConfig.remoteUrl
           ? teamStore.brainConfig.remoteUrl
-          : 'Personas run locally'}
+          : 'Bots run locally'}
       >
         <span class="sb-brain-dot" aria-hidden="true"></span>
         {#if isRemoteBrain}
@@ -1637,7 +1685,6 @@
     outline-offset: 1px;
   }
 
-  .sb-tab-badge,
   .sb-count {
     min-width: 16px;
     padding: 0 5px;
@@ -1652,19 +1699,50 @@
     box-sizing: border-box;
   }
 
-  .sb-tab-unread {
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background: var(--unread-dot);
-  }
-
   .sb-panel {
     flex: 1;
     min-height: 0;
     display: flex;
     flex-direction: column;
     gap: 10px;
+  }
+
+  .sb-pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    padding: 0 2px;
+  }
+
+  .sb-pill {
+    height: 22px;
+    padding: 0 8px;
+    display: inline-flex;
+    align-items: center;
+    border-radius: 999px;
+    border: 1px solid var(--border-subtle);
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 11px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: color 120ms ease, border-color 120ms ease, background-color 120ms ease;
+  }
+
+  .sb-pill:hover {
+    color: var(--text-primary);
+    border-color: var(--border-medium);
+  }
+
+  .sb-pill.on {
+    color: var(--text-strong);
+    background: var(--bg-surface-active);
+    border-color: var(--border-medium);
+  }
+
+  .sb-pill:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 1px;
   }
 
   .sb-actions {

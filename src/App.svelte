@@ -703,11 +703,11 @@
     {:else if teamView}
       <nav class="titlebar-breadcrumb" aria-label="Current view">
         {#if teamStore.builderVisible}
-          <span class="crumb-project">Team</span>
+          <span class="crumb-project">Bots</span>
           <span class="crumb-sep" aria-hidden="true">›</span>
-          <span class="crumb-chat" aria-current="page">New Persona</span>
+          <span class="crumb-chat" aria-current="page">New Bot</span>
         {:else if teamCrumbPersona}
-          <span class="crumb-project">Team</span>
+          <span class="crumb-project">Bots</span>
           <span class="crumb-sep" aria-hidden="true">›</span>
           <RobotAvatar
             avatar={teamCrumbPersona.avatar}
@@ -719,7 +719,7 @@
           />
           <span class="crumb-chat" aria-current="page">{teamCrumbPersona.name}</span>
         {:else}
-          <span class="crumb-chat" aria-current="page">Team</span>
+          <span class="crumb-chat" aria-current="page">Bots</span>
         {/if}
       </nav>
     {:else if breadcrumbChat}
@@ -794,15 +794,15 @@
         class:active={teamView}
         aria-pressed={teamView}
         aria-label={teamStore.pendingCount > 0
-          ? `Team workspace (${teamStore.pendingCount} pending ${teamStore.pendingCount === 1 ? 'suggestion' : 'suggestions'})`
-          : 'Team workspace'}
-        title={teamView ? 'Back to chat' : 'Open Team'}
+          ? `Bots workspace (${teamStore.pendingCount} pending ${teamStore.pendingCount === 1 ? 'suggestion' : 'suggestions'})`
+          : 'Bots workspace'}
+        title={teamView ? 'Back to chat' : 'Open Bots'}
         onclick={toggleTeamWorkspace}
       >
         {#if teamStore.pendingCount > 0}
           <span class="team-pill-dot" aria-hidden="true"></span>
         {/if}
-        <span>Team{teamStore.pendingCount > 0 ? ` · ${teamStore.pendingCount}` : ''}</span>
+        <span>Bots{teamStore.pendingCount > 0 ? ` · ${teamStore.pendingCount}` : ''}</span>
       </button>
 
       {#if showDocsPill}

@@ -906,15 +906,15 @@
             class="launcher-swarm"
             onclick={() => store.openTeam('all')}
             aria-label={teamStore.pendingCount > 0
-              ? `Open Team workspace (${teamStore.pendingCount} pending ${teamStore.pendingCount === 1 ? 'suggestion' : 'suggestions'})`
-              : 'Open Team workspace'}
+              ? `Open Bots workspace (${teamStore.pendingCount} pending ${teamStore.pendingCount === 1 ? 'suggestion' : 'suggestions'})`
+              : 'Open Bots workspace'}
           >
             <span class="launcher-icon" aria-hidden="true">
               <Users size={16} />
             </span>
             <span class="swarm-card-text">
               <span class="swarm-card-title">
-                Team
+                Bots
                 {#if teamStore.pendingCount > 0}
                   <span class="swarm-card-status live">
                     <span class="swarm-live-dot" aria-hidden="true"></span>
@@ -923,7 +923,7 @@
                 {/if}
               </span>
               <span class="swarm-card-sub">
-                AI personas suggesting work & one-click chats
+                AI bots suggesting work & one-click chats
               </span>
             </span>
             <ChevronRight size={14} class="swarm-card-chev" aria-hidden="true" />

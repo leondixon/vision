@@ -31,7 +31,7 @@
   import RobotAvatar from './RobotAvatar.svelte';
 
   interface Props {
-    /** Allow leaving the builder back to the Team feed (true when personas exist). */
+    /** Allow leaving the builder back to the All Bots feed (true when personas exist). */
     canGoBack?: boolean;
     onBack?: () => void;
     /** Open the manual persona form, optionally prefilled with the current chat draft. */
@@ -52,7 +52,7 @@
   const STARTER_PROMPTS = [
     'Build a PR & code reviewer who catches bugs and reliability risks',
     'Build a PM who triages my Linear backlog and flags quick wins',
-    'Build a QA teammate who checks accessibility and test coverage',
+    'Build a QA bot that checks accessibility and test coverage',
     'Build a Release Ops watcher for CI failures and deploys'
   ];
 
@@ -159,6 +159,11 @@
     );
   }
 
+  // The backend emits and matches the literal "Create this persona" chip, so only its label is renamed.
+  function isCreateChip(chip: string): boolean {
+    return chip.toLowerCase().includes('create this persona');
+  }
+
   function scheduleText(minutes: number): string {
     const fmt = formatScheduleInterval(minutes);
     return fmt ? `Every ${fmt}` : 'Manual';
@@ -178,14 +183,14 @@
         {
           id: `created-${++seq}`,
           role: 'assistant',
-          content: `**${persona.name}** (${persona.role}) is live on your team! You can open their workspace to message them, run a check, or refine their setup anytime.`,
+          content: `**${persona.name}** (${persona.role}) is live in your bots! You can open their workspace to message them, run a check, or refine their setup anytime.`,
           createdPersona: persona
         }
       ];
       store.showToast(`Created ${persona.name}`, { variant: 'success' });
       await scrollToBottom();
     } catch (err) {
-      errorText = err instanceof Error && err.message ? err.message : 'Failed to create persona';
+      errorText = err instanceof Error && err.message ? err.message : 'Failed to create bot';
       store.showToast(errorText, { variant: 'error' });
     } finally {
       creating = false;
@@ -252,7 +257,7 @@
       }
     } catch (err: any) {
       if (err?.name === 'AbortError') return;
-      errorText = err instanceof Error && err.message ? err.message : 'Could not reach Persona Builder';
+      errorText = err instanceof Error && err.message ? err.message : 'Could not reach Bot Builder';
     } finally {
       if (abortCtrl === ctrl) abortCtrl = null;
       thinking = false;
@@ -283,8 +288,8 @@
               type="button"
               class="tool-btn icon-only"
               onclick={onBack}
-              aria-label="Back to team feed"
-              title="Back to team feed"
+              aria-label="Back to all bots"
+              title="Back to all bots"
             >
               <ArrowLeft size={13} aria-hidden="true" />
             </button>
@@ -293,8 +298,8 @@
             <Sparkles size={16} />
           </span>
           <div class="bh-text">
-            <h1 id="persona-builder-heading" class="bh-title">New Persona</h1>
-            <p class="bh-sub">Describe the teammate you want — refine together in chat, then create.</p>
+            <h1 id="persona-builder-heading" class="bh-title">New Bot</h1>
+            <p class="bh-sub">Describe the bot you want — refine together in chat, then create.</p>
           </div>
         </div>
         <div class="bh-actions">
@@ -304,7 +309,7 @@
               class="tool-btn"
               onclick={resetBuilder}
               disabled={creating}
-              title="Start a fresh persona chat"
+              title="Start a fresh bot chat"
             >
               <RotateCcw size={12} aria-hidden="true" />
               <span>Start over</span>
@@ -316,7 +321,7 @@
               class="tool-btn"
               aria-haspopup="dialog"
               onclick={() => onOpenManualForm?.(currentDraft)}
-              title="Configure persona fields manually"
+              title="Configure bot fields manually"
             >
               <SlidersHorizontal size={12} aria-hidden="true" />
               <span>Manual form</span>
@@ -326,16 +331,16 @@
       </header>
 
       <div class="builder-feed">
-        <article class="msg-row assistant-row" aria-label="Persona Builder welcome">
+        <article class="msg-row assistant-row" aria-label="Bot Builder welcome">
           <div class="builder-avatar" aria-hidden="true">
             <Sparkles size={13} />
           </div>
           <div class="msg-body">
             <div class="msg-meta">
-              <span class="msg-author">Persona Builder</span>
+              <span class="msg-author">Bot Builder</span>
             </div>
             <div class="msg-text">
-              Tell me about the teammate you'd like to add — what should they watch, review, or help you
+              Tell me about the bot you'd like to add — what should they watch, review, or help you
               with? We'll shape their role, instructions, runtime, and schedule together, and create them
               as soon as they feel right.
             </div>
@@ -347,7 +352,7 @@
         <div
           class="builder-log"
           role="log"
-          aria-label="Persona builder conversation"
+          aria-label="Bot builder conversation"
           aria-relevant="additions"
         >
         {#each entries as entry, idx (entry.id)}
@@ -366,13 +371,13 @@
               </div>
             </div>
           {:else}
-            <article class="msg-row assistant-row" aria-label="Persona Builder message">
+            <article class="msg-row assistant-row" aria-label="Bot Builder message">
               <div class="builder-avatar" aria-hidden="true">
                 <Sparkles size={13} />
               </div>
               <div class="msg-body">
                 <div class="msg-meta">
-                  <span class="msg-author">Persona Builder</span>
+                  <span class="msg-author">Bot Builder</span>
                 </div>
                 <div class="msg-text md-content selectable">
                   {@html renderMarkdown(entry.content)}
@@ -380,7 +385,7 @@
 
                 {#if isLatestDraft && entry.draft}
                   {@const draft = entry.draft}
-                  <section class="draft-card" aria-label={`Persona draft: ${draft.name}`}>
+                  <section class="draft-card" aria-label={`Bot draft: ${draft.name}`}>
                     <div class="draft-top">
                       <RobotAvatar
                         avatar={draft.avatar}
@@ -458,7 +463,7 @@
 
                 {#if entry.createdPersona}
                   {@const persona = entry.createdPersona}
-                  <section class="draft-card created" aria-label={`Created persona: ${persona.name}`}>
+                  <section class="draft-card created" aria-label={`Created bot: ${persona.name}`}>
                     <div class="draft-top">
                       <RobotAvatar
                         avatar={persona.avatar}
@@ -475,7 +480,7 @@
                           <span class="role-badge">{persona.role}</span>
                           <span class="created-pill">
                             <CheckCircle2 size={11} aria-hidden="true" />
-                            Added to Team
+                            Added to Bots
                           </span>
                         </div>
                         <div class="draft-chips">
@@ -523,13 +528,13 @@
               <button
                 type="button"
                 class="suggestion-chip"
-                class:create-chip={chip.toLowerCase().includes('create this persona')}
+                class:create-chip={isCreateChip(chip)}
                 onclick={() => void sendMessage(chip)}
               >
-                {#if chip.toLowerCase().includes('create this persona')}
+                {#if isCreateChip(chip)}
                   <Check size={11} aria-hidden="true" />
                 {/if}
-                <span>{chip}</span>
+                <span>{isCreateChip(chip) ? 'Create this bot' : chip}</span>
               </button>
             {/each}
           </div>
@@ -547,10 +552,10 @@
       <div class="activity-row" class:active={thinking || creating} role="status" aria-live="polite">
         {#if thinking}
           <span class="typing-dots" aria-hidden="true"><span></span><span></span><span></span></span>
-          <span class="activity-text">Shaping your persona…</span>
+          <span class="activity-text">Shaping your bot…</span>
         {:else if creating}
           <span class="typing-dots" aria-hidden="true"><span></span><span></span><span></span></span>
-          <span class="activity-text">Creating persona…</span>
+          <span class="activity-text">Creating bot…</span>
         {/if}
       </div>
 
@@ -561,14 +566,14 @@
           void sendMessage();
         }}
       >
-        <label for="persona-builder-input" class="sr-only">Describe or refine your new persona</label>
+        <label for="persona-builder-input" class="sr-only">Describe or refine your new bot</label>
         <textarea
           id="persona-builder-input"
           bind:this={composerEl}
           rows="1"
           placeholder={currentDraft && !createdPersona
             ? `Refine ${currentDraft.name} (rename, change cadence, add rules, or say "create it")…`
-            : 'Describe the teammate you want to create…'}
+            : 'Describe the bot you want to create…'}
           aria-describedby="persona-builder-hint"
           bind:value={inputText}
           onkeydown={handleComposerKeydown}

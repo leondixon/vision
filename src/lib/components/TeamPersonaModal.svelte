@@ -315,15 +315,15 @@
     const trimmedRole = role.trim();
     const trimmedPrompt = systemPrompt.trim();
     const errors: Partial<Record<FieldKey, string>> = {};
-    if (!trimmedName) errors.name = 'Give this persona a name.';
+    if (!trimmedName) errors.name = 'Give this bot a name.';
     if (!trimmedRole) errors.role = 'Describe the role, e.g. "PM" or "QA".';
     if (runtime === 'acp' && !agentId) {
       errors.agent =
         agentOptions.length === 0
           ? 'No enabled agents. Add one in Settings first.'
-          : 'Choose which agent this persona runs on.';
+          : 'Choose which agent this bot runs on.';
     }
-    if (!trimmedPrompt) errors.prompt = 'Write a system prompt so the persona knows what to do.';
+    if (!trimmedPrompt) errors.prompt = 'Write a system prompt so the bot knows what to do.';
     fieldErrors = errors;
     const firstInvalid = (Object.keys(FIELD_INPUT_IDS) as FieldKey[]).find((k) => errors[k]);
     if (firstInvalid) {
@@ -359,7 +359,7 @@
       store.showToast(wasNew ? `Added ${saved.name}` : `Saved ${saved.name}`);
       if (wasNew && onCreated) onCreated(saved);
     } catch (err) {
-      formError = errorMessage(err, 'Failed to save persona');
+      formError = errorMessage(err, 'Failed to save bot');
     } finally {
       saving = false;
     }
@@ -476,17 +476,17 @@
   <Modal
     open={true}
     onClose={close}
-    title="Team Personas"
-    subtitle="Scheduled personas that watch your sources and check in on a cadence."
+    title="Bots"
+    subtitle="Scheduled bots that watch your sources and check in on a cadence."
     maxWidth="760px"
     {dirty}
     submitting={busy}
   >
     <div class="modal-layout">
-      <nav class="persona-nav" aria-label="Personas">
+      <nav class="persona-nav" aria-label="Bots">
         <button type="button" class="new-btn" onclick={startNew} aria-pressed={isNew}>
           <Plus size={13} aria-hidden="true" />
-          <span>New Persona</span>
+          <span>New Bot</span>
         </button>
 
         <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
@@ -535,7 +535,7 @@
                   checked={persona.enabled}
                   aria-checked={persona.enabled}
                   aria-label={`Enable ${persona.name} (included in scheduled and Run Check runs)`}
-                  title="Enabled personas are included in scheduled and Run Check runs"
+                  title="Enabled bots are included in scheduled and Run Check runs"
                   onchange={(e) => void toggleEnabled(persona, e.currentTarget)}
                 />
                 <button
@@ -556,7 +556,7 @@
               </div>
             </li>
           {:else}
-            <li class="list-empty">No personas yet.</li>
+            <li class="list-empty">No bots yet.</li>
           {/each}
         </ul>
       </nav>
@@ -569,7 +569,7 @@
         onsubmit={(e) => void save(e)}
       >
         <h3 id="persona-form-title" class="form-title">
-          {isNew ? 'New persona' : `Edit ${editingPersona?.name ?? 'persona'}`}
+          {isNew ? 'New bot' : `Edit ${editingPersona?.name ?? 'bot'}`}
           {#if editingPersona?.isBuiltin}
             <span class="builtin-badge">Built-in</span>
           {/if}
@@ -586,7 +586,7 @@
             aria-labelledby="persona-discard-text"
           >
             <p id="persona-discard-text" role="alert">
-              Discard unsaved changes to {isNew ? 'this new persona' : (editingPersona?.name ?? 'this persona')}?
+              Discard unsaved changes to {isNew ? 'this new bot' : (editingPersona?.name ?? 'this bot')}?
             </p>
             <div class="discard-actions">
               <button type="button" class="btn-secondary" bind:this={keepEditingBtn} onclick={keepEditing}>
@@ -733,7 +733,7 @@
           <div class="runtime-warning" role="note">
             <AlertTriangle size={13} aria-hidden="true" />
             <span>
-              Runs with <code>--yolo --trust</code> inside the persona's workspace without interactive
+              Runs with <code>--yolo --trust</code> inside the bot's workspace without interactive
               permission prompts.
             </span>
           </div>
@@ -878,12 +878,12 @@
               class="btn-danger"
               class:confirm={confirmingDelete}
               disabled={busy || editingPersona?.isBuiltin}
-              title={editingPersona?.isBuiltin ? 'Built-in personas can be disabled but not deleted' : undefined}
+              title={editingPersona?.isBuiltin ? 'Built-in bots can be disabled but not deleted' : undefined}
               aria-label={editingPersona?.isBuiltin
-                ? 'Delete unavailable for built-in personas'
+                ? 'Delete unavailable for built-in bots'
                 : confirmingDelete
-                  ? `Confirm delete ${editingPersona?.name ?? 'persona'}, its workspace and MEMORY.md`
-                  : `Delete ${editingPersona?.name ?? 'persona'}`}
+                  ? `Confirm delete ${editingPersona?.name ?? 'bot'}, its workspace and MEMORY.md`
+                  : `Delete ${editingPersona?.name ?? 'bot'}`}
               aria-describedby={confirmingDelete ? 'persona-delete-warning' : undefined}
               onclick={() => void handleDelete()}
             >
@@ -892,7 +892,7 @@
             </button>
             {#if confirmingDelete}
               <p id="persona-delete-warning" class="delete-warning" role="alert">
-                Permanently deletes {editingPersona?.name ?? 'this persona'}, its workspace folder and
+                Permanently deletes {editingPersona?.name ?? 'this bot'}, its workspace folder and
                 its MEMORY.md. This can't be undone.
               </p>
             {/if}
@@ -902,12 +902,12 @@
         <div class="footer-right">
           {#if confirmingDelete}
             <button type="button" class="btn-secondary" disabled={busy} onclick={() => (confirmingDelete = false)}>
-              Keep persona
+              Keep bot
             </button>
           {:else}
             <button type="button" class="btn-secondary" disabled={busy} onclick={cancel}>Cancel</button>
             <button type="submit" form="persona-form" class="btn-primary" disabled={busy} aria-busy={saving}>
-              {saving ? 'Saving…' : isNew ? 'Create Persona' : 'Save'}
+              {saving ? 'Saving…' : isNew ? 'Create Bot' : 'Save'}
             </button>
           {/if}
         </div>
