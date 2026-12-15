@@ -99,6 +99,24 @@
 
   $effect(() => clearExitTimer);
 
+  // Release the trap the moment closing starts: during the exit another dialog or the composer
+  // may take focus, and a lingering trap would pull focus back when it unmounts.
+  function modalFocusTrap(node: HTMLElement, active: boolean) {
+    let trap = active ? focusTrap(node) : null;
+    return {
+      update(next: boolean) {
+        if (next && !trap) trap = focusTrap(node);
+        else if (!next && trap) {
+          trap.destroy();
+          trap = null;
+        }
+      },
+      destroy() {
+        trap?.destroy();
+      }
+    };
+  }
+
   function handleCardAnimationEnd(e: AnimationEvent) {
     if (closing && e.target === e.currentTarget && e.animationName.endsWith('modal-card-out')) {
       finishClose();
@@ -199,7 +217,7 @@
     <div
       class="modal-card"
       role="dialog"
-      aria-modal="true"
+      aria-modal={closing ? undefined : true}
       aria-labelledby={labelledBy}
       aria-label={labelledBy ? undefined : ariaLabel}
       aria-describedby={subtitle ? subtitleId : undefined}
@@ -207,7 +225,7 @@
       tabindex="-1"
       bind:this={cardEl}
       style:max-width={maxWidth}
-      use:focusTrap
+      use:modalFocusTrap={!closing}
       onanimationend={handleCardAnimationEnd}
     >
       <header class="modal-header">
