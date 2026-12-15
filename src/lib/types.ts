@@ -588,8 +588,98 @@ declare global {
       openPath?: (filePath: string) => Promise<{ opened: boolean; error?: string }>;
       copyImageFromUrl?: (url: string) => Promise<{ copied: boolean; error?: string }>;
       platform: string;
-    };
+    } & ElectronNotificationBridge &
+      ElectronQuickEntryBridge;
+    /** Alias some lanes use for the same preload bridge as `window.clankers`. */
+    electronAPI?: ElectronNotificationBridge & ElectronQuickEntryBridge;
   }
+}
+
+export interface OsNotificationPayload {
+  title: string;
+  body: string;
+  chatId?: string | null;
+}
+
+export interface OsNotificationResult {
+  shown: boolean;
+  reason?: string;
+}
+
+export interface ElectronNotificationBridge {
+  notify?: (payload: OsNotificationPayload) => Promise<OsNotificationResult | void>;
+  onNotificationOpenChat?: (callback: (payload: { chatId: string }) => void) => () => void;
+}
+
+export interface QuickEntryConfig {
+  enabled: boolean;
+  shortcut: string;
+}
+
+export type QuickEntryTarget = 'current' | 'new';
+
+export interface QuickEntrySubmitPayload {
+  text: string;
+  target: QuickEntryTarget;
+}
+
+export interface ElectronQuickEntryBridge {
+  getQuickEntryConfig?: () => Promise<QuickEntryConfig>;
+  setQuickEntryConfig?: (cfg: Partial<QuickEntryConfig>) => Promise<QuickEntryConfig>;
+  toggleQuickEntry?: () => Promise<void>;
+  submitQuickEntry?: (payload: QuickEntrySubmitPayload) => Promise<void>;
+  closeQuickEntry?: () => Promise<void>;
+  onQuickEntrySubmit?: (callback: (payload: QuickEntrySubmitPayload) => void) => () => void;
+}
+
+/** #1 — a send or agent turn that failed, rendered inline in the chat with Retry. */
+export interface SendFailure {
+  id: string;
+  /** Chat id, or the new-chat draft key when chat creation itself failed. */
+  chatId: string;
+  /** Set when the user message was persisted; Retry then regenerates instead of resending. */
+  messageId?: string;
+  prompt: string;
+  attachments?: Attachment[];
+  contextItems?: AttachedContextItem[];
+  model?: string;
+  agentId?: string;
+  kind: 'send' | 'agent';
+  reason: string;
+  timestamp: string;
+}
+
+/** #13 — a chat that is running or waiting on the user, across all projects. */
+export interface RunningChatEntry {
+  chat: Chat;
+  projectName: string | null;
+  status: 'running' | 'needs_input';
+  startedAt: number;
+}
+
+/** #14 */
+export type TranscriptDetailMode = 'normal' | 'thinking' | 'verbose';
+
+/** #16 */
+export type ApprovalScope = 'session' | 'always';
+export type PermissionOptionTier = 'once' | 'session' | 'always' | 'deny';
+
+export interface SavedApprovalRule {
+  id: string;
+  projectId: string;
+  projectName: string;
+  toolKey: string;
+  label: string;
+  scope: ApprovalScope;
+  createdAt: string;
+}
+
+/** #17 */
+export interface DiffTurnFilter {
+  chatId: string;
+  messageId: string;
+  files: string[];
+  label?: string;
 }
 
 export type MarkdownFileSource = 'generated' | 'modified' | 'referenced';

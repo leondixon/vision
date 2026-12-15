@@ -3,11 +3,20 @@ import {
   loadActiveChatId,
   saveActiveChatId
 } from './chatStreams';
+import type {
+  ApprovalRequestRecord,
+  Chat,
+  PermissionRequestEvent,
+  Project,
+  RunningChatEntry,
+  TranscriptDetailMode
+} from './types';
 
 export const UI_STATE_STORAGE_KEY = 'clankers.uiState';
 export const COMPOSER_DRAFTS_STORAGE_KEY = 'clankers.composerDrafts';
 export const CHAT_DRAWER_STATES_STORAGE_KEY = 'clankers.chatDrawerStates';
 export const NEW_CHAT_DRAFT_KEY = '__new__';
+export const TRANSCRIPT_DETAIL_MODE_STORAGE_KEY = 'clankers.transcriptDetailMode';
 
 const MAX_STORED_DRAFTS = 50;
 const MAX_STORED_DRAWER_STATES = 100;
@@ -344,4 +353,94 @@ export function moveChatDrawerState(
     map[toKey] = existing;
     saveChatDrawerStateMap(map, storageKey);
   }
+}
+
+export const TRANSCRIPT_DETAIL_MODES: readonly TranscriptDetailMode[] = [
+  'normal',
+  'thinking',
+  'verbose'
+];
+export const DEFAULT_TRANSCRIPT_DETAIL_MODE: TranscriptDetailMode = 'normal';
+
+export function isTranscriptDetailMode(value: unknown): value is TranscriptDetailMode {
+  return value === 'normal' || value === 'thinking' || value === 'verbose';
+}
+
+export function nextTranscriptDetailMode(mode: TranscriptDetailMode): TranscriptDetailMode {
+  const idx = TRANSCRIPT_DETAIL_MODES.indexOf(mode);
+  return TRANSCRIPT_DETAIL_MODES[(idx + 1) % TRANSCRIPT_DETAIL_MODES.length];
+}
+
+// Kept in its own key (not PersistedUiState) so existing persisted ui-state shapes stay valid.
+export function loadTranscriptDetailMode(
+  storageKey = TRANSCRIPT_DETAIL_MODE_STORAGE_KEY
+): TranscriptDetailMode {
+  try {
+    if (typeof localStorage === 'undefined') return DEFAULT_TRANSCRIPT_DETAIL_MODE;
+    const raw = localStorage.getItem(storageKey);
+    return isTranscriptDetailMode(raw) ? raw : DEFAULT_TRANSCRIPT_DETAIL_MODE;
+  } catch {
+    return DEFAULT_TRANSCRIPT_DETAIL_MODE;
+  }
+}
+
+export function saveTranscriptDetailMode(
+  mode: TranscriptDetailMode,
+  storageKey = TRANSCRIPT_DETAIL_MODE_STORAGE_KEY
+): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    if (mode === DEFAULT_TRANSCRIPT_DETAIL_MODE) {
+      localStorage.removeItem(storageKey);
+    } else {
+      localStorage.setItem(storageKey, mode);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export interface RunningChatsInput {
+  chats: Chat[];
+  projects: Pick<Project, 'id' | 'name'>[];
+  /** chatId -> stream start (epoch ms) for chats with a live stream. */
+  runStartedAt: Record<string, number>;
+  pendingPermissions: Pick<PermissionRequestEvent, 'chat_id' | 'created_at'>[];
+  pendingApprovals: Pick<ApprovalRequestRecord, 'chat_id' | 'created_at'>[];
+}
+
+function parseTimestamp(value: string | null | undefined): number {
+  const t = value ? Date.parse(value) : NaN;
+  return Number.isFinite(t) ? t : 0;
+}
+
+/** Chats that are running or waiting on the user, needs_input first, then most recently started. */
+export function deriveRunningChats(input: RunningChatsInput): RunningChatEntry[] {
+  const inputSince = new Map<string, number>();
+  const noteInput = (chatId: string | null | undefined, createdAt: string) => {
+    if (!chatId) return;
+    const t = parseTimestamp(createdAt);
+    const prev = inputSince.get(chatId);
+    inputSince.set(chatId, prev === undefined ? t : Math.min(prev, t));
+  };
+  for (const p of input.pendingPermissions) noteInput(p.chat_id, p.created_at);
+  for (const a of input.pendingApprovals) noteInput(a.chat_id, a.created_at);
+
+  const projectNames = new Map(input.projects.map((p) => [p.id, p.name]));
+  const entries: RunningChatEntry[] = [];
+  for (const chat of input.chats) {
+    const streamStart = input.runStartedAt[chat.id];
+    const needsInput = inputSince.has(chat.id);
+    if (streamStart === undefined && !needsInput) continue;
+    entries.push({
+      chat,
+      projectName: chat.project_id ? (projectNames.get(chat.project_id) ?? null) : null,
+      status: needsInput ? 'needs_input' : 'running',
+      startedAt: streamStart ?? inputSince.get(chat.id) ?? 0
+    });
+  }
+  return entries.sort((a, b) => {
+    if (a.status !== b.status) return a.status === 'needs_input' ? -1 : 1;
+    return b.startedAt - a.startedAt;
+  });
 }
