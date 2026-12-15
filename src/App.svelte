@@ -322,6 +322,14 @@
     });
   });
 
+  // Opening a chat beside (e.g. from the sidebar) must leave the expanded clank so the split shows.
+  $effect(() => {
+    if (!store.splitChatId) return;
+    untrack(() => {
+      if (clankWorkspaceId) clankWorkspaceId = null;
+    });
+  });
+
   // Opening a file link exits the expanded clank workspace so the file viewer drawer is visible.
   let lastDocOpenSeq = 0;
   $effect(() => {
@@ -936,26 +944,27 @@
             <SwarmPanel />
           </div>
         </section>
-      {:else if splitOpen && store.splitChatId}
-        <div class="split-layout" class:stacked={splitStacked}>
+      {:else}
+        <!-- One layout for both modes so toggling split never remounts the primary ChatView. -->
+        <div class="split-layout" class:single={!splitOpen} class:stacked={splitOpen && splitStacked}>
           <div class="split-pane">
             <ChatView />
           </div>
-          <div
-            class="split-divider"
-            role="separator"
-            aria-orientation={splitStacked ? 'horizontal' : 'vertical'}
-          ></div>
-          <div class="split-pane">
-            <SplitChatView
-              chatId={store.splitChatId}
-              isSplitPane={true}
-              onCloseSplit={() => store.closeSplitView()}
-            />
-          </div>
+          {#if splitOpen && store.splitChatId}
+            <div
+              class="split-divider"
+              role="separator"
+              aria-orientation={splitStacked ? 'horizontal' : 'vertical'}
+            ></div>
+            <div class="split-pane">
+              <SplitChatView
+                chatId={store.splitChatId}
+                isSplitPane={true}
+                onCloseSplit={() => store.closeSplitView()}
+              />
+            </div>
+          {/if}
         </div>
-      {:else}
-        <ChatView />
       {/if}
 
       <div class="toast-stack">
@@ -1459,13 +1468,17 @@
     grid-template-rows: minmax(0, 1fr);
   }
 
+  .split-layout.single {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
   .split-layout.stacked {
     grid-template-columns: minmax(0, 1fr);
     grid-template-rows: minmax(0, 1fr) 1px minmax(0, 1fr);
   }
 
+  /* Not positioned, so the narrow-window overlay drawer still anchors to .workspace-main. */
   .split-pane {
-    position: relative;
     min-width: 0;
     min-height: 0;
     display: flex;

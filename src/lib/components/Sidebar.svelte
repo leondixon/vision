@@ -2336,6 +2336,10 @@
     }
   }
 
+  .sb-list[hidden] {
+    display: none;
+  }
+
   .sb-list {
     list-style: none;
     margin: 0;
