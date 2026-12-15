@@ -19,6 +19,7 @@ contextBridge.exposeInMainWorld('clankers', {
   onNotificationOpenChat: (callback) => {
     const handler = (_event, payload) => callback(payload);
     ipcRenderer.on('notification:open-chat', handler);
+    ipcRenderer.send('renderer:subscribed', 'notification:open-chat');
     return () => ipcRenderer.removeListener('notification:open-chat', handler);
   },
   getQuickEntryConfig: () => ipcRenderer.invoke('quick-entry:get-config'),
@@ -29,6 +30,7 @@ contextBridge.exposeInMainWorld('clankers', {
   onQuickEntrySubmit: (callback) => {
     const handler = (_event, payload) => callback(payload);
     ipcRenderer.on('quick-entry:submit', handler);
+    ipcRenderer.send('renderer:subscribed', 'quick-entry:submit');
     return () => ipcRenderer.removeListener('quick-entry:submit', handler);
   },
   onQuickEntryShown: (callback) => {

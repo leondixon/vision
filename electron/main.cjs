@@ -520,6 +520,10 @@ function createWindow(target = null) {
   }
 
   if (!mainWindow || mainWindow.isDestroyed()) mainWindow = win;
+  // A reload starts a fresh renderer that must re-subscribe before queued events are delivered to it.
+  win.webContents.on('did-start-navigation', (details) => {
+    if (details.isMainFrame && !details.isSameDocument) rendererSubscriptions.delete(win.webContents);
+  });
   win.on('focus', () => {
     mainWindow = win;
   });
@@ -814,15 +818,40 @@ ipcMain.handle('copy-image-from-url', async (_event, url) => {
   }
 });
 
-function sendWhenLoaded(win, channel, payload) {
-  if (win.webContents.isLoading()) {
-    win.webContents.once('did-finish-load', () => {
-      if (!win.isDestroyed()) win.webContents.send(channel, payload);
-    });
+// The renderer binds these listeners only after async init (backend URL lookup etc.), which can finish well after
+// did-finish-load. Queue events per webContents until preload reports the subscription, so cold-start clicks and
+// quick-entry submits are not dropped.
+const QUEUED_RENDERER_CHANNELS = new Set(['notification:open-chat', 'quick-entry:submit']);
+const MAX_QUEUED_RENDERER_EVENTS = 20;
+const rendererSubscriptions = new WeakMap();
+const queuedRendererEvents = new WeakMap();
+
+function sendToRenderer(win, channel, payload) {
+  const wc = win.webContents;
+  if (rendererSubscriptions.get(wc)?.has(channel)) {
+    wc.send(channel, payload);
     return;
   }
-  win.webContents.send(channel, payload);
+  const queue = queuedRendererEvents.get(wc) || [];
+  queue.push({ channel, payload });
+  queuedRendererEvents.set(wc, queue.slice(-MAX_QUEUED_RENDERER_EVENTS));
 }
+
+ipcMain.on('renderer:subscribed', (event, channel) => {
+  if (!QUEUED_RENDERER_CHANNELS.has(channel)) return;
+  const wc = event.sender;
+  const subs = rendererSubscriptions.get(wc) || new Set();
+  subs.add(channel);
+  rendererSubscriptions.set(wc, subs);
+  const queue = queuedRendererEvents.get(wc);
+  if (!queue) return;
+  const remaining = [];
+  for (const item of queue) {
+    if (item.channel === channel) wc.send(channel, item.payload);
+    else remaining.push(item);
+  }
+  queuedRendererEvents.set(wc, remaining);
+});
 
 function focusMainWindow() {
   const existing = getMainWindow();
@@ -859,7 +888,7 @@ ipcMain.handle('notify', (_event, opts) => {
   notification.on('click', () => {
     release();
     const win = focusMainWindow();
-    if (targetChatId) sendWhenLoaded(win, 'notification:open-chat', { chatId: targetChatId });
+    if (targetChatId) sendToRenderer(win, 'notification:open-chat', { chatId: targetChatId });
   });
   notification.show();
   return { shown: true };
@@ -1108,7 +1137,7 @@ ipcMain.handle('quick-entry:submit', (event, payload) => {
 
   hideQuickEntry({ restoreFocus: false });
   const win = focusMainWindow();
-  sendWhenLoaded(win, 'quick-entry:submit', { text, target });
+  sendToRenderer(win, 'quick-entry:submit', { text, target });
   return true;
 });
 
