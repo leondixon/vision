@@ -20,12 +20,18 @@
     MessageSquareText,
     RotateCcw,
     AlertCircle,
-    Users
+    Users,
+    ImagePlus,
+    SquareSlash,
+    Shield,
+    Zap,
+    Check,
+    ChevronRight,
+    MessageSquarePlus
   } from 'lucide-svelte';
   import BranchPickerMenu from './BranchPickerMenu.svelte';
   import ContextWindowPopover from './ContextWindowPopover.svelte';
   import ModelPickerMenu from './ModelPickerMenu.svelte';
-  import UsagePopover from './UsagePopover.svelte';
   import { api, resolveAttachmentUrl } from '../api';
   import { registerEscapeLayer } from '../escapeStack';
   import { computeFloatingPosition } from '../floating';
@@ -37,6 +43,7 @@
     matchSlashTrigger,
     tokenizeSlashSkills
   } from '../slashSkills';
+  import { getPermissionModesForAgent, resolveActivePermissionMode } from '../permissions';
   import { prefersReducedMotion } from '../stickToBottom';
   import { store } from '../stores/app.svelte';
   import { clearComposerDraft, loadComposerDraft, saveComposerDraft } from '../uiState';
@@ -58,12 +65,17 @@
     autofocus?: boolean;
     /** Fired right after the user submits (send or queue) so the transcript can follow. */
     onSent?: () => void;
+    /** Chat this composer targets; defaults to the active chat (split view mounts one per pane). */
+    chatId?: string;
   }
 
-  let { placeholder = 'Reply...', autofocus = false, onSent }: Props = $props();
+  let { placeholder = 'Reply...', autofocus = false, onSent, chatId }: Props = $props();
 
-  let draftChatId = $state<string | null>(store.activeChatId);
-  let draft = $state(loadComposerDraft(store.activeChatId));
+  const targetChatId = $derived<string | null>(chatId ?? store.activeChatId);
+  const isPaneComposer = $derived(Boolean(chatId) && chatId !== store.activeChatId);
+
+  let draftChatId = $state<string | null>(untrack(() => chatId ?? store.activeChatId));
+  let draft = $state(loadComposerDraft(untrack(() => chatId ?? store.activeChatId)));
   let pendingItems = $state<ComposerAttachment[]>([]);
   let picking = $state(false);
   let submitting = $state(false);
@@ -79,7 +91,6 @@
   let slashDismissedKey = $state<string | null>(null);
   let wasSlashMenuOpen = false;
   let nextAttSeq = 0;
-  let inputFocused = $state(false);
   let queueAnnouncement = $state('');
   let lastQueueCount: number | null = null;
   let flashCtxIds = $state<Record<string, boolean>>({});
@@ -88,15 +99,30 @@
   let stopArmed = $state(false);
   let stopArmTimer: ReturnType<typeof setTimeout> | null = null;
   let repoMenuPos = $state<{ top: number; left: number; maxHeight: number } | null>(null);
+  let plusMenuOpen = $state(false);
+  let plusTriggerEl = $state<HTMLButtonElement | null>(null);
+  let plusMenuEl = $state<HTMLDivElement | null>(null);
+  let plusMenuPos = $state<{ top: number; left: number; maxHeight: number } | null>(null);
+  let plusPermOpen = $state(false);
+
+  // Two composers can be mounted at once (split view), so every id-referenced element is per-instance.
+  const uid = Math.random().toString(36).slice(2, 8);
+  const sendHintId = `composer-send-hint-${uid}`;
+  const slashListboxId = `slash-skills-listbox-${uid}`;
+  const slashOptionId = (idx: number) => `slash-skill-option-${uid}-${idx}`;
+  const plusMenuId = `composer-plus-menu-${uid}`;
+  const plusPermGroupId = `composer-plus-perm-${uid}`;
 
   const STOP_CONFIRM_MS = 2000;
   const LARGE_PASTE_CHARS = 2000;
   const REPO_MENU_MAX_HEIGHT = 260;
+  const PLUS_MENU_MAX_HEIGHT = 420;
   const reduceMotion = prefersReducedMotion();
   // In Electron the native menu owns ⌘. (Stop Generation); only the web build handles it here.
   const handlesStopShortcut = typeof window !== 'undefined' && !window.clankers?.onMenuCommand;
   const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform);
   const stopShortcutLabel = isMac ? '⌘.' : 'Ctrl+.';
+  const attachShortcutLabel = isMac ? '⌘U' : 'Ctrl+U';
 
   const uploading = $derived(pendingItems.some((item) => item.uploading));
   const readyAttachments = $derived(
@@ -104,8 +130,8 @@
       .map((item) => item.attachment)
       .filter((a): a is Attachment => a !== null)
   );
-  const isStreaming = $derived(store.isActiveChatStreaming);
-  const isCreating = $derived(!store.activeChatId && store.creatingChat);
+  const isStreaming = $derived(store.isChatStreaming(targetChatId));
+  const isCreating = $derived(!targetChatId && store.creatingChat);
   const isBusy = $derived(isCreating || submitting);
   const hasContent = $derived(
     draft.trim().length > 0 ||
@@ -113,12 +139,21 @@
       store.pendingContextItems.length > 0
   );
   const canSend = $derived(!isBusy && !uploading && hasContent);
-  const queuedMessages = $derived(store.activeChatQueuedMessages);
+  const queuedMessages = $derived(store.getQueuedMessages(targetChatId));
   const effectivePlaceholder = $derived(isStreaming ? 'Queue a follow-up…' : placeholder);
   const activeProject = $derived(store.activeProject);
   const sendHint = $derived(
-    store.settings.send_with_cmd_enter ? '⌘⏎ send · ⏎ newline' : '⏎ send · ⇧⏎ newline'
+    store.settings.send_with_cmd_enter
+      ? 'Command Enter sends, Enter adds a newline.'
+      : 'Enter sends, Shift Enter adds a newline.'
   );
+  const permissionModes = $derived(
+    getPermissionModesForAgent(store.activeAgentId, store.providerModels, store.agents)
+  );
+  const activePermissionMode = $derived(
+    resolveActivePermissionMode(store.activeAgentId, store.settings, store.providerModels, store.agents)
+  );
+  const canStartSideChat = $derived(Boolean(targetChatId));
 
   // Flash context pills added from elsewhere (e.g. side chat "Quote as outcome") so the user sees where it went.
   $effect(() => {
@@ -177,10 +212,9 @@
 
   function requestStop() {
     disarmStop();
-    window.dispatchEvent(
-      new CustomEvent('clankers:stop-requested', { detail: store.activeChatId })
-    );
-    void store.stopGeneration();
+    const stopChatId = targetChatId ?? undefined;
+    window.dispatchEvent(new CustomEvent('clankers:stop-requested', { detail: stopChatId }));
+    void store.stopGeneration(stopChatId);
   }
 
   // A single stray Esc must not kill a long run: the first press arms, a second within 2s stops.
@@ -252,8 +286,12 @@
       if (detail !== 'slash-skills' && slashMatchKey) {
         slashDismissedKey = slashMatchKey;
       }
+      if (detail !== 'composer-plus-menu' && plusMenuOpen) {
+        closePlusMenu(false);
+      }
     };
     const onFocusComposer = () => {
+      if (isPaneComposer) return;
       requestAnimationFrame(() => textareaEl?.focus());
     };
     window.addEventListener('clankers:close-popovers', onClosePopovers);
@@ -288,9 +326,7 @@
 
   $effect(() => {
     if (!slashMenuOpen || !slashMenuEl) return;
-    const activeBtn = slashMenuEl.querySelector<HTMLElement>(
-      `#slash-skill-option-${slashSelectedIndex}`
-    );
+    const activeBtn = slashMenuEl.querySelector<HTMLElement>(`#${slashOptionId(slashSelectedIndex)}`);
     activeBtn?.scrollIntoView({ block: 'nearest' });
   });
 
@@ -304,9 +340,10 @@
   $effect(() => {
     const prefill = store.composerPrefill;
     if (!prefill) return;
+    if (untrack(() => isPaneComposer)) return;
     const text = store.consumeComposerPrefill(prefill.version);
     if (text === null) return;
-    draftChatId = store.activeChatId;
+    draftChatId = untrack(() => targetChatId);
     draft = text;
     slashDismissedKey = null;
     requestAnimationFrame(() => {
@@ -318,7 +355,7 @@
   });
 
   $effect(() => {
-    const nextChatId = store.activeChatId;
+    const nextChatId = targetChatId;
     if (nextChatId !== draftChatId) {
       // The first send creates the chat mid-submit: keep whatever is in the box rather than
       // loading the (empty) stored draft for the brand-new chat id.
@@ -352,7 +389,7 @@
   function handleInput() {
     slashDismissedKey = null;
     syncSlashCursor();
-    saveComposerDraft(store.activeChatId, draft);
+    saveComposerDraft(targetChatId, draft);
     autoResize();
   }
 
@@ -362,7 +399,7 @@
     draft = applied.text;
     slashCursorPos = applied.cursorPos;
     slashDismissedKey = null;
-    saveComposerDraft(store.activeChatId, draft);
+    saveComposerDraft(targetChatId, draft);
     requestAnimationFrame(() => {
       autoResize();
       if (textareaEl) {
@@ -552,7 +589,7 @@
     if (!removed) return;
     if (removed.content) {
       draft = draft.trim().length > 0 ? `${draft}\n\n${removed.content}` : removed.content;
-      saveComposerDraft(store.activeChatId, draft);
+      saveComposerDraft(targetChatId, draft);
     }
     if (removed.attachments.length > 0) {
       const restored: ComposerAttachment[] = removed.attachments.map((att) => ({
@@ -573,15 +610,28 @@
     });
   }
 
+  function sendForTarget(text: string, atts: Attachment[]): Promise<unknown> {
+    if (!isPaneComposer) return store.sendMessage(text, atts);
+    // Split-view pane: must never fall back to sendMessage, which targets the active chat.
+    const sendToChat = (store as any).sendMessageToChat as
+      | ((chatId: string, content: string, attachments: Attachment[]) => Promise<unknown>)
+      | undefined;
+    if (typeof sendToChat !== 'function' || !chatId) {
+      store.showToast('Sending from this pane is not available yet', { variant: 'error' });
+      return Promise.resolve(null);
+    }
+    return sendToChat.call(store, chatId, text, atts);
+  }
+
   async function submit() {
     if (!canSend || submitting) return;
-    const submitChatId = store.activeChatId;
+    const submitChatId = targetChatId;
     const text = draft;
     const itemsSnapshot = [...pendingItems];
     const atts = [...readyAttachments];
     submitting = true;
     try {
-      const started = await store.sendMessage(text, atts);
+      const started = await sendForTarget(text, atts);
       if (started) {
         onSent?.();
         const sentKeys = new Set(itemsSnapshot.map((item) => item.key));
@@ -589,12 +639,12 @@
           if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
         }
         clearComposerDraft(submitChatId);
-        draftChatId = store.activeChatId;
+        draftChatId = targetChatId;
         // Slow createChat: keep anything typed after the snapshot instead of wiping it.
         const remaining =
           draft === text ? '' : draft.startsWith(text) ? draft.slice(text.length).trimStart() : draft;
         draft = remaining;
-        if (remaining) saveComposerDraft(store.activeChatId, remaining);
+        if (remaining) saveComposerDraft(targetChatId, remaining);
         slashCursorPos = 0;
         slashDismissedKey = null;
         pendingItems = pendingItems.filter((item) => !sentKeys.has(item.key));
@@ -647,7 +697,188 @@
     }
   }
 
+  function positionPlusMenu() {
+    if (!plusMenuEl || !plusTriggerEl) return;
+    const pos = computeFloatingPosition(
+      plusTriggerEl.getBoundingClientRect(),
+      {
+        width: plusMenuEl.offsetWidth,
+        height: Math.min(plusMenuEl.scrollHeight, PLUS_MENU_MAX_HEIGHT)
+      },
+      { placement: 'top', align: 'start', offset: 8 }
+    );
+    plusMenuPos = {
+      top: pos.top,
+      left: pos.left,
+      maxHeight: Math.min(PLUS_MENU_MAX_HEIGHT, pos.maxHeight)
+    };
+  }
+
+  function plusMenuItems(): HTMLButtonElement[] {
+    return Array.from(
+      plusMenuEl?.querySelectorAll<HTMLButtonElement>(
+        'button[role="menuitem"], button[role="menuitemradio"]'
+      ) ?? []
+    );
+  }
+
+  function openPlusMenu(focus: 'first' | 'last' = 'first') {
+    plusMenuOpen = true;
+    plusPermOpen = false;
+    window.dispatchEvent(new CustomEvent('clankers:close-popovers', { detail: 'composer-plus-menu' }));
+    requestAnimationFrame(() => {
+      const items = plusMenuItems();
+      (focus === 'last' ? items[items.length - 1] : items[0])?.focus();
+    });
+  }
+
+  function closePlusMenu(restoreFocus: boolean) {
+    plusMenuOpen = false;
+    plusPermOpen = false;
+    if (restoreFocus) requestAnimationFrame(() => plusTriggerEl?.focus());
+  }
+
+  function handlePlusTriggerKeydown(e: KeyboardEvent) {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      openPlusMenu(e.key === 'ArrowUp' ? 'last' : 'first');
+    }
+  }
+
+  function handlePlusMenuKeydown(e: KeyboardEvent) {
+    const items = plusMenuItems();
+    if (items.length === 0) return;
+    const active = document.activeElement as HTMLButtonElement | null;
+    const idx = active ? items.indexOf(active) : -1;
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      items[idx < 0 ? 0 : (idx + 1) % items.length]?.focus();
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      items[idx <= 0 ? items.length - 1 : idx - 1]?.focus();
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      items[0]?.focus();
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      items[items.length - 1]?.focus();
+    } else if (e.key === 'Tab') {
+      e.preventDefault();
+      closePlusMenu(true);
+    } else if (e.key === 'ArrowRight' && active?.dataset.plusPerm !== undefined && !plusPermOpen) {
+      e.preventDefault();
+      togglePlusPerm(true);
+    } else if (e.key === 'ArrowLeft' && plusPermOpen) {
+      e.preventDefault();
+      plusPermOpen = false;
+      requestAnimationFrame(() =>
+        plusMenuEl?.querySelector<HTMLButtonElement>('[data-plus-perm]')?.focus()
+      );
+    }
+  }
+
+  function togglePlusPerm(focusChecked: boolean) {
+    plusPermOpen = !plusPermOpen;
+    if (!plusPermOpen || !focusChecked) return;
+    requestAnimationFrame(() => {
+      const group = plusMenuEl?.querySelector<HTMLElement>(`#${plusPermGroupId}`);
+      const radios = Array.from(
+        group?.querySelectorAll<HTMLButtonElement>('button[role="menuitemradio"]') ?? []
+      );
+      (radios.find((r) => r.getAttribute('aria-checked') === 'true') ?? radios[0])?.focus();
+    });
+  }
+
+  function plusAddFiles() {
+    closePlusMenu(false);
+    textareaEl?.focus();
+    void handleAttachClick();
+  }
+
+  function plusOpenDrawer(tab: 'linear' | 'slack') {
+    closePlusMenu(false);
+    store.openContextDrawer(tab);
+  }
+
+  function plusInsertSlash() {
+    closePlusMenu(false);
+    const el = textareaEl;
+    const start = el?.selectionStart ?? draft.length;
+    const end = el?.selectionEnd ?? start;
+    const before = draft.slice(0, start);
+    // matchSlashTrigger only fires at line start or after whitespace.
+    const insert = before.length === 0 || /\s$/.test(before) ? '/' : ' /';
+    draft = before + insert + draft.slice(end);
+    const cursor = start + insert.length;
+    slashCursorPos = cursor;
+    slashDismissedKey = null;
+    saveComposerDraft(targetChatId, draft);
+    requestAnimationFrame(() => {
+      autoResize();
+      if (!textareaEl) return;
+      textareaEl.focus();
+      textareaEl.setSelectionRange(cursor, cursor);
+    });
+  }
+
+  function plusPickPermission(modeId: string) {
+    void store.setPermissionMode(modeId, store.activeAgentId);
+    closePlusMenu(true);
+  }
+
+  function plusStartSideChat() {
+    if (!canStartSideChat) return;
+    closePlusMenu(false);
+    const startEmpty = (store as any).startEmptySideChat as ((chatId?: string) => void) | undefined;
+    if (typeof startEmpty === 'function') startEmpty.call(store, targetChatId ?? undefined);
+    else store.openContextDrawer('sidechat');
+  }
+
+  $effect(() => {
+    if (!plusMenuOpen) return;
+    return untrack(() => registerEscapeLayer(`composer-plus-menu-${uid}`, () => closePlusMenu(true)));
+  });
+
+  $effect(() => {
+    if (!plusMenuOpen) return;
+    return listenOutsideClick(
+      () => [plusMenuEl, plusTriggerEl],
+      () => closePlusMenu(false)
+    );
+  });
+
+  $effect(() => {
+    const menu = plusMenuEl;
+    void plusPermOpen;
+    if (!plusMenuOpen || !menu) {
+      plusMenuPos = null;
+      return;
+    }
+    untrack(positionPlusMenu);
+    window.addEventListener('resize', positionPlusMenu);
+    window.addEventListener('scroll', positionPlusMenu, true);
+    return () => {
+      window.removeEventListener('resize', positionPlusMenu);
+      window.removeEventListener('scroll', positionPlusMenu, true);
+    };
+  });
+
+  function isAttachShortcut(e: KeyboardEvent) {
+    return (
+      (isMac ? e.metaKey : e.ctrlKey) &&
+      !e.shiftKey &&
+      !e.altKey &&
+      e.key.toLowerCase() === 'u'
+    );
+  }
+
   function handleKeydown(e: KeyboardEvent) {
+    if (isAttachShortcut(e) && !e.isComposing) {
+      e.preventDefault();
+      void handleAttachClick();
+      return;
+    }
+
     if (handlesStopShortcut && isStreaming && (e.metaKey || e.ctrlKey) && e.key === '.') {
       e.preventDefault();
       e.stopPropagation();
@@ -734,8 +965,8 @@
   <span class="sr-only" aria-live="polite" aria-atomic="true">
     {stopArmed ? 'Press Escape again to stop the response' : ''}
   </span>
-  {#if queuedMessages.length > 0 && store.activeChatId}
-    {@const activeChatId = store.activeChatId}
+  {#if queuedMessages.length > 0 && targetChatId}
+    {@const activeChatId = targetChatId}
     <div class="queue-tray" role="region" aria-label="Queued messages">
       <div class="queue-header">
         <span class="queue-title">
@@ -975,7 +1206,7 @@
     <!-- svelte-ignore a11y_click_events_have_key_events -->
     <div
       bind:this={slashMenuEl}
-      id="slash-skills-listbox"
+      id={slashListboxId}
       class="slash-menu"
       role="listbox"
       aria-label="Loaded skills"
@@ -1012,7 +1243,7 @@
           {#each filteredSlashSkills as skill, idx (skill.name)}
             <button
               type="button"
-              id={`slash-skill-option-${idx}`}
+              id={slashOptionId(idx)}
               class="slash-item"
               class:selected={idx === slashSelectedIndex}
               role="option"
@@ -1062,9 +1293,9 @@
       aria-label="Chat message"
       aria-autocomplete="list"
       aria-expanded={slashMenuOpen}
-      aria-controls={slashMenuOpen ? 'slash-skills-listbox' : undefined}
+      aria-controls={slashMenuOpen ? slashListboxId : undefined}
       aria-activedescendant={slashMenuOpen && activeSlashSkill
-        ? `slash-skill-option-${slashSelectedIndex}`
+        ? slashOptionId(slashSelectedIndex)
         : undefined}
       oninput={handleInput}
       onscroll={syncHighlightScroll}
@@ -1081,25 +1312,22 @@
           syncSlashCursor();
         }
       }}
-      aria-describedby="composer-send-hint"
+      aria-describedby={sendHintId}
+      aria-keyshortcuts={isMac ? 'Meta+U' : 'Control+U'}
       onkeydown={handleKeydown}
       onpaste={handlePaste}
-      onfocus={() => (inputFocused = true)}
-      onblur={() => (inputFocused = false)}
     ></textarea>
   </div>
-  <p
-    id="composer-send-hint"
-    class="composer-hint"
-    class:visible={inputFocused || stopArmed}
-    class:armed={stopArmed}
-  >
-    {#if stopArmed}
-      <span>Press Esc again to stop · {stopShortcutLabel} stops immediately</span>
-    {:else}
-      {sendHint}{#if isStreaming} · <span>queues while running · Esc Esc stops</span>{/if}
-    {/if}
-  </p>
+  <!-- Keyboard help is screen-reader only; the visible UI stays quiet. -->
+  <span id={sendHintId} class="sr-only">
+    {sendHint} {attachShortcutLabel} adds files.{#if isStreaming}
+      Messages queue while a response runs; press Escape twice to stop.{/if}
+  </span>
+  {#if stopArmed}
+    <p class="composer-hint" aria-hidden="true">
+      Press Esc again to stop · {stopShortcutLabel} stops immediately
+    </p>
+  {/if}
 
   <input
     bind:this={fileInputEl}
@@ -1114,17 +1342,160 @@
   <div class="composer-bar">
     <div class="composer-left" role="group" aria-label="Attachments and workspace">
       <button
+        bind:this={plusTriggerEl}
         type="button"
         class="plus-btn"
         class:picking
-        onclick={() => void handleAttachClick()}
-        disabled={picking}
+        class:open={plusMenuOpen}
+        aria-haspopup="menu"
+        aria-expanded={plusMenuOpen}
+        aria-controls={plusMenuOpen ? plusMenuId : undefined}
         aria-busy={picking || uploading ? 'true' : undefined}
-        title="Attach files or images"
-        aria-label="Attach files or images"
+        aria-label="Add files, context, and more"
+        title="Add files, context, and more"
+        onclick={(e) => {
+          e.stopPropagation();
+          if (plusMenuOpen) closePlusMenu(false);
+          else openPlusMenu();
+        }}
+        onkeydown={handlePlusTriggerKeydown}
       >
-        <Paperclip size={15} aria-hidden="true" />
+        <Plus size={16} aria-hidden="true" />
       </button>
+
+      {#if plusMenuOpen}
+        <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+        <div
+          bind:this={plusMenuEl}
+          id={plusMenuId}
+          class="plus-menu"
+          class:positioned={plusMenuPos !== null}
+          role="menu"
+          aria-label="Add to message"
+          tabindex="-1"
+          style:top={plusMenuPos ? `${plusMenuPos.top}px` : undefined}
+          style:left={plusMenuPos ? `${plusMenuPos.left}px` : undefined}
+          style:max-height={plusMenuPos ? `${plusMenuPos.maxHeight}px` : undefined}
+          onclick={(e) => e.stopPropagation()}
+          onkeydown={handlePlusMenuKeydown}
+        >
+          <button
+            type="button"
+            class="plus-item"
+            role="menuitem"
+            tabindex="-1"
+            aria-keyshortcuts={isMac ? 'Meta+U' : 'Control+U'}
+            aria-disabled={picking ? 'true' : undefined}
+            onclick={plusAddFiles}
+          >
+            <ImagePlus size={15} class="plus-item-ico" aria-hidden="true" />
+            <span class="plus-item-label">Add files or photos</span>
+            <kbd class="plus-kbd" aria-hidden="true">{attachShortcutLabel}</kbd>
+          </button>
+          <button
+            type="button"
+            class="plus-item"
+            role="menuitem"
+            tabindex="-1"
+            onclick={() => plusOpenDrawer('linear')}
+          >
+            <Ticket size={15} class="plus-item-ico" aria-hidden="true" />
+            <span class="plus-item-label">Attach Linear issue</span>
+          </button>
+          <button
+            type="button"
+            class="plus-item"
+            role="menuitem"
+            tabindex="-1"
+            onclick={() => plusOpenDrawer('slack')}
+          >
+            <Hash size={15} class="plus-item-ico" aria-hidden="true" />
+            <span class="plus-item-label">Attach Slack message</span>
+          </button>
+
+          <div class="plus-sep" role="separator"></div>
+
+          <button
+            type="button"
+            class="plus-item"
+            role="menuitem"
+            tabindex="-1"
+            onclick={plusInsertSlash}
+          >
+            <SquareSlash size={15} class="plus-item-ico" aria-hidden="true" />
+            <span class="plus-item-label">Slash commands</span>
+            <kbd class="plus-kbd" aria-hidden="true">/</kbd>
+          </button>
+          {#if permissionModes.length > 0}
+            <button
+              type="button"
+              class="plus-item"
+              class:expanded={plusPermOpen}
+              role="menuitem"
+              tabindex="-1"
+              data-plus-perm
+              aria-haspopup="menu"
+              aria-expanded={plusPermOpen}
+              aria-controls={plusPermOpen ? plusPermGroupId : undefined}
+              aria-label={`Permission mode: ${activePermissionMode.name}`}
+              onclick={(e) => togglePlusPerm(e.detail === 0)}
+            >
+              {#if activePermissionMode.isBypass}
+                <Zap size={15} class="plus-item-ico bypass" aria-hidden="true" />
+              {:else}
+                <Shield size={15} class="plus-item-ico" aria-hidden="true" />
+              {/if}
+              <span class="plus-item-label">Permission mode</span>
+              <span class="plus-item-value" class:bypass={Boolean(activePermissionMode.isBypass)}>
+                {activePermissionMode.shortLabel ?? activePermissionMode.name}
+              </span>
+              <ChevronRight size={13} class="plus-item-caret" aria-hidden="true" />
+            </button>
+            {#if plusPermOpen}
+              <div
+                id={plusPermGroupId}
+                class="plus-sub"
+                role="group"
+                aria-label="Permission mode"
+              >
+                {#each permissionModes as mode (mode.id)}
+                  {@const checked = mode.id === activePermissionMode.id}
+                  <button
+                    type="button"
+                    class="plus-item plus-sub-item"
+                    class:bypass={Boolean(mode.isBypass)}
+                    role="menuitemradio"
+                    tabindex="-1"
+                    aria-checked={checked}
+                    title={mode.description || undefined}
+                    onclick={() => plusPickPermission(mode.id)}
+                  >
+                    <span class="plus-check-slot" aria-hidden="true">
+                      {#if checked}<Check size={13} />{/if}
+                    </span>
+                    <span class="plus-item-label">{mode.name}</span>
+                  </button>
+                {/each}
+              </div>
+            {/if}
+          {/if}
+
+          <div class="plus-sep" role="separator"></div>
+
+          <button
+            type="button"
+            class="plus-item"
+            role="menuitem"
+            tabindex="-1"
+            aria-disabled={canStartSideChat ? undefined : 'true'}
+            title={canStartSideChat ? undefined : 'Send a message first to start a side chat'}
+            onclick={plusStartSideChat}
+          >
+            <MessageSquarePlus size={15} class="plus-item-ico" aria-hidden="true" />
+            <span class="plus-item-label">Start side chat</span>
+          </button>
+        </div>
+      {/if}
 
       <div class="repo-anchor">
         <button
@@ -1232,11 +1603,7 @@
     <div class="composer-right" role="group" aria-label="Model and send controls">
       <ModelPickerMenu />
 
-      <span class="bar-sep" aria-hidden="true"></span>
-
       <ContextWindowPopover />
-
-      <UsagePopover />
 
       {#if isStreaming}
         <button
@@ -1494,13 +1861,16 @@
   .composer-shell {
     position: relative;
     background: var(--bg-composer);
-    border: 1px solid var(--border-medium);
-    border-radius: 20px;
-    padding: 14px 14px 10px 16px;
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-xl, 18px);
+    box-shadow: var(--shadow-composer, 0 1px 2px rgba(0, 0, 0, 0.04), 0 8px 24px rgba(0, 0, 0, 0.06));
+    padding: 14px 12px 10px 16px;
     display: flex;
     flex-direction: column;
-    gap: 10px;
-    transition: border-color var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)), box-shadow var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
+    gap: 8px;
+    transition:
+      border-color var(--dur-base, 180ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)),
+      box-shadow var(--dur-base, 180ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
   }
 
   .slash-menu {
@@ -1623,7 +1993,7 @@
   }
 
   .composer-shell:focus-within {
-    border-color: var(--accent-border);
+    border-color: var(--border-medium);
   }
 
   .composer-shell.has-skill {
@@ -1874,26 +2244,34 @@
   .repo-trigger {
     display: inline-flex;
     align-items: center;
-    gap: 7px;
+    gap: 6px;
     height: 30px;
     padding: 0 8px;
     border-radius: 9px;
     background: transparent;
     border: none;
-    color: var(--text-primary);
-    font-size: 13.5px;
+    color: var(--text-secondary);
+    font-size: 13px;
     font-weight: 450;
+    font-family: inherit;
     cursor: pointer;
     max-width: 220px;
     transition: background var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
   }
 
-  .repo-trigger:hover {
+  .repo-trigger:hover,
+  .repo-trigger[aria-expanded='true'] {
     background: var(--bg-surface-hover);
+    color: var(--text-primary);
+  }
+
+  .repo-trigger:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 1px;
   }
 
   .repo-trigger :global(.repo-ico) {
-    color: var(--text-secondary);
+    color: var(--text-muted);
     flex-shrink: 0;
   }
 
@@ -2033,9 +2411,159 @@
     transition: background var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)), color var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)), transform var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
   }
 
-  .plus-btn:hover {
+  .plus-btn:hover,
+  .plus-btn.open {
     background: var(--bg-surface-hover);
     color: var(--text-strong);
+  }
+
+  .plus-btn:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 1px;
+  }
+
+  .plus-btn :global(svg) {
+    transition: transform var(--dur-base, 180ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
+  }
+
+  .plus-btn.open :global(svg) {
+    transform: rotate(45deg);
+  }
+
+  /* Fixed + floating.ts like the repo menu so it flips/clamps in short windows. */
+  .plus-menu {
+    position: fixed;
+    top: 0;
+    left: 0;
+    visibility: hidden;
+    width: 260px;
+    max-height: 420px;
+    overflow-y: auto;
+    padding: 5px;
+    border-radius: var(--radius-lg, 12px);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    box-shadow: var(--shadow-pop, 0 14px 36px rgba(0, 0, 0, 0.42));
+    z-index: 220;
+    outline: none;
+  }
+
+  .plus-menu.positioned {
+    visibility: visible;
+  }
+
+  .plus-item {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    min-height: var(--row-h, 32px);
+    padding: 0 8px 0 9px;
+    border: none;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--text-primary);
+    font-size: 13px;
+    font-family: inherit;
+    text-align: left;
+    cursor: pointer;
+    transition: background var(--dur-fast, 100ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
+  }
+
+  .plus-item:hover,
+  .plus-item:focus-visible,
+  .plus-item.expanded {
+    background: var(--bg-surface-hover);
+  }
+
+  .plus-item:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: -2px;
+  }
+
+  .plus-item[aria-disabled='true'] {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+
+  .plus-item :global(.plus-item-ico) {
+    color: var(--text-secondary);
+    flex-shrink: 0;
+  }
+
+  .plus-item :global(.plus-item-ico.bypass),
+  .plus-item-value.bypass,
+  .plus-sub-item.bypass .plus-item-label {
+    color: var(--warning);
+  }
+
+  .plus-item-label {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .plus-item-value {
+    color: var(--text-muted);
+    font-size: 12px;
+    max-width: 90px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .plus-item :global(.plus-item-caret) {
+    color: var(--text-muted);
+    flex-shrink: 0;
+    transition: transform var(--dur-fast, 100ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
+  }
+
+  .plus-item.expanded :global(.plus-item-caret) {
+    transform: rotate(90deg);
+  }
+
+  .plus-kbd {
+    font-family: inherit;
+    font-size: 11px;
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .plus-sub {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    margin: 1px 0 2px 17px;
+    padding-left: 6px;
+    border-left: 1px solid var(--border-subtle);
+  }
+
+  .plus-sub-item {
+    min-height: 28px;
+    gap: 6px;
+    padding-left: 4px;
+  }
+
+  .plus-sub-item[aria-checked='true'] {
+    color: var(--text-strong);
+    font-weight: 500;
+  }
+
+  .plus-check-slot {
+    width: 15px;
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-strong);
+  }
+
+  .plus-sep {
+    height: 1px;
+    background: var(--border-subtle);
+    margin: 4px 6px;
   }
 
   .plus-btn:active {
@@ -2133,30 +2661,10 @@
     box-shadow: 0 0 0 2px var(--bg-surface);
   }
 
-  .bar-sep {
-    width: 1px;
-    height: 16px;
-    background: var(--border-subtle);
-    margin: 0 2px;
-  }
-
   .composer-hint {
-    margin: 2px 2px 0;
+    margin: 0 2px;
     font-size: 11px;
     line-height: 1.3;
-    color: var(--text-muted);
-    opacity: 0;
-    height: 0;
-    overflow: hidden;
-    transition: opacity var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
-  }
-
-  .composer-hint.visible {
-    opacity: 1;
-    height: auto;
-  }
-
-  .composer-hint.armed {
     color: var(--warning);
     font-weight: 500;
   }
@@ -2179,6 +2687,14 @@
     .ctx-card.ctx-flash {
       animation: none;
       outline: 2px solid var(--focus-ring);
+    }
+
+    .composer-shell,
+    .plus-item,
+    .plus-btn,
+    .plus-btn :global(svg),
+    .plus-item :global(.plus-item-caret) {
+      transition: none;
     }
   }
 
