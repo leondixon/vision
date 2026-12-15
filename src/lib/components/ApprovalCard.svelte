@@ -158,6 +158,21 @@
     }
   }
 
+  // Mirrors PermissionCard: Enter approves, Escape starts a reject, but never while typing in a field.
+  function handleCardKeydown(e: KeyboardEvent) {
+    if (e.defaultPrevented || e.isComposing || rejecting || approval.status !== 'pending') return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('button, a, input, textarea, select, summary')) return;
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      void approve(isEdited);
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      void startReject();
+    }
+  }
+
   function handleReasonKeydown(e: KeyboardEvent) {
     if (e.key === 'Escape') {
       e.preventDefault();
@@ -187,12 +202,14 @@
   </span>
 {/snippet}
 
+<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <section
   class="appr-card"
   class:compact
   class:pending={approval.status === 'pending'}
   data-pending-card={compact ? undefined : approval.id}
   aria-label={`Approval request: ${approval.summary}`}
+  onkeydown={handleCardKeydown}
 >
   <div class="appr-header">
     <div class="appr-title-wrap">
@@ -201,7 +218,7 @@
       {/if}
       <ShieldCheck size={15} class="appr-icon" aria-hidden="true" />
       <span class="appr-heading">Approval required</span>
-      <span class="appr-source" class:slack={approval.source === 'slack'} class:linear={approval.source === 'linear'}>
+      <span class="appr-source">
         {#if approval.source === 'slack'}
           <Hash size={11} aria-hidden="true" /> Slack
         {:else}
@@ -374,30 +391,36 @@
     {:else}
       <button
         type="button"
-        class="btn btn-primary"
+        class="btn btn-primary appr-btn"
         data-pending-primary
         disabled={busy}
         aria-describedby={editHintId}
+        aria-keyshortcuts="Enter"
         onclick={() => void approve(isEdited)}
       >
         <Check size={13} aria-hidden="true" />
-        <span>{isEdited ? 'Approve edited' : 'Approve'}</span>
+        <span>{isEdited ? 'Approve edited · once' : 'Approve once'}</span>
+        <kbd class="appr-kbd" aria-hidden="true">⏎</kbd>
       </button>
 
       <button
         bind:this={rejectTriggerEl}
         type="button"
-        class="btn btn-secondary appr-reject-trigger"
+        class="btn btn-secondary appr-btn appr-reject-trigger"
         disabled={busy}
+        aria-keyshortcuts="Escape"
         onclick={() => void startReject()}
       >
         <X size={13} aria-hidden="true" />
         <span>Reject…</span>
+        <kbd class="appr-kbd" aria-hidden="true">⎋</kbd>
       </button>
     {/if}
     <span id={editHintId} class="appr-edit-hint" aria-live="polite">
       {#if isEdited}
         {editedCount} {editedCount === 1 ? 'field' : 'fields'} edited — your changes will be sent
+      {:else if !rejecting}
+        Runs this one action. Nothing is saved for next time.
       {/if}
     </span>
   </div>
@@ -409,7 +432,7 @@
     padding: 12px 14px;
     border-radius: 12px;
     background: var(--bg-surface);
-    border: 1px solid var(--accent-border);
+    border: 1px solid var(--border-subtle);
     display: flex;
     flex-direction: column;
     gap: 10px;
@@ -436,8 +459,12 @@
   }
 
   .appr-title-wrap :global(.appr-icon) {
-    color: var(--accent-text);
+    color: var(--text-secondary);
     flex-shrink: 0;
+  }
+
+  .appr-card.pending .appr-title-wrap :global(.appr-icon) {
+    color: var(--warning);
   }
 
   .appr-heading {
@@ -454,13 +481,9 @@
     font-weight: 500;
     padding: 1px 7px;
     border-radius: 999px;
-    background: var(--accent-soft);
-    color: var(--accent-text);
-  }
-
-  .appr-source.slack {
-    background: var(--success-soft);
-    color: var(--success);
+    background: var(--bg-surface-hover);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
   }
 
   .appr-action {
@@ -568,8 +591,21 @@
     gap: 6px;
   }
 
+  /* Quiet at rest so it never competes with Approve once; destructive intent shows on hover. */
   .appr-reject-trigger {
+    color: var(--text-secondary);
+  }
+
+  .appr-reject-trigger:hover:not(:disabled) {
+    background: var(--danger-soft);
+    border-color: var(--danger-border);
     color: var(--danger);
+  }
+
+  .appr-kbd {
+    font-family: inherit;
+    font-size: 11px;
+    opacity: 0.7;
   }
 
   .appr-edit-hint {
@@ -619,6 +655,10 @@
 
   .chip-revert:hover:not(:disabled) {
     background: var(--bg-surface-hover);
+  }
+
+  .appr-card.pending {
+    border-color: var(--warning-border);
   }
 
   .appr-card.pending:not(.compact) {
