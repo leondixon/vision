@@ -504,10 +504,9 @@
     return store.agents.find((a) => a.id === card.agentId)?.name ?? card.agentId;
   }
 
+  /** Agent is excluded: it renders as the card's single provider pill in the top row. */
   function hasMeta(card: TeamActionCard): boolean {
-    return Boolean(
-      card.projectId || card.branch || card.useWorktree || card.agentId || card.model || card.url
-    );
+    return Boolean(card.projectId || card.branch || card.useWorktree || card.model || card.url);
   }
 
   function triggerSummary(t: TeamTrigger): string {
@@ -538,7 +537,7 @@
             <div class="ph-text">
               <div class="ph-title-row">
                 <h1 id="team-persona-heading" class="ph-name">{persona.name}</h1>
-                <span class="role-badge">{persona.role}</span>
+                <span class="ph-role">{persona.role}</span>
                 <span class="ph-health" data-health={selectedHealth}>
                   {PERSONA_HEALTH_LABELS[selectedHealth]}
                 </span>
@@ -557,13 +556,13 @@
                   <span class="sr-only">Runtime:</span>
                   {selectedAgentName}
                 </span>
-                <span class="meta-chip schedule-chip" title={persona.lastRunAt ? `Last run ${absoluteTime(persona.lastRunAt)}` : 'Never run'}>
+                <span class="meta-item schedule-item" title={persona.lastRunAt ? `Last run ${absoluteTime(persona.lastRunAt)}` : 'Never run'}>
                   <Clock size={11} aria-hidden="true" />
                   <span class="sr-only">Schedule:</span>
                   {scheduleLine}
                 </span>
                 {#if persona.model}
-                  <span class="meta-chip" title="Model">
+                  <span class="meta-item mono" title="Model">
                     <Cpu size={11} aria-hidden="true" />
                     <span class="sr-only">Model:</span>
                     {persona.model}
@@ -572,7 +571,7 @@
                 {#if persona.workspaceDir}
                   <button
                     type="button"
-                    class="meta-chip path-chip"
+                    class="meta-item path-chip"
                     onclick={() => void copyWorkspacePath(persona.workspaceDir)}
                     title={`${persona.workspaceDir} — click to copy`}
                     aria-label={`Copy workspace path ${persona.workspaceDir}`}
@@ -1122,19 +1121,39 @@
       aria-label={`${KIND_LABELS[card.kind]} suggestion ${card.refCode}: ${card.title}`}
     >
       <div class="card-top">
-        <span class="kind-badge" data-kind={card.kind}>
-          {#if card.kind === 'qa'}
-            <ShieldCheck size={10} aria-hidden="true" />
-          {:else if card.kind === 'pr'}
-            <GitPullRequest size={10} aria-hidden="true" />
-          {:else if card.kind === 'chat'}
-            <MessageSquare size={10} aria-hidden="true" />
-          {:else}
-            <Ticket size={10} aria-hidden="true" />
-          {/if}
-          <span>{KIND_LABELS[card.kind]}</span>
-        </span>
+        {#if card.status === 'approved' || card.status === 'started'}
+          <span class="kind-badge status-done">
+            <CheckCircle2 size={10} aria-hidden="true" />
+            <span>
+              {card.status === 'approved'
+                ? 'Approved'
+                : card.actionType === 'open_url'
+                  ? 'Opened'
+                  : 'Chat started'}
+            </span>
+          </span>
+        {:else}
+          <span class="kind-badge" data-kind={card.kind}>
+            {#if card.kind === 'qa'}
+              <ShieldCheck size={10} aria-hidden="true" />
+            {:else if card.kind === 'pr'}
+              <GitPullRequest size={10} aria-hidden="true" />
+            {:else if card.kind === 'chat'}
+              <MessageSquare size={10} aria-hidden="true" />
+            {:else}
+              <Ticket size={10} aria-hidden="true" />
+            {/if}
+            <span>{KIND_LABELS[card.kind]}</span>
+          </span>
+        {/if}
         <span class="card-ref">{card.refCode}</span>
+        {#if agent}
+          <span class="meta-chip provider-chip" title={card.model ? `Agent · ${card.model}` : 'Agent'}>
+            <Bot size={11} aria-hidden="true" />
+            <span class="sr-only">Agent:</span>
+            {agent}
+          </span>
+        {/if}
       </div>
 
       <div class="card-title">{card.title}</div>
@@ -1142,19 +1161,11 @@
         <p class="card-summary">{card.summary}</p>
       {/if}
 
-      {#if card.tags.length > 0}
-        <ul class="card-tags" aria-label="Tags">
-          {#each card.tags as tag, i (`${tag}-${i}`)}
-            <li class="card-tag">{tag}</li>
-          {/each}
-        </ul>
-      {/if}
-
       {#if hasMeta(card)}
         <ul class="card-meta" aria-label="Chat setup">
           {#if project}
             <li
-              class="meta-chip"
+              class="meta-item"
               class:unknown={!project.known}
               title={project.known ? 'Repo' : 'This repo is not on this machine; your default will be used'}
             >
@@ -1164,38 +1175,39 @@
             </li>
           {/if}
           {#if card.branch}
-            <li class="meta-chip mono" title="Branch">
+            <li class="meta-item mono" title="Branch">
               <GitBranch size={11} aria-hidden="true" />
               <span class="sr-only">Branch:</span>
               {card.branch}
             </li>
           {/if}
           {#if card.useWorktree}
-            <li class="meta-chip" title="Runs in a new git worktree">
+            <li class="meta-item" title="Runs in a new git worktree">
               <GitFork size={11} aria-hidden="true" />
               Worktree
             </li>
           {/if}
-          {#if agent}
-            <li class="meta-chip" title="Agent">
-              <Bot size={11} aria-hidden="true" />
-              <span class="sr-only">Agent:</span>
-              {agent}
-            </li>
-          {/if}
           {#if card.model}
-            <li class="meta-chip mono" title="Model">
+            <li class="meta-item mono" title="Model">
               <Cpu size={11} aria-hidden="true" />
               <span class="sr-only">Model:</span>
               {card.model}
             </li>
           {/if}
           {#if host}
-            <li class="meta-chip" title={card.url ?? ''}>
+            <li class="meta-item" title={card.url ?? ''}>
               <ExternalLink size={11} aria-hidden="true" />
               {host}
             </li>
           {/if}
+        </ul>
+      {/if}
+
+      {#if card.tags.length > 0}
+        <ul class="card-tags" aria-label="Tags">
+          {#each card.tags as tag, i (`${tag}-${i}`)}
+            <li class="card-tag">#{tag}</li>
+          {/each}
         </ul>
       {/if}
 
@@ -1206,29 +1218,20 @@
         </details>
       {/if}
 
-      <div class="card-actions">
-        {#if card.status === 'approved'}
-          <span class="started-pill">
-            <CheckCircle2 size={12} aria-hidden="true" />
-            <span>Approved</span>
-          </span>
-        {:else if card.status === 'started'}
-          <span class="started-pill">
-            <CheckCircle2 size={12} aria-hidden="true" />
-            <span>{card.actionType === 'open_url' ? 'Opened' : 'Chat started'}</span>
-          </span>
-          {#if card.startedChatId ?? card.chatId}
-            <button
-              type="button"
-              class="card-btn secondary"
-              onclick={() => openStartedChat(card)}
-              aria-label={`Open chat for ${card.refCode}`}
-            >
-              <span>Open Chat</span>
-              <ArrowUpRight size={12} aria-hidden="true" />
-            </button>
-          {/if}
-        {:else}
+      {#if card.status === 'started' && (card.startedChatId ?? card.chatId)}
+        <div class="card-actions">
+          <button
+            type="button"
+            class="card-btn secondary"
+            onclick={() => openStartedChat(card)}
+            aria-label={`Open chat for ${card.refCode}`}
+          >
+            <span>Open Chat</span>
+            <ArrowUpRight size={12} aria-hidden="true" />
+          </button>
+        </div>
+      {:else if card.status !== 'approved' && card.status !== 'started'}
+        <div class="card-actions">
           <button
             type="button"
             class="card-btn primary"
@@ -1249,31 +1252,33 @@
             <span>{busy ? 'Working…' : cardActionLabel(card)}</span>
           </button>
 
-          {#if card.actionType === 'start_chat'}
+          <div class="card-secondary">
+            {#if card.actionType === 'start_chat'}
+              <button
+                type="button"
+                class="card-btn secondary"
+                disabled={teamStore.startingCardId !== null}
+                onclick={() => void runCardAction(card, 'edit')}
+                aria-label={`Edit prompt before starting ${card.refCode}`}
+              >
+                <Pencil size={11} aria-hidden="true" />
+                <span>Edit prompt</span>
+              </button>
+            {/if}
+
             <button
               type="button"
-              class="card-btn secondary"
-              disabled={teamStore.startingCardId !== null}
-              onclick={() => void runCardAction(card, 'edit')}
-              aria-label={`Edit prompt before starting ${card.refCode}`}
+              class="card-btn ghost"
+              disabled={busy}
+              onclick={() => void handleDismiss(card)}
+              aria-label={`Dismiss ${card.refCode}`}
             >
-              <Pencil size={11} aria-hidden="true" />
-              <span>Edit prompt</span>
+              <X size={12} aria-hidden="true" />
+              <span>Dismiss</span>
             </button>
-          {/if}
-
-          <button
-            type="button"
-            class="card-btn ghost"
-            disabled={busy}
-            onclick={() => void handleDismiss(card)}
-            aria-label={`Dismiss ${card.refCode}`}
-          >
-            <X size={12} aria-hidden="true" />
-            <span>Dismiss</span>
-          </button>
-        {/if}
-      </div>
+          </div>
+        </div>
+      {/if}
     </div>
   {/if}
 {/snippet}
@@ -1486,10 +1491,6 @@
     box-sizing: border-box;
   }
 
-  .meta-chip.mono {
-    font-family: var(--font-mono);
-    font-size: 10.5px;
-  }
 
   .meta-chip.runtime[data-runtime='acp'] {
     color: var(--accent-text);
@@ -1503,13 +1504,15 @@
     background: var(--warning-soft);
   }
 
-  .meta-chip.unknown {
-    border-style: dashed;
-    color: var(--text-muted);
-  }
 
   .path-chip {
     cursor: pointer;
+    height: 21px;
+    padding: 0 5px;
+    margin-left: -5px;
+    border: none;
+    border-radius: 5px;
+    background: transparent;
     font-family: var(--font-mono);
     font-size: 10.5px;
     max-width: 340px;
@@ -1538,7 +1541,7 @@
     opacity: 1;
   }
 
-  .schedule-chip {
+  .schedule-item {
     font-variant-numeric: tabular-nums;
   }
 
@@ -1880,8 +1883,35 @@
     padding: 0;
     display: flex;
     align-items: center;
-    gap: 4px;
+    gap: 2px 10px;
     flex-wrap: wrap;
+  }
+
+  .meta-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+    max-width: 100%;
+    font-size: 11px;
+    color: var(--text-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .meta-item.mono {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+  }
+
+  .meta-item.unknown {
+    font-style: italic;
+  }
+
+  .ph-role {
+    font-size: 11.5px;
+    color: var(--text-muted);
   }
 
   .card-prompt {
@@ -2370,7 +2400,7 @@
   }
 
   .kind-badge {
-    --kind: var(--accent-text);
+    --kind: var(--text-secondary);
     display: inline-flex;
     align-items: center;
     gap: 3px;
@@ -2384,16 +2414,14 @@
     background: color-mix(in srgb, var(--kind) 14%, transparent);
   }
 
-  .kind-badge[data-kind='pr'] {
+  /* Kind is a category, not a status, so it stays neutral; colour only marks a finished card. */
+  .kind-badge.status-done {
     --kind: var(--success);
   }
 
-  .kind-badge[data-kind='qa'] {
-    --kind: var(--warning);
-  }
-
-  .kind-badge[data-kind='chat'] {
-    --kind: var(--skill-blue);
+  .provider-chip {
+    margin-left: auto;
+    max-width: 50%;
   }
 
   .card-ref {
@@ -2432,13 +2460,8 @@
   }
 
   .card-tag {
-    font-size: 10px;
-    font-weight: 500;
-    padding: 1px 6px;
-    border-radius: 999px;
-    background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
-    color: var(--text-secondary);
+    font-size: 10.5px;
+    color: var(--text-muted);
   }
 
   .card-actions {
@@ -2446,6 +2469,26 @@
     align-items: center;
     gap: 6px;
     margin-top: 3px;
+  }
+
+  .card-secondary {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    opacity: 0;
+    transition: opacity 140ms ease;
+  }
+
+  /* Secondary actions stay in tab order; focus-within reveals them for keyboard users. */
+  .action-card:hover .card-secondary,
+  .action-card:focus-within .card-secondary {
+    opacity: 1;
+  }
+
+  @media (hover: none) {
+    .card-secondary {
+      opacity: 1;
+    }
   }
 
   .card-btn {
@@ -2507,14 +2550,6 @@
     color: var(--text-primary);
   }
 
-  .started-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    font-size: 11.5px;
-    font-weight: 600;
-    color: var(--success);
-  }
 
   .activity-avatar {
     width: 18px;
@@ -2678,7 +2713,8 @@
       animation: none;
     }
 
-    .runs-toggle :global(.runs-chevron) {
+    .runs-toggle :global(.runs-chevron),
+    .card-secondary {
       transition: none;
     }
   }
