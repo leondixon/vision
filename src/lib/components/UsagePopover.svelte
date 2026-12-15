@@ -1,6 +1,7 @@
 <script lang="ts">
   import { untrack } from 'svelte';
   import { RefreshCw } from 'lucide-svelte';
+  import BrandLogo from './BrandLogo.svelte';
   import { registerEscapeLayer } from '../escapeStack';
   import { computeFloatingPosition } from '../floating';
   import { formatModelLabel, getModelBrand } from '../models';
@@ -290,12 +291,7 @@
             class:gemini={groupBrand === 'gemini'}
           >
             {#if groupBrand === 'claude' || groupBrand === 'gemini'}
-              <span
-                class="usage-brand-dot"
-                class:claude={groupBrand === 'claude'}
-                class:gemini={groupBrand === 'gemini'}
-                aria-hidden="true"
-              ></span>
+              <BrandLogo brand={groupBrand} size={14} />
             {/if}
             <span class="usage-group-name">{groupName}</span>
           </div>
@@ -625,22 +621,6 @@
     -webkit-background-clip: text;
     background-clip: text;
     -webkit-text-fill-color: transparent;
-  }
-
-  .usage-brand-dot {
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background: var(--brand-claude);
-    flex-shrink: 0;
-  }
-
-  .usage-brand-dot.claude {
-    background: var(--brand-claude);
-  }
-
-  .usage-brand-dot.gemini {
-    background: var(--brand-gemini-gradient);
   }
 
   .usage-sub-inline {
