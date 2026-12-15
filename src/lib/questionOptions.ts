@@ -33,8 +33,10 @@ export interface QuestionExtractionResult {
   remainingMarkdown: string;
 }
 
+// Explicit questions or direct prompts asking the user to choose among options.
+// Avoid matching bare nouns like "option", "approach", or "direction" in descriptive summaries.
 const CHOICE_CUE_RE =
-  /\b(choose|pick|select|prefer|which\s+(?:one|option|approach|direction|model|path|version)|what\s+would\s+you\s+like|how\s+would\s+you\s+like|would\s+you\s+like|do\s+you\s+want|want\s+me\s+to|should\s+(?:i|we)|next\s+step|proceed|options?|approaches?|directions?|reply\s+with|let\s+me\s+know)\b/i;
+  /(?:(?:^|[.!?]\s+)(?:please\s+|you\s+can\s+|go\s+ahead\s+and\s+)?(?:choose|pick|select)\b|\b(?:which\s+(?:one|option|approach|direction|model|path|version|style|way)|what\s+would\s+you\s+like|how\s+would\s+you\s+like|would\s+you\s+like|do\s+you\s+want|want\s+me\s+to|should\s+(?:i|we)|how\s+should\s+(?:i|we)|reply\s+with|let\s+me\s+know\s+(?:which|what|if|how)|prefer\s+(?:to|one|which)|do\s+you\s+prefer|your\s+options|available\s+options|here\s+are\s+(?:your|the|a\s+few|two|three|\d+)\s+(?:options|approaches|directions|ways\s+to\s+proceed)|how\s+(?:to|would\s+you\s+like\s+to)\s+proceed|ready\s+to\s+proceed)\b|^(?:options|your\s+options|available\s+options|choices)\s*:?$)/i;
 
 const OTHER_OPTION_RE = /^(?:other|something\s+else|custom)(?:\s*\([^)]*\)|\s*[:—-].*)?$/i;
 const RECOMMENDED_RE = /\(\s*recommended\s*\)|\[\s*recommended\s*\]|(?:—|--|-|:)\s*recommended\b|\brecommended\b$/i;
@@ -377,7 +379,16 @@ export function formatQuestionAnswers(
   if (answered.length === 0) return '';
 
   return answered
-    .map(({ q, a }, idx) => `${idx + 1}. ${q.question}\n   ${cleanAnswerText(a.text)}`)
+    .map(({ q, a }, idx) => {
+      const indentedAnswer = cleanAnswerText(a.text)
+        .replace(/\r\n/g, '\n')
+        .split('\n')
+        .map((line) => line.trim())
+        .filter(Boolean)
+        .map((line) => `   ${line}`)
+        .join('\n');
+      return `${idx + 1}. ${q.question}\n${indentedAnswer}`;
+    })
     .join('\n\n');
 }
 

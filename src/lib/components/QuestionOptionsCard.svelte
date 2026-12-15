@@ -58,7 +58,7 @@
   let submitting = $state(false);
   let answers = $state<Record<string, QuestionAnswer>>({});
   let otherDrafts = $state<Record<string, string>>({});
-  let otherInputEl = $state<HTMLInputElement | null>(null);
+  let otherInputEl = $state<HTMLTextAreaElement | null>(null);
   let lastHandledOutcomeSeq = $state(0);
   let rowEls = $state<HTMLButtonElement[]>([]);
   let expandBtnEl = $state<HTMLButtonElement | null>(null);
@@ -125,7 +125,7 @@
     if (targetIdx === -1) return;
     lastHandledOutcomeSeq = outcome.seq;
     const targetQuestion = questions[targetIdx];
-    const normalizedText = outcome.outcomeText.replace(/\s*\n+\s*/g, ' ').trim();
+    const normalizedText = outcome.outcomeText.trim();
     if (!normalizedText) return;
     currentIndex = targetIdx;
     collapsed = false;
@@ -139,7 +139,10 @@
     };
     persistState();
     onOutcomeConsumed?.(outcome.seq);
-    requestAnimationFrame(() => otherInputEl?.focus());
+    requestAnimationFrame(() => {
+      autoResizeOther();
+      otherInputEl?.focus();
+    });
   });
 
   const currentQuestion = $derived(questions[currentIndex] ?? questions[0]);
@@ -210,9 +213,24 @@
     requestAnimationFrame(() => otherInputEl?.focus());
   }
 
+  const OTHER_TEXTAREA_MAX_HEIGHT = 160;
+
+  function autoResizeOther() {
+    if (!otherInputEl) return;
+    otherInputEl.style.height = 'auto';
+    otherInputEl.style.height = `${Math.min(otherInputEl.scrollHeight, OTHER_TEXTAREA_MAX_HEIGHT)}px`;
+  }
+
+  $effect(() => {
+    void currentOtherText;
+    if (!collapsed && otherInputEl) {
+      autoResizeOther();
+    }
+  });
+
   function handleOtherInput(e: Event) {
     if (!currentQuestion) return;
-    const val = (e.currentTarget as HTMLInputElement).value;
+    const val = (e.currentTarget as HTMLTextAreaElement).value;
     otherDrafts = { ...otherDrafts, [currentQuestion.id]: val };
     answers = {
       ...answers,
@@ -222,6 +240,7 @@
       }
     };
     persistState();
+    autoResizeOther();
   }
 
   function goPrev() {
@@ -316,9 +335,10 @@
     const isTypingInInput = target?.tagName === 'INPUT' || target?.tagName === 'TEXTAREA';
 
     if (e.key === 'Enter' && !e.shiftKey) {
+      if (e.isComposing) return;
       if (isTypingInInput) {
+        e.preventDefault();
         if (currentOtherText.trim()) {
-          e.preventDefault();
           void handleContinue();
         }
         return;
@@ -332,6 +352,16 @@
 
     const isArrow = e.key === 'ArrowDown' || e.key === 'ArrowUp';
     if (isTypingInInput && !isArrow) return;
+
+    if (isTypingInInput && target instanceof HTMLTextAreaElement && isArrow) {
+      const atStart = target.selectionStart === 0 && target.selectionEnd === 0;
+      const atEnd =
+        target.selectionStart === target.value.length &&
+        target.selectionEnd === target.value.length;
+      if ((e.key === 'ArrowUp' && !atStart) || (e.key === 'ArrowDown' && !atEnd)) {
+        return;
+      }
+    }
 
     const totalRows = currentQuestion.options.length + 1; // +1 for Other
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
@@ -501,9 +531,9 @@
             {currentQuestion.options.length + 1}
           </button>
 
-          <input
+          <textarea
             bind:this={otherInputEl}
-            type="text"
+            rows="1"
             class="other-input"
             value={currentOtherText}
             placeholder="Other (write your answer)"
@@ -513,7 +543,7 @@
               if (!isOtherSelected) selectOther();
             }}
             oninput={handleOtherInput}
-          />
+          ></textarea>
         </div>
       </div>
       <div class="options-footer">
@@ -790,7 +820,7 @@
 
   .option-num-btn {
     cursor: pointer;
-    margin-top: 0;
+    margin-top: 1px;
   }
 
   .option-label {
@@ -802,9 +832,9 @@
 
   .option-other-row {
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     gap: 10px;
-    padding: 5px 8px;
+    padding: 7px 8px;
     border-radius: 9px;
     border: 1px solid transparent;
     transition: background var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)), border-color var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
@@ -817,14 +847,22 @@
 
   .other-input {
     flex: 1;
-    min-width: 120px;
+    min-width: 0;
+    width: 100%;
     background: transparent;
     border: none;
     outline: none;
     color: var(--text-primary);
+    font-family: inherit;
     font-size: 13px;
-    line-height: 1.4;
-    padding: 3px 0;
+    line-height: 1.45;
+    padding: 0;
+    margin: 0;
+    resize: none;
+    overflow-x: hidden;
+    overflow-y: auto;
+    max-height: 160px;
+    word-break: break-word;
   }
 
   .other-input::placeholder {

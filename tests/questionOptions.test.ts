@@ -109,6 +109,35 @@ describe('extractQuestionOptions', () => {
       '```'
     ].join('\n');
     expect(extractQuestionOptions(codeOnly)).toEqual([]);
+
+    const summaryMentioningOption = [
+      'Replaced the single-line `<input>` for the "Other" option in QuestionOptionsCard.svelte with an auto-resizing `<textarea>` so longer replies wrap and grow vertically instead of overflowing horizontally:',
+      '- **Auto-resizing `<textarea>`**: Starts at 1 row and grows up to 160px.',
+      '- **Top-aligned badge & wrapping styles**: Keeps the number badge aligned with the first line.',
+      '- **Multi-line keyboard navigation**: Enter submits, Shift+Enter inserts a newline.'
+    ].join('\n');
+    expect(extractQuestionOptions(summaryMentioningOption)).toEqual([]);
+
+    const summaryMentioningSelectAndDirection = [
+      'Updated the select dropdown and scroll direction handling:',
+      '- Fixed focus outline on the select trigger',
+      '- Preserved scroll direction during resize'
+    ].join('\n');
+    expect(extractQuestionOptions(summaryMentioningSelectAndDirection)).toEqual([]);
+  });
+
+  test('still extracts explicit choice prompts without a trailing question mark', () => {
+    const md = [
+      'Would you like me to implement this? Specifically',
+      '1. Deterministic unique robot avatar + color per agent',
+      '2. Avatars in the Clank UI'
+    ].join('\n');
+    const qs = extractQuestionOptions(md);
+    expect(qs).toHaveLength(1);
+    expect(qs[0].options).toHaveLength(2);
+
+    const optionsHeader = ['Here are your options:', '- Keep current behavior', '- Switch to new layout'].join('\n');
+    expect(extractQuestionOptions(optionsHeader)).toHaveLength(1);
   });
 
   test('strips redundant [1], (1), [A] prefixes from bulleted and standalone option labels', () => {
@@ -232,6 +261,14 @@ describe('formatQuestionAnswers', () => {
     expect(otherReply).toBe('1. Pick a mode\n   Balanced mode please');
     expect(parseFormattedQuestionAnswers(otherReply)).toEqual([
       { index: 1, question: 'Pick a mode', answer: 'Balanced mode please' }
+    ]);
+
+    const multiLineReply = formatQuestionAnswers(qs, {
+      [qs[0].id]: { kind: 'other', text: 'First line\nSecond line' }
+    });
+    expect(multiLineReply).toBe('1. Pick a mode\n   First line\n   Second line');
+    expect(parseFormattedQuestionAnswers(multiLineReply)).toEqual([
+      { index: 1, question: 'Pick a mode', answer: 'First line\nSecond line' }
     ]);
   });
 
