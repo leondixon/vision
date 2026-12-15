@@ -651,6 +651,7 @@ mod tests {
             agent_id: Some("mock".into()),
             model: None,
             workspace_dir: "/tmp/ws/ops".into(),
+            avatar: Some("forge".into()),
             last_error: None,
         }
     }

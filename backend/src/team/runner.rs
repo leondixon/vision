@@ -1974,6 +1974,7 @@ mod tests {
             agent_id: None,
             model: None,
             workspace_dir: String::new(),
+            avatar: Some(crate::team::models::default_persona_avatar(id).into()),
             last_error: None,
         }
     }

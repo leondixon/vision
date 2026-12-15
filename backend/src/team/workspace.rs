@@ -278,6 +278,7 @@ pub fn sync_persona_workspace(
         "id": persona.id,
         "name": persona.name,
         "role": persona.role,
+        "avatar": persona.avatar,
         "runtime": persona.runtime,
         "agent_id": persona.agent_id,
         "model": persona.model,
@@ -377,6 +378,7 @@ mod tests {
             agent_id: None,
             model: Some("grok".into()),
             workspace_dir: String::new(),
+            avatar: Some("forge".into()),
             last_error: None,
         }
     }
@@ -426,6 +428,7 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(ws.join(".clankers/persona.json")).unwrap())
                 .unwrap();
         assert_eq!(pjson["id"], "ops_bot-1");
+        assert_eq!(pjson["avatar"], "forge");
         assert_eq!(pjson["runtime"], "cursor");
         assert_eq!(pjson["model"], "grok");
 

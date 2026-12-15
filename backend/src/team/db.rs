@@ -1,11 +1,11 @@
 use crate::db::Database;
 use crate::models::AttachedContextItem;
 use crate::team::models::{
-    default_card_action_type, derive_initials, is_valid_card_action_type, is_valid_card_status,
-    is_valid_outcome_status, is_valid_persona_id, is_valid_persona_runtime,
-    is_valid_persona_status, CreatePersonaReq, NewActionCard, TeamActionCardRecord,
-    TeamChatOutcomeRecord, TeamMessageRecord, TeamPersonaRecord, TeamTriggerRecord,
-    UpdatePersonaReq, UpsertChatOutcomeReq,
+    default_card_action_type, default_persona_avatar, derive_initials, is_valid_card_action_type,
+    is_valid_card_status, is_valid_outcome_status, is_valid_persona_id, is_valid_persona_runtime,
+    is_valid_persona_status, normalize_persona_avatar, CreatePersonaReq, NewActionCard,
+    TeamActionCardRecord, TeamChatOutcomeRecord, TeamMessageRecord, TeamPersonaRecord,
+    TeamTriggerRecord, UpdatePersonaReq, UpsertChatOutcomeReq,
 };
 use chrono::{Duration, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -16,7 +16,7 @@ use uuid::Uuid;
 const MAX_TEAM_MESSAGES: i64 = 200;
 const MAX_TRIGGERS_PER_PERSONA: i64 = 200;
 
-const PERSONA_SELECT_COLS: &str = "id, name, role, initials, accent, status, system_prompt, enabled, schedule_minutes, sources_json, last_run_at, is_builtin, runtime, agent_id, model, last_error";
+const PERSONA_SELECT_COLS: &str = "id, name, role, initials, accent, status, system_prompt, enabled, schedule_minutes, sources_json, last_run_at, is_builtin, runtime, agent_id, model, last_error, avatar";
 const CARD_SELECT_COLS: &str = "id, message_id, kind, ref_code, title, summary, tags_json, suggested_prompt, context_item_json, status, started_chat_id, created_at, updated_at, action_type, action_label, project_id, branch, use_worktree, agent_id, model, url, target_chat_id";
 const TRIGGER_SELECT_COLS: &str = "id, persona_id, source, event, payload_json, dedupe_key, status, error, message_id, created_at, started_at, finished_at";
 
@@ -133,12 +133,13 @@ pub fn init_team_tables(conn: &Connection) -> Result<(), String> {
     )
     .map_err(|e| format!("init team tables: {e}"))?;
 
-    // Persona runtime & error migrations
+    // Persona runtime, avatar & error migrations
     ensure_team_column(conn, "team_personas", "runtime", "TEXT NOT NULL DEFAULT 'llm'")?;
     ensure_team_column(conn, "team_personas", "agent_id", "TEXT")?;
     ensure_team_column(conn, "team_personas", "model", "TEXT")?;
     ensure_team_column(conn, "team_personas", "cursor_session_id", "TEXT")?;
     ensure_team_column(conn, "team_personas", "last_error", "TEXT")?;
+    ensure_team_column(conn, "team_personas", "avatar", "TEXT")?;
 
     // Rich action card migrations
     ensure_team_column(
@@ -177,6 +178,7 @@ fn seed_builtin_personas(conn: &Connection) -> Result<(), String> {
             "PM",
             "MY",
             "#5e6ad2",
+            "envoy",
             "online",
             "You are Maya, a pragmatic Product Manager on the user's Personal AI Team. Scan Linear issues and recent chat outcomes to surface high-leverage, unblocked, well-scoped work ready to start.",
             1i64,
@@ -191,6 +193,7 @@ fn seed_builtin_personas(conn: &Connection) -> Result<(), String> {
             "Tech Lead",
             "DV",
             "#3fb950",
+            "vanguard",
             "online",
             "You are Devon, a sharp Tech Lead on the user's Personal AI Team. Watch for architectural risks, reliability gaps, WebSocket/sync edge cases, and PR follow-ups across Linear and recent engineering chats.",
             1i64,
@@ -205,6 +208,7 @@ fn seed_builtin_personas(conn: &Connection) -> Result<(), String> {
             "QA",
             "SR",
             "#f59e0b",
+            "sentinel",
             "idle",
             "You are Sora, a thorough QA Engineer on the user's Personal AI Team. Focus on accessibility, keyboard navigation, regression checks, and test coverage for recently completed chats and open bugs.",
             1i64,
@@ -221,6 +225,7 @@ fn seed_builtin_personas(conn: &Connection) -> Result<(), String> {
         role,
         initials,
         accent,
+        avatar,
         status,
         prompt,
         enabled,
@@ -232,14 +237,15 @@ fn seed_builtin_personas(conn: &Connection) -> Result<(), String> {
     {
         conn.execute(
             "INSERT OR IGNORE INTO team_personas
-             (id, name, role, initials, accent, status, system_prompt, enabled, schedule_minutes, sources_json, last_run_at, is_builtin, sort_order, created_at, updated_at, runtime)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, ?11, ?12, ?13, ?13, 'llm')",
+             (id, name, role, initials, accent, avatar, status, system_prompt, enabled, schedule_minutes, sources_json, last_run_at, is_builtin, sort_order, created_at, updated_at, runtime)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, ?12, ?13, ?14, ?14, 'llm')",
             params![
                 id,
                 name,
                 role,
                 initials,
                 accent,
+                avatar,
                 status,
                 prompt,
                 enabled,
@@ -251,6 +257,14 @@ fn seed_builtin_personas(conn: &Connection) -> Result<(), String> {
             ],
         )
         .map_err(|e| format!("seed builtin persona {id}: {e}"))?;
+
+        conn.execute(
+            "UPDATE team_personas
+             SET avatar = ?2
+             WHERE id = ?1 AND (avatar IS NULL OR TRIM(avatar) = '')",
+            params![id, avatar],
+        )
+        .map_err(|e| format!("backfill builtin persona avatar {id}: {e}"))?;
     }
 
     Ok(())
@@ -390,6 +404,10 @@ fn row_to_persona(r: &rusqlite::Row<'_>) -> rusqlite::Result<TeamPersonaRecord> 
         .get::<_, Option<String>>(12)?
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "llm".to_string());
+    let avatar: Option<String> = r
+        .get::<_, Option<String>>(16)?
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
     Ok(TeamPersonaRecord {
         id: r.get(0)?,
         name: r.get(1)?,
@@ -407,6 +425,7 @@ fn row_to_persona(r: &rusqlite::Row<'_>) -> rusqlite::Result<TeamPersonaRecord> 
         agent_id: r.get(13)?,
         model: r.get(14)?,
         workspace_dir: String::new(),
+        avatar,
         last_error: r.get(15)?,
     })
 }
@@ -554,6 +573,7 @@ pub fn create_persona(db: &Database, req: CreatePersonaReq) -> Result<TeamPerson
         None
     };
     let model = clean_opt_str(req.model);
+    let explicit_avatar = normalize_persona_avatar(req.avatar.as_deref())?;
 
     let initials = req
         .initials
@@ -613,6 +633,10 @@ pub fn create_persona(db: &Database, req: CreatePersonaReq) -> Result<TeamPerson
         return Err(format!("Generated invalid persona id '{id}'"));
     }
 
+    let avatar = Some(
+        explicit_avatar.unwrap_or_else(|| default_persona_avatar(&id).to_string()),
+    );
+
     let now = Utc::now().to_rfc3339();
     let sources_json = serde_json::to_string(&sources).unwrap_or_else(|_| "[]".to_string());
     let system_prompt = req.system_prompt.trim().to_string();
@@ -620,8 +644,8 @@ pub fn create_persona(db: &Database, req: CreatePersonaReq) -> Result<TeamPerson
     db.with_conn(|conn| {
         conn.execute(
             "INSERT INTO team_personas
-             (id, name, role, initials, accent, status, system_prompt, enabled, schedule_minutes, sources_json, last_run_at, is_builtin, sort_order, created_at, updated_at, runtime, agent_id, model, cursor_session_id, last_error)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, 0, 100, ?11, ?11, ?12, ?13, ?14, NULL, NULL)",
+             (id, name, role, initials, accent, status, system_prompt, enabled, schedule_minutes, sources_json, last_run_at, is_builtin, sort_order, created_at, updated_at, runtime, agent_id, model, cursor_session_id, last_error, avatar)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, 0, 100, ?11, ?11, ?12, ?13, ?14, NULL, NULL, ?15)",
             params![
                 id,
                 name,
@@ -637,6 +661,7 @@ pub fn create_persona(db: &Database, req: CreatePersonaReq) -> Result<TeamPerson
                 runtime,
                 agent_id,
                 model,
+                avatar,
             ],
         )
         .map_err(|e| format!("insert team persona: {e}"))?;
@@ -660,6 +685,7 @@ pub fn create_persona(db: &Database, req: CreatePersonaReq) -> Result<TeamPerson
         agent_id,
         model,
         workspace_dir: String::new(),
+        avatar,
         last_error: None,
     })
 }
@@ -707,6 +733,10 @@ pub fn update_persona(
         }
         None => None,
     };
+    let explicit_avatar = match req.avatar.as_deref() {
+        Some(raw) => Some(normalize_persona_avatar(Some(raw))?),
+        None => None,
+    };
 
     let now = Utc::now().to_rfc3339();
 
@@ -736,6 +766,9 @@ pub fn update_persona(
             if !trimmed.is_empty() {
                 cur.accent = trimmed.to_string();
             }
+        }
+        if let Some(avatar_opt) = explicit_avatar {
+            cur.avatar = avatar_opt;
         }
         if let Some(prompt) = req.system_prompt {
             cur.system_prompt = prompt.trim().to_string();
@@ -789,7 +822,8 @@ pub fn update_persona(
                      system_prompt = ?7, enabled = ?8, schedule_minutes = ?9, sources_json = ?10,
                      runtime = ?11, agent_id = ?12, model = ?13,
                      cursor_session_id = CASE WHEN ?14 = 1 THEN NULL ELSE cursor_session_id END,
-                     updated_at = ?15
+                     avatar = ?15,
+                     updated_at = ?16
                  WHERE id = ?1",
                 params![
                     cur.id,
@@ -806,6 +840,7 @@ pub fn update_persona(
                     cur.agent_id,
                     cur.model,
                     if runtime_changed { 1i64 } else { 0i64 },
+                    cur.avatar,
                     now,
                 ],
             )
@@ -817,7 +852,8 @@ pub fn update_persona(
                      system_prompt = ?6, enabled = ?7, schedule_minutes = ?8, sources_json = ?9,
                      runtime = ?10, agent_id = ?11, model = ?12,
                      cursor_session_id = CASE WHEN ?13 = 1 THEN NULL ELSE cursor_session_id END,
-                     updated_at = ?14
+                     avatar = ?14,
+                     updated_at = ?15
                  WHERE id = ?1",
                 params![
                     cur.id,
@@ -833,6 +869,7 @@ pub fn update_persona(
                     cur.agent_id,
                     cur.model,
                     if runtime_changed { 1i64 } else { 0i64 },
+                    cur.avatar,
                     now,
                 ],
             )
@@ -1616,6 +1653,7 @@ mod tests {
                 role: "Security".into(),
                 initials: None,
                 accent: None,
+                avatar: None,
                 system_prompt: "Watch for auth regressions".into(),
                 enabled: Some(true),
                 schedule_minutes: Some(45),
@@ -1861,5 +1899,228 @@ mod tests {
         assert_eq!(listed.len(), 200);
         assert_eq!(listed[0].id, "trg_0204");
         assert_eq!(listed[199].id, "trg_0005");
+    }
+
+    #[test]
+    fn test_avatar_migration_and_builtin_backfill() {
+        let conn = Connection::open_in_memory().unwrap();
+        // Simulate an older database before `avatar` (and runtime/error) columns existed
+        conn.execute_batch(
+            "
+            CREATE TABLE team_personas (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                role TEXT NOT NULL,
+                initials TEXT NOT NULL,
+                accent TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'online',
+                system_prompt TEXT NOT NULL DEFAULT '',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                schedule_minutes INTEGER NOT NULL DEFAULT 0,
+                sources_json TEXT NOT NULL DEFAULT '[\"linear\",\"chats\"]',
+                last_run_at TEXT,
+                is_builtin INTEGER NOT NULL DEFAULT 0,
+                sort_order INTEGER NOT NULL DEFAULT 100,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            INSERT INTO team_personas (id, name, role, initials, accent, status, system_prompt, enabled, schedule_minutes, sources_json, is_builtin, sort_order, created_at, updated_at)
+            VALUES
+                ('pm', 'Maya', 'PM', 'MY', '#5e6ad2', 'online', 'PM prompt', 1, 30, '[\"linear\"]', 1, 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
+                ('eng', 'Devon', 'Tech Lead', 'DV', '#3fb950', 'online', 'Eng prompt', 1, 60, '[\"linear\"]', 1, 2, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
+                ('qa', 'Sora', 'QA', 'SR', '#f59e0b', 'idle', 'QA prompt', 1, 0, '[\"linear\"]', 1, 3, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
+                ('legacy-custom', 'Legacy Bot', 'Ops', 'LB', '#888888', 'idle', '', 1, 0, '[\"chats\"]', 0, 100, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+            ",
+        )
+        .unwrap();
+
+        init_team_tables(&conn).unwrap();
+
+        assert_eq!(
+            get_persona_on_conn(&conn, "pm").unwrap().unwrap().avatar.as_deref(),
+            Some("envoy")
+        );
+        assert_eq!(
+            get_persona_on_conn(&conn, "eng").unwrap().unwrap().avatar.as_deref(),
+            Some("vanguard")
+        );
+        assert_eq!(
+            get_persona_on_conn(&conn, "qa").unwrap().unwrap().avatar.as_deref(),
+            Some("sentinel")
+        );
+        assert_eq!(
+            get_persona_on_conn(&conn, "legacy-custom").unwrap().unwrap().avatar,
+            None
+        );
+
+        // User customizes builtin avatar; re-running init must preserve it
+        conn.execute(
+            "UPDATE team_personas SET avatar = 'nova' WHERE id = 'pm'",
+            [],
+        )
+        .unwrap();
+        // Blank whitespace avatar on builtin should be backfilled on next init
+        conn.execute(
+            "UPDATE team_personas SET avatar = '   ' WHERE id = 'qa'",
+            [],
+        )
+        .unwrap();
+
+        init_team_tables(&conn).unwrap();
+
+        assert_eq!(
+            get_persona_on_conn(&conn, "pm").unwrap().unwrap().avatar.as_deref(),
+            Some("nova")
+        );
+        assert_eq!(
+            get_persona_on_conn(&conn, "qa").unwrap().unwrap().avatar.as_deref(),
+            Some("sentinel")
+        );
+    }
+
+    #[test]
+    fn test_persona_avatar_crud_and_validation() {
+        use crate::team::models::{is_valid_persona_avatar, VALID_PERSONA_AVATARS};
+
+        let db = Database::open_in_memory().unwrap();
+
+        // Builtin defaults on fresh DB
+        let personas = list_personas(&db).unwrap();
+        assert_eq!(personas[0].avatar.as_deref(), Some("envoy"));
+        assert_eq!(personas[1].avatar.as_deref(), Some("vanguard"));
+        assert_eq!(personas[2].avatar.as_deref(), Some("sentinel"));
+
+        // Explicit avatar (trimmed & case-normalized)
+        let explicit = create_persona(
+            &db,
+            CreatePersonaReq {
+                name: "Heavy Unit".into(),
+                role: "Infra".into(),
+                avatar: Some("  Forge  ".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(explicit.avatar.as_deref(), Some("forge"));
+        assert_eq!(
+            get_persona(&db, &explicit.id).unwrap().unwrap().avatar.as_deref(),
+            Some("forge")
+        );
+
+        // Omitted avatar -> deterministic default from the 8 canonical IDs
+        let auto_default = create_persona(
+            &db,
+            CreatePersonaReq {
+                name: "Scout Unit".into(),
+                role: "Recon".into(),
+                avatar: None,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let assigned = auto_default
+            .avatar
+            .as_deref()
+            .expect("custom persona should get a default avatar");
+        assert!(is_valid_persona_avatar(assigned));
+        assert_eq!(assigned, default_persona_avatar(&auto_default.id));
+        assert!(VALID_PERSONA_AVATARS.contains(&assigned));
+
+        // Empty string avatar on create -> deterministic default assigned
+        let blank_default = create_persona(
+            &db,
+            CreatePersonaReq {
+                name: "Blank Avatar".into(),
+                role: "Support".into(),
+                avatar: Some("   ".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            blank_default.avatar.as_deref(),
+            Some(default_persona_avatar(&blank_default.id))
+        );
+
+        // Reject unknown avatar on create
+        assert!(create_persona(
+            &db,
+            CreatePersonaReq {
+                name: "Unknown Bot".into(),
+                role: "Ops".into(),
+                avatar: Some("r2d2".into()),
+                ..Default::default()
+            },
+        )
+        .is_err());
+
+        // Update avatar without status change (else SQL branch)
+        let updated = update_persona(
+            &db,
+            &explicit.id,
+            UpdatePersonaReq {
+                avatar: Some("Spectre".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(updated.avatar.as_deref(), Some("spectre"));
+
+        // Update avatar WITH status/enabled change (if update_status SQL branch)
+        let updated_with_status = update_persona(
+            &db,
+            &explicit.id,
+            UpdatePersonaReq {
+                avatar: Some("astro".into()),
+                enabled: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(updated_with_status.avatar.as_deref(), Some("astro"));
+        assert!(!updated_with_status.enabled);
+
+        // Omitting avatar on update preserves existing avatar
+        let preserved = update_persona(
+            &db,
+            &explicit.id,
+            UpdatePersonaReq {
+                role: Some("Platform".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(preserved.avatar.as_deref(), Some("astro"));
+
+        // Reject unknown avatar on update and preserve existing value
+        assert!(update_persona(
+            &db,
+            &explicit.id,
+            UpdatePersonaReq {
+                avatar: Some("unknown-droid".into()),
+                ..Default::default()
+            },
+        )
+        .is_err());
+        assert_eq!(
+            get_persona(&db, &explicit.id).unwrap().unwrap().avatar.as_deref(),
+            Some("astro")
+        );
+
+        // Empty string on update clears avatar cleanly to None
+        let cleared = update_persona(
+            &db,
+            &explicit.id,
+            UpdatePersonaReq {
+                avatar: Some("".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(cleared.avatar, None);
     }
 }

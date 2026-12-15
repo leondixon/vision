@@ -3,9 +3,9 @@ use crate::team::auth::{self as team_auth, TeamPrincipal};
 use crate::team::db::{self as team_db, DeletePersonaError};
 use crate::team::models::{
     is_valid_card_action_type, is_valid_card_kind, is_valid_persona_runtime,
-    is_valid_trigger_source, CreatePersonaReq, CreateTeamMessageReq, CreateTeamMessageResponse,
-    NewActionCard, PersonaPostReq, TeamStateResponse, TeamWsEvent, TriggerPersonaReq,
-    UpdateCardStatusReq, UpdatePersonaReq, UpsertChatOutcomeReq,
+    is_valid_trigger_source, normalize_persona_avatar, CreatePersonaReq, CreateTeamMessageReq,
+    CreateTeamMessageResponse, NewActionCard, PersonaPostReq, TeamStateResponse, TeamWsEvent,
+    TriggerPersonaReq, UpdateCardStatusReq, UpdatePersonaReq, UpsertChatOutcomeReq,
 };
 use crate::ws::ServerEvent;
 use axum::{
@@ -110,6 +110,9 @@ async fn create_persona(
     if let Err(e) = validate_acp_agent(&state, &runtime, req.agent_id.as_deref()) {
         return err_resp(StatusCode::BAD_REQUEST, e);
     }
+    if let Err(e) = normalize_persona_avatar(req.avatar.as_deref()) {
+        return err_resp(StatusCode::BAD_REQUEST, e);
+    }
 
     match team_db::create_persona(&state.db, req) {
         Ok(persona) => {
@@ -166,6 +169,9 @@ async fn update_persona(
     };
 
     if let Err(e) = validate_acp_agent(&state, &next_runtime, next_agent_id.as_deref()) {
+        return err_resp(StatusCode::BAD_REQUEST, e);
+    }
+    if let Err(e) = normalize_persona_avatar(req.avatar.as_deref()) {
         return err_resp(StatusCode::BAD_REQUEST, e);
     }
 
@@ -1747,6 +1753,168 @@ mod tests {
                 .is_none(),
             "expected ACP session to be evicted when runtime changes"
         );
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_persona_avatar_routes_and_ws_broadcast() {
+        use crate::team::models::VALID_PERSONA_AVATARS;
+
+        let (addr, state, handle) = spawn_team_server("avatar-secret").await;
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+        let mut rx = state.events.subscribe();
+
+        // 1. Builtin personas expose default avatars in GET /api/team/state
+        let state_res: Value = client
+            .get(format!("{base}/api/team/state"))
+            .bearer_auth("avatar-secret")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let personas = state_res["personas"].as_array().unwrap();
+        assert_eq!(personas[0]["id"], "pm");
+        assert_eq!(personas[0]["avatar"], "envoy");
+        assert_eq!(personas[1]["id"], "eng");
+        assert_eq!(personas[1]["avatar"], "vanguard");
+        assert_eq!(personas[2]["id"], "qa");
+        assert_eq!(personas[2]["avatar"], "sentinel");
+
+        // 2. Reject unknown avatar on POST /api/team/personas with 400
+        let bad_create = client
+            .post(format!("{base}/api/team/personas"))
+            .bearer_auth("avatar-secret")
+            .json(&json!({
+                "name": "Bad Droid",
+                "role": "Ops",
+                "avatar": "jarjar"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_create.status(), StatusCode::BAD_REQUEST);
+
+        // 3. Create with explicit avatar -> 201 + workspace persona.json + WS event
+        let create_explicit = client
+            .post(format!("{base}/api/team/personas"))
+            .bearer_auth("avatar-secret")
+            .json(&json!({
+                "name": "Medic Droid",
+                "role": "Support",
+                "avatar": "nova"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(create_explicit.status(), StatusCode::CREATED);
+        let created: Value = create_explicit.json().await.unwrap();
+        let pid = created["id"].as_str().unwrap().to_string();
+        assert_eq!(created["avatar"], "nova");
+        let pjson: Value = serde_json::from_str(
+            &std::fs::read_to_string(
+                PathBuf::from(created["workspace_dir"].as_str().unwrap())
+                    .join(".clankers/persona.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(pjson["avatar"], "nova");
+
+        // 4. Create without avatar -> assigns deterministic valid default
+        let create_default = client
+            .post(format!("{base}/api/team/personas"))
+            .bearer_auth("avatar-secret")
+            .json(&json!({
+                "name": "Auto Droid",
+                "role": "Ops"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(create_default.status(), StatusCode::CREATED);
+        let default_created: Value = create_default.json().await.unwrap();
+        let default_avatar = default_created["avatar"].as_str().unwrap();
+        assert!(VALID_PERSONA_AVATARS.contains(&default_avatar));
+
+        // Drain prior WS events before PATCH check
+        while rx.try_recv().is_ok() {}
+
+        // 5. Reject unknown avatar on PATCH with 400
+        let bad_patch = client
+            .patch(format!("{base}/api/team/personas/{pid}"))
+            .bearer_auth("avatar-secret")
+            .json(&json!({ "avatar": "c3po" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_patch.status(), StatusCode::BAD_REQUEST);
+
+        // 6. PATCH avatar -> persists, updates persona.json, broadcasts TeamWsEvent::PersonaUpdated
+        let patch_resp = client
+            .patch(format!("{base}/api/team/personas/{pid}"))
+            .bearer_auth("avatar-secret")
+            .json(&json!({ "avatar": "roger" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(patch_resp.status(), StatusCode::OK);
+        let patched: Value = patch_resp.json().await.unwrap();
+        assert_eq!(patched["avatar"], "roger");
+
+        let pjson_after: Value = serde_json::from_str(
+            &std::fs::read_to_string(
+                PathBuf::from(patched["workspace_dir"].as_str().unwrap())
+                    .join(".clankers/persona.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(pjson_after["avatar"], "roger");
+
+        let mut saw_avatar_ws = false;
+        while let Ok(ev) = rx.try_recv() {
+            let v: Value = serde_json::from_str(&ev.to_ws_json().unwrap()).unwrap();
+            if v["type"] == "team_persona_updated"
+                && v["persona"]["id"] == pid
+                && v["persona"]["avatar"] == "roger"
+            {
+                saw_avatar_ws = true;
+            }
+        }
+        assert!(
+            saw_avatar_ws,
+            "expected team_persona_updated WS event with updated avatar='roger'"
+        );
+
+        // 7. Builtin avatar can be customized via PATCH
+        let pm_patch: Value = client
+            .patch(format!("{base}/api/team/personas/pm"))
+            .bearer_auth("avatar-secret")
+            .json(&json!({ "avatar": "spectre" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(pm_patch["avatar"], "spectre");
+
+        // 8. Empty string clears avatar cleanly to null
+        let cleared: Value = client
+            .patch(format!("{base}/api/team/personas/{pid}"))
+            .bearer_auth("avatar-secret")
+            .json(&json!({ "avatar": "" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(cleared["avatar"].is_null());
 
         handle.abort();
     }

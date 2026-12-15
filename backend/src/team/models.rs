@@ -44,6 +44,8 @@ pub struct TeamPersonaRecord {
     #[serde(default)]
     pub workspace_dir: String, // derived, absolute; NOT stored in DB
     #[serde(default)]
+    pub avatar: Option<String>,
+    #[serde(default)]
     pub last_error: Option<String>,
 }
 
@@ -140,6 +142,8 @@ pub struct CreatePersonaReq {
     pub initials: Option<String>,
     pub accent: Option<String>,
     #[serde(default)]
+    pub avatar: Option<String>,
+    #[serde(default)]
     pub system_prompt: String,
     pub enabled: Option<bool>,
     pub schedule_minutes: Option<i64>,
@@ -158,6 +162,8 @@ pub struct UpdatePersonaReq {
     pub role: Option<String>,
     pub initials: Option<String>,
     pub accent: Option<String>,
+    #[serde(default)]
+    pub avatar: Option<String>,
     pub system_prompt: Option<String>,
     pub enabled: Option<bool>,
     pub schedule_minutes: Option<i64>,
@@ -337,6 +343,55 @@ pub fn is_valid_persona_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+pub const VALID_PERSONA_AVATARS: [&str; 8] = [
+    "roger",
+    "envoy",
+    "vanguard",
+    "sentinel",
+    "astro",
+    "spectre",
+    "forge",
+    "nova",
+];
+
+pub fn is_valid_persona_avatar(s: &str) -> bool {
+    VALID_PERSONA_AVATARS.contains(&s)
+}
+
+/// Validates and normalizes an optional avatar string.
+/// Empty or whitespace-only strings normalize to `Ok(None)`.
+/// Unknown non-empty strings return `Err(...)`.
+pub fn normalize_persona_avatar(raw: Option<&str>) -> Result<Option<String>, String> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let norm = s.to_ascii_lowercase();
+    if !is_valid_persona_avatar(&norm) {
+        return Err(format!(
+            "Invalid persona avatar '{norm}': expected one of {}",
+            VALID_PERSONA_AVATARS.join(", ")
+        ));
+    }
+    Ok(Some(norm))
+}
+
+/// Deterministically selects one of the 8 canonical avatar IDs from a seed (persona ID or name).
+pub fn default_persona_avatar(seed: &str) -> &'static str {
+    match seed {
+        "pm" => "envoy",
+        "eng" => "vanguard",
+        "qa" => "sentinel",
+        _ => {
+            let mut hash: u32 = 2166136261;
+            for b in seed.bytes() {
+                hash ^= b as u32;
+                hash = hash.wrapping_mul(16777619);
+            }
+            VALID_PERSONA_AVATARS[(hash as usize) % VALID_PERSONA_AVATARS.len()]
+        }
+    }
 }
 
 pub fn is_valid_persona_runtime(s: &str) -> bool {
