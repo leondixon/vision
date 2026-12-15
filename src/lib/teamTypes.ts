@@ -181,3 +181,39 @@ export interface TeamState {
   chatOutcomes: TeamChatOutcome[];
   runner: TeamRunnerState;
 }
+
+export interface PersonaBuilderDraft {
+  name: string;
+  role: string;
+  initials: string | null;
+  accent: string | null;
+  avatar: string | null;
+  systemPrompt: string;
+  runtime: PersonaRuntime;
+  agentId: string | null;
+  model: string | null;
+  scheduleMinutes: number;
+  sources: string[];
+  enabled: boolean;
+}
+
+export interface PersonaBuilderMessage {
+  role: 'user' | 'assistant';
+  content: string;
+}
+
+export interface PersonaBuilderChatInput {
+  sessionId?: string;
+  messages: PersonaBuilderMessage[];
+  draft?: PersonaBuilderDraft | null;
+  agentId?: string;
+}
+
+export interface PersonaBuilderChatResponse {
+  reply: string;
+  draft: PersonaBuilderDraft | null;
+  suggestions: string[];
+  ready: boolean;
+  createNow: boolean;
+  provider: string;
+}

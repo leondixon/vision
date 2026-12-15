@@ -7,7 +7,7 @@ use crate::team::models::{
     TeamActionCardRecord, TeamChatOutcomeRecord, TeamMessageRecord, TeamPersonaRecord,
     TeamTriggerRecord, UpdatePersonaReq, UpsertChatOutcomeReq,
 };
-use chrono::{Duration, Utc};
+use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -157,243 +157,30 @@ pub fn init_team_tables(conn: &Connection) -> Result<(), String> {
     ensure_team_column(conn, "team_action_cards", "url", "TEXT")?;
     ensure_team_column(conn, "team_action_cards", "target_chat_id", "TEXT")?;
 
-    seed_builtin_personas(conn)?;
-
-    let msg_count: i64 = conn
-        .query_row("SELECT COUNT(*) FROM team_messages", [], |r| r.get(0))
-        .map_err(|e| format!("count team_messages: {e}"))?;
-    if msg_count == 0 {
-        seed_starter_messages(conn)?;
-    }
+    // Clean up legacy seeded built-in personas and demo starter messages so teams start empty.
+    cleanup_legacy_seeded_data(conn)?;
 
     Ok(())
 }
 
-fn seed_builtin_personas(conn: &Connection) -> Result<(), String> {
-    let now = Utc::now().to_rfc3339();
-    let defaults = [
-        (
-            "pm",
-            "Maya",
-            "PM",
-            "MY",
-            "#5e6ad2",
-            "envoy",
-            "online",
-            "You are Maya, a pragmatic Product Manager on the user's Personal AI Team. Scan Linear issues and recent chat outcomes to surface high-leverage, unblocked, well-scoped work ready to start.",
-            1i64,
-            30i64,
-            r#"["linear","chats"]"#,
-            1i64,
-            1i64,
-        ),
-        (
-            "eng",
-            "Devon",
-            "Tech Lead",
-            "DV",
-            "#3fb950",
-            "vanguard",
-            "online",
-            "You are Devon, a sharp Tech Lead on the user's Personal AI Team. Watch for architectural risks, reliability gaps, WebSocket/sync edge cases, and PR follow-ups across Linear and recent engineering chats.",
-            1i64,
-            60i64,
-            r#"["linear","chats"]"#,
-            1i64,
-            2i64,
-        ),
-        (
-            "qa",
-            "Sora",
-            "QA",
-            "SR",
-            "#f59e0b",
-            "sentinel",
-            "idle",
-            "You are Sora, a thorough QA Engineer on the user's Personal AI Team. Focus on accessibility, keyboard navigation, regression checks, and test coverage for recently completed chats and open bugs.",
-            1i64,
-            0i64,
-            r#"["linear","chats"]"#,
-            1i64,
-            3i64,
-        ),
-    ];
-
-    for (
-        id,
-        name,
-        role,
-        initials,
-        accent,
-        avatar,
-        status,
-        prompt,
-        enabled,
-        schedule_minutes,
-        sources_json,
-        is_builtin,
-        sort_order,
-    ) in defaults
-    {
-        conn.execute(
-            "INSERT OR IGNORE INTO team_personas
-             (id, name, role, initials, accent, avatar, status, system_prompt, enabled, schedule_minutes, sources_json, last_run_at, is_builtin, sort_order, created_at, updated_at, runtime)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, ?12, ?13, ?14, ?14, 'llm')",
-            params![
-                id,
-                name,
-                role,
-                initials,
-                accent,
-                avatar,
-                status,
-                prompt,
-                enabled,
-                schedule_minutes,
-                sources_json,
-                is_builtin,
-                sort_order,
-                now,
-            ],
-        )
-        .map_err(|e| format!("seed builtin persona {id}: {e}"))?;
-
-        conn.execute(
-            "UPDATE team_personas
-             SET avatar = ?2
-             WHERE id = ?1 AND (avatar IS NULL OR TRIM(avatar) = '')",
-            params![id, avatar],
-        )
-        .map_err(|e| format!("backfill builtin persona avatar {id}: {e}"))?;
-    }
-
-    Ok(())
-}
-
-pub fn seed_starter_messages(conn: &Connection) -> Result<(), String> {
-    let now = Utc::now();
-    let t1 = (now - Duration::minutes(28)).to_rfc3339();
-    let t2 = (now - Duration::minutes(16)).to_rfc3339();
-    let t3 = (now - Duration::minutes(4)).to_rfc3339();
-
-    struct StarterItem<'a> {
-        msg_id: &'a str,
-        persona_id: &'a str,
-        text: &'a str,
-        created_at: String,
-        card_id: &'a str,
-        kind: &'a str,
-        ref_code: &'a str,
-        title: &'a str,
-        summary: &'a str,
-        tags: &'a [&'a str],
-        suggested_prompt: &'a str,
-        context_item: AttachedContextItem,
-    }
-
-    let starters = vec![
-        StarterItem {
-            msg_id: "team-msg-1",
-            persona_id: "pm",
-            text: "Morning! I scanned your Linear queue overnight. This one was just unblocked and looks like a clean, self-contained win to start the day.",
-            created_at: t1,
-            card_id: "card-eng-142",
-            kind: "linear",
-            ref_code: "ENG-142",
-            title: "Add keyboard shortcut to jump between unread chats",
-            summary: "Users with 5+ active threads want Cmd+Shift+U to cycle unread chats without leaving the composer.",
-            tags: &["Unblocked", "Small", "UX"],
-            suggested_prompt: "Let's tackle ENG-142: add a keyboard shortcut (Cmd+Shift+U) to cycle through unread chats in the sidebar, with accessible focus management and tests.",
-            context_item: AttachedContextItem {
-                id: "team:linear:ENG-142".into(),
-                kind: "linear".into(),
-                ref_id: "ENG-142".into(),
-                title: "ENG-142 Add keyboard shortcut to jump between unread chats".into(),
-                subtitle: "Suggested by Maya (PM)".into(),
-                url: None,
-                snippet: "ENG-142: Add keyboard shortcut to jump between unread chats\nStatus: Todo (Unblocked)\nScope: Small, frontend-only in App.svelte / Sidebar.svelte.".into(),
-                metadata: None,
-            },
-        },
-        StarterItem {
-            msg_id: "team-msg-2",
-            persona_id: "eng",
-            text: "Spotted a reliability gap while reviewing the WebSocket stream handler — reconnects after laptop sleep can leave a stale streaming indicator until refresh.",
-            created_at: t2,
-            card_id: "card-eng-156",
-            kind: "linear",
-            ref_code: "ENG-156",
-            title: "Clean up stale streaming state on WS reconnect",
-            summary: "Reconcile active chat stream status with backend on socket reconnect so interrupted runs never look stuck.",
-            tags: &["Reliability", "Medium"],
-            suggested_prompt: "Investigate ENG-156: inspect how src/lib/ws.ts and src/lib/stores/app.svelte.ts handle WebSocket reconnects and ensure stale streaming indicators are reconciled with backend state.",
-            context_item: AttachedContextItem {
-                id: "team:linear:ENG-156".into(),
-                kind: "linear".into(),
-                ref_id: "ENG-156".into(),
-                title: "ENG-156 Clean up stale streaming state on WS reconnect".into(),
-                subtitle: "Suggested by Devon (Tech Lead)".into(),
-                url: None,
-                snippet: "ENG-156: Clean up stale streaming state on WS reconnect\nArea: src/lib/ws.ts and src/lib/stores/app.svelte.ts.".into(),
-                metadata: None,
-            },
-        },
-        StarterItem {
-            msg_id: "team-msg-3",
-            persona_id: "qa",
-            text: "Quick heads-up before the next build: we haven't re-verified modal focus traps and ARIA labels since the recent Settings updates.",
-            created_at: t3,
-            card_id: "card-qa-19",
-            kind: "qa",
-            ref_code: "QA-19",
-            title: "Audit modal focus traps & keyboard navigation",
-            summary: "Verify Escape handling, Tab cycling, and ARIA attributes across Settings, Search, and Project modals.",
-            tags: &["A11y", "Quick pass"],
-            suggested_prompt: "Run a quick accessibility audit for QA-19 across SettingsModal, SearchModal, and ProjectModal: check focus traps, Escape dismissal, and ARIA semantics, and fix any gaps.",
-            context_item: AttachedContextItem {
-                id: "team:qa:QA-19".into(),
-                kind: "linear".into(),
-                ref_id: "QA-19".into(),
-                title: "QA-19 Audit modal focus traps & keyboard navigation".into(),
-                subtitle: "Suggested by Sora (QA)".into(),
-                url: None,
-                snippet: "QA-19: Audit modal focus traps & keyboard navigation\nTargets: SettingsModal.svelte, SearchModal.svelte, ProjectModal.svelte.".into(),
-                metadata: None,
-            },
-        },
-    ];
-
-    for item in starters {
-        conn.execute(
-            "INSERT OR REPLACE INTO team_messages (id, author_kind, persona_id, text, created_at)
-             VALUES (?1, 'persona', ?2, ?3, ?4)",
-            params![item.msg_id, item.persona_id, item.text, item.created_at],
-        )
-        .map_err(|e| format!("seed team message {}: {e}", item.msg_id))?;
-
-        let tags_json = serde_json::to_string(&item.tags).unwrap_or_else(|_| "[]".to_string());
-        let ctx_json = serde_json::to_string(&item.context_item).ok();
-
-        conn.execute(
-            "INSERT OR REPLACE INTO team_action_cards
-             (id, message_id, kind, ref_code, title, summary, tags_json, suggested_prompt, context_item_json, status, started_chat_id, created_at, updated_at, action_type)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'pending', NULL, ?10, ?10, 'start_chat')",
-            params![
-                item.card_id,
-                item.msg_id,
-                item.kind,
-                item.ref_code,
-                item.title,
-                item.summary,
-                tags_json,
-                item.suggested_prompt,
-                ctx_json,
-                item.created_at,
-            ],
-        )
-        .map_err(|e| format!("seed team action card {}: {e}", item.card_id))?;
-    }
-
+fn cleanup_legacy_seeded_data(conn: &Connection) -> Result<(), String> {
+    conn.execute(
+        "DELETE FROM team_triggers WHERE persona_id IN (SELECT id FROM team_personas WHERE is_builtin = 1)",
+        [],
+    )
+    .map_err(|e| format!("cleanup legacy builtin triggers: {e}"))?;
+    conn.execute("DELETE FROM team_personas WHERE is_builtin = 1", [])
+        .map_err(|e| format!("cleanup legacy builtin personas: {e}"))?;
+    conn.execute(
+        "DELETE FROM team_action_cards WHERE message_id IN ('team-msg-1', 'team-msg-2', 'team-msg-3')",
+        [],
+    )
+    .map_err(|e| format!("cleanup legacy starter cards: {e}"))?;
+    conn.execute(
+        "DELETE FROM team_messages WHERE id IN ('team-msg-1', 'team-msg-2', 'team-msg-3')",
+        [],
+    )
+    .map_err(|e| format!("cleanup legacy starter messages: {e}"))?;
     Ok(())
 }
 
@@ -1419,7 +1206,6 @@ pub fn reset_messages_and_seed(db: &Database) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
         conn.execute("DELETE FROM team_messages", [])
             .map_err(|e| e.to_string())?;
-        seed_starter_messages(conn)?;
         Ok(())
     })
 }
@@ -1615,31 +1401,19 @@ pub fn list_triggers(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::Duration;
 
     #[test]
-    fn test_seed_idempotent_and_persona_crud() {
+    fn test_fresh_db_starts_empty_and_persona_crud() {
         let db = Database::open_in_memory().unwrap();
-        let personas = list_personas(&db).unwrap();
-        assert_eq!(personas.len(), 3);
-        assert_eq!(personas[0].id, "pm");
-        assert_eq!(personas[1].id, "eng");
-        assert_eq!(personas[2].id, "qa");
-        assert!(personas.iter().all(|p| p.is_builtin));
-        assert!(personas.iter().all(|p| p.runtime == "llm"));
+        assert!(list_personas(&db).unwrap().is_empty());
+        assert!(list_messages(&db).unwrap().is_empty());
 
-        let messages = list_messages(&db).unwrap();
-        assert_eq!(messages.len(), 3);
-        assert!(messages.iter().all(|m| m.action_card.is_some()));
-        assert!(messages
-            .iter()
-            .all(|m| m.action_card.as_ref().unwrap().action_type == "start_chat"));
-
-        // Re-running init_team_tables must not duplicate starter messages
+        // Re-running init_team_tables keeps fresh DB empty
         db.with_conn(|c| init_team_tables(c)).unwrap();
-        assert_eq!(list_messages(&db).unwrap().len(), 3);
+        assert!(list_personas(&db).unwrap().is_empty());
+        assert!(list_messages(&db).unwrap().is_empty());
 
-        // Builtin persona cannot be deleted
-        assert_eq!(delete_persona(&db, "pm"), Err(DeletePersonaError::IsBuiltin));
         assert_eq!(
             delete_persona(&db, "nope"),
             Err(DeletePersonaError::NotFound)
@@ -1702,7 +1476,30 @@ mod tests {
     #[test]
     fn test_chat_outcomes_and_card_status_linkage() {
         let db = Database::open_in_memory().unwrap();
-        let card_id = "card-eng-142";
+        let persona = create_persona(
+            &db,
+            CreatePersonaReq {
+                name: "Triage Bot".into(),
+                role: "PM".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let msg = create_message(
+            &db,
+            "persona",
+            Some(&persona.id),
+            "Take a look at this task",
+            Some(NewActionCard {
+                kind: "linear".into(),
+                ref_code: "ENG-142".into(),
+                title: "ENG-142 Shortcut".into(),
+                summary: "Add shortcut".into(),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        let card_id = msg.action_card.unwrap().id;
 
         let (outcome, linked_card) = upsert_chat_outcome(
             &db,
@@ -1712,7 +1509,7 @@ mod tests {
                 project_name: Some("Clankers".into()),
                 status: "started".into(),
                 summary: None,
-                card_id: Some(card_id.into()),
+                card_id: Some(card_id.clone()),
             },
         )
         .unwrap();
@@ -1738,27 +1535,32 @@ mod tests {
         .unwrap();
         assert_eq!(completed.status, "completed");
         assert_eq!(completed.project_name.as_deref(), Some("Clankers"));
-        assert_eq!(completed.card_id.as_deref(), Some(card_id));
+        assert_eq!(completed.card_id.as_deref(), Some(card_id.as_str()));
         assert_eq!(
             completed.summary.as_deref(),
             Some("Implemented Cmd+Shift+U with tests")
         );
 
-        // Reset clears cards/messages and re-seeds 3 starters
+        // Reset clears all cards and messages without re-seeding demo items
         create_message(&db, "user", None, "hello team", None).unwrap();
-        assert_eq!(list_messages(&db).unwrap().len(), 4);
+        assert_eq!(list_messages(&db).unwrap().len(), 2);
         reset_messages_and_seed(&db).unwrap();
-        let after_reset = list_messages(&db).unwrap();
-        assert_eq!(after_reset.len(), 3);
-        assert_eq!(
-            after_reset[0].action_card.as_ref().unwrap().status,
-            "pending"
-        );
+        assert!(list_messages(&db).unwrap().is_empty());
     }
 
     #[test]
     fn test_sources_validation_and_mid_run_status_race() {
         let db = Database::open_in_memory().unwrap();
+        let pm = create_persona(
+            &db,
+            CreatePersonaReq {
+                name: "Planner".into(),
+                role: "PM".into(),
+                schedule_minutes: Some(30),
+                ..Default::default()
+            },
+        )
+        .unwrap();
 
         // Reject unknown source on create and update
         assert!(create_persona(
@@ -1779,7 +1581,7 @@ mod tests {
 
         assert!(update_persona(
             &db,
-            "pm",
+            &pm.id,
             UpdatePersonaReq {
                 sources: Some(vec!["invalid".into()]),
                 ..Default::default()
@@ -1787,25 +1589,25 @@ mod tests {
         )
         .is_err());
 
-        // Simulate PM entering "running", then user disables PM mid-run & edits name
-        update_persona_run_state(&db, "pm", "running", None).unwrap();
+        // Simulate persona entering "running", then user disables mid-run & edits name
+        update_persona_run_state(&db, &pm.id, "running", None).unwrap();
         let mid_patch = update_persona(
             &db,
-            "pm",
+            &pm.id,
             UpdatePersonaReq {
-                name: Some("Maya Updated".into()),
+                name: Some("Planner Updated".into()),
                 enabled: Some(false),
                 ..Default::default()
             },
         )
         .unwrap()
         .unwrap();
-        assert_eq!(mid_patch.name, "Maya Updated");
+        assert_eq!(mid_patch.name, "Planner Updated");
         assert!(!mid_patch.enabled);
         assert_eq!(mid_patch.status, "running");
 
         // When the run completes, finish_persona_run_state derives "idle" from the current DB row
-        let finished = finish_persona_run_state(&db, "pm", "2026-12-14T22:00:00Z")
+        let finished = finish_persona_run_state(&db, &pm.id, "2026-12-14T22:00:00Z")
             .unwrap()
             .unwrap();
         assert_eq!(finished.status, "idle");
@@ -1902,9 +1704,9 @@ mod tests {
     }
 
     #[test]
-    fn test_avatar_migration_and_builtin_backfill() {
+    fn test_legacy_seeded_personas_and_messages_removed_on_migration() {
         let conn = Connection::open_in_memory().unwrap();
-        // Simulate an older database before `avatar` (and runtime/error) columns existed
+        // Simulate an older database with seeded builtin personas and starter messages
         conn.execute_batch(
             "
             CREATE TABLE team_personas (
@@ -1924,58 +1726,46 @@ mod tests {
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
+            CREATE TABLE team_messages (
+                id TEXT PRIMARY KEY,
+                author_kind TEXT NOT NULL,
+                persona_id TEXT,
+                text TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
             INSERT INTO team_personas (id, name, role, initials, accent, status, system_prompt, enabled, schedule_minutes, sources_json, is_builtin, sort_order, created_at, updated_at)
             VALUES
                 ('pm', 'Maya', 'PM', 'MY', '#5e6ad2', 'online', 'PM prompt', 1, 30, '[\"linear\"]', 1, 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
                 ('eng', 'Devon', 'Tech Lead', 'DV', '#3fb950', 'online', 'Eng prompt', 1, 60, '[\"linear\"]', 1, 2, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
                 ('qa', 'Sora', 'QA', 'SR', '#f59e0b', 'idle', 'QA prompt', 1, 0, '[\"linear\"]', 1, 3, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
                 ('legacy-custom', 'Legacy Bot', 'Ops', 'LB', '#888888', 'idle', '', 1, 0, '[\"chats\"]', 0, 100, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+            INSERT INTO team_messages (id, author_kind, persona_id, text, created_at)
+            VALUES
+                ('team-msg-1', 'persona', 'pm', 'Seeded message', '2026-01-01T00:00:00Z'),
+                ('custom-msg-1', 'user', NULL, 'User message', '2026-01-02T00:00:00Z');
             ",
         )
         .unwrap();
 
         init_team_tables(&conn).unwrap();
 
-        assert_eq!(
-            get_persona_on_conn(&conn, "pm").unwrap().unwrap().avatar.as_deref(),
-            Some("envoy")
-        );
-        assert_eq!(
-            get_persona_on_conn(&conn, "eng").unwrap().unwrap().avatar.as_deref(),
-            Some("vanguard")
-        );
-        assert_eq!(
-            get_persona_on_conn(&conn, "qa").unwrap().unwrap().avatar.as_deref(),
-            Some("sentinel")
-        );
+        // Legacy seeded builtins and starter messages are deleted
+        assert!(get_persona_on_conn(&conn, "pm").unwrap().is_none());
+        assert!(get_persona_on_conn(&conn, "eng").unwrap().is_none());
+        assert!(get_persona_on_conn(&conn, "qa").unwrap().is_none());
+        // User-created custom persona and user message are preserved
         assert_eq!(
             get_persona_on_conn(&conn, "legacy-custom").unwrap().unwrap().avatar,
             None
         );
-
-        // User customizes builtin avatar; re-running init must preserve it
-        conn.execute(
-            "UPDATE team_personas SET avatar = 'nova' WHERE id = 'pm'",
-            [],
-        )
-        .unwrap();
-        // Blank whitespace avatar on builtin should be backfilled on next init
-        conn.execute(
-            "UPDATE team_personas SET avatar = '   ' WHERE id = 'qa'",
-            [],
-        )
-        .unwrap();
-
-        init_team_tables(&conn).unwrap();
-
-        assert_eq!(
-            get_persona_on_conn(&conn, "pm").unwrap().unwrap().avatar.as_deref(),
-            Some("nova")
-        );
-        assert_eq!(
-            get_persona_on_conn(&conn, "qa").unwrap().unwrap().avatar.as_deref(),
-            Some("sentinel")
-        );
+        let msg_ids: Vec<String> = conn
+            .prepare("SELECT id FROM team_messages")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(msg_ids, vec!["custom-msg-1".to_string()]);
     }
 
     #[test]
@@ -1983,12 +1773,7 @@ mod tests {
         use crate::team::models::{is_valid_persona_avatar, VALID_PERSONA_AVATARS};
 
         let db = Database::open_in_memory().unwrap();
-
-        // Builtin defaults on fresh DB
-        let personas = list_personas(&db).unwrap();
-        assert_eq!(personas[0].avatar.as_deref(), Some("envoy"));
-        assert_eq!(personas[1].avatar.as_deref(), Some("vanguard"));
-        assert_eq!(personas[2].avatar.as_deref(), Some("sentinel"));
+        assert!(list_personas(&db).unwrap().is_empty());
 
         // Explicit avatar (trimmed & case-normalized)
         let explicit = create_persona(

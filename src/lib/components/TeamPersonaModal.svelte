@@ -5,7 +5,12 @@
   import { registerEscapeLayer } from '../escapeStack';
   import { store } from '../stores/app.svelte';
   import { teamStore } from '../stores/team.svelte';
-  import type { PersonaRuntime, TeamPersona, UpsertPersonaInput } from '../teamTypes';
+  import type {
+    PersonaBuilderDraft,
+    PersonaRuntime,
+    TeamPersona,
+    UpsertPersonaInput
+  } from '../teamTypes';
   import { personaRuntimeLabel } from '../teamDisplay';
   import { ROBOT_AVATARS, resolvePersonaAvatar, type RobotAvatarId } from '../robotAvatars';
   import RobotAvatar from './RobotAvatar.svelte';
@@ -14,10 +19,19 @@
     initialPersonaId?: string | null;
     /** Open straight into the "new persona" form. */
     startNew?: boolean;
+    /** Optional draft from the chat Persona Builder to prefill a new persona. */
+    initialDraft?: PersonaBuilderDraft | null;
+    onCreated?: (persona: TeamPersona) => void;
     onClose: () => void;
   }
 
-  let { initialPersonaId = null, startNew: openAsNew = false, onClose }: Props = $props();
+  let {
+    initialPersonaId = null,
+    startNew: openAsNew = false,
+    initialDraft = null,
+    onCreated,
+    onClose
+  }: Props = $props();
 
   const RUNTIMES: { id: PersonaRuntime; label: string; hint: string }[] = [
     { id: 'llm', label: 'LLM / Cloud Brain', hint: 'Lightweight reasoning loop, no tools' },
@@ -117,7 +131,30 @@
   );
   const busy = $derived(saving || deleting);
 
-  untrack(() => loadForm(editingId ? teamStore.getPersona(editingId) : undefined));
+  untrack(() => {
+    if (editingId) loadForm(teamStore.getPersona(editingId));
+    else if (initialDraft) loadDraft(initialDraft);
+    else loadForm(undefined);
+  });
+
+  function loadDraft(draft: PersonaBuilderDraft) {
+    name = draft.name ?? '';
+    role = draft.role ?? '';
+    initials = draft.initials ?? '';
+    accent = draft.accent ?? ACCENTS[teamStore.personas.length % ACCENTS.length].hex;
+    avatar = resolvePersonaAvatar({ id: draft.name || 'draft', name: draft.name, avatar: draft.avatar });
+    scheduleMinutes = draft.scheduleMinutes ?? 0;
+    sources = draft.sources.length > 0 ? [...draft.sources] : ['linear', 'chats'];
+    systemPrompt = draft.systemPrompt ?? '';
+    runtime = draft.runtime ?? 'llm';
+    agentId = draft.agentId ?? '';
+    model = draft.model ?? '';
+    formError = null;
+    fieldErrors = {};
+    confirmingDelete = false;
+    pendingDiscard = null;
+    baseline = serializeForm();
+  }
 
   function loadForm(persona: TeamPersona | undefined) {
     name = persona?.name ?? '';
@@ -320,6 +357,7 @@
       editingId = saved.id;
       loadForm(saved);
       store.showToast(wasNew ? `Added ${saved.name}` : `Saved ${saved.name}`);
+      if (wasNew && onCreated) onCreated(saved);
     } catch (err) {
       formError = errorMessage(err, 'Failed to save persona');
     } finally {
@@ -570,7 +608,7 @@
               id="persona-name"
               type="text"
               bind:value={name}
-              placeholder="Maya"
+              placeholder="Alex"
               aria-required="true"
               aria-invalid={fieldErrors.name ? 'true' : undefined}
               aria-describedby={fieldErrors.name ? 'persona-name-error' : undefined}
@@ -1370,7 +1408,7 @@
 
   .runtime-options {
     display: grid;
-    grid-template-columns: repeat(3, 1fr);
+    grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: 6px;
   }
 
@@ -1597,6 +1635,12 @@
 
     .modal-layout {
       height: auto;
+    }
+  }
+
+  @media (max-width: 540px) {
+    .runtime-options {
+      grid-template-columns: minmax(0, 1fr);
     }
   }
 

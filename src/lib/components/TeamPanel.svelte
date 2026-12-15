@@ -29,7 +29,8 @@
     Clock,
     Copy,
     ArrowDown,
-    ChevronRight
+    ChevronRight,
+    UserPlus
   } from 'lucide-svelte';
   import { onDestroy, onMount, tick, untrack } from 'svelte';
   import { handleMarkdownClickEvent, renderMarkdown } from '../markdown';
@@ -50,9 +51,10 @@
     shortenHomePath,
     urlHost
   } from '../teamDisplay';
-  import type { TeamActionCard, TeamMessage, TeamTrigger } from '../teamTypes';
+  import type { PersonaBuilderDraft, TeamActionCard, TeamMessage, TeamTrigger } from '../teamTypes';
   import PermissionCard from './PermissionCard.svelte';
   import RobotAvatar from './RobotAvatar.svelte';
+  import TeamPersonaBuilder from './TeamPersonaBuilder.svelte';
   import TeamPersonaModal from './TeamPersonaModal.svelte';
 
   interface Props {
@@ -81,7 +83,11 @@
 
   let draft = $state('');
   let sending = $state(false);
-  let personaModal = $state<{ personaId: string | null; startNew: boolean } | null>(null);
+  let personaModal = $state<{
+    personaId: string | null;
+    startNew: boolean;
+    draft?: PersonaBuilderDraft | null;
+  } | null>(null);
   let scrollEl = $state<HTMLDivElement | null>(null);
 
   let triggerOpen = $state(false);
@@ -111,6 +117,7 @@
   const selectedPersona = $derived(
     teamStore.selectedPersona === 'all' ? undefined : teamStore.getPersona(teamStore.selectedPersona)
   );
+  const showBuilder = $derived(teamStore.builderVisible);
   const selectedRunning = $derived(
     selectedPersona ? teamStore.isPersonaRunning(selectedPersona.id) : false
   );
@@ -513,8 +520,22 @@
     const event = t.event.length > 90 ? `${t.event.slice(0, 89)}…` : t.event;
     return `${t.source} · ${event}`;
   }
+
+  // Leaving the builder unmounts the focused Back button; land on the feed heading instead of <body>.
+  async function closeBuilder() {
+    teamStore.closePersonaBuilder();
+    await tick();
+    document.getElementById('team-all-heading')?.focus();
+  }
 </script>
 
+{#if showBuilder}
+  <TeamPersonaBuilder
+    canGoBack={teamStore.personas.length > 0}
+    onBack={closeBuilder}
+    onOpenManualForm={(draft) => (personaModal = { personaId: null, startNew: true, draft })}
+  />
+{:else}
 <div class="team-panel">
   <div class="team-scroll" bind:this={scrollEl}>
     <div class="team-column" bind:this={columnEl}>
@@ -760,7 +781,7 @@
             </span>
             <div class="ph-text">
               <div class="ph-title-row">
-                <h1 id="team-all-heading" class="ph-name">All Team</h1>
+                <h1 id="team-all-heading" class="ph-name" tabindex="-1">All Team</h1>
               </div>
               <p class="ph-sub">
                 {teamStore.personas.length}
@@ -788,6 +809,15 @@
                 <Laptop size={12} aria-hidden="true" />
               {/if}
               <span>{connectionLabel}</span>
+            </button>
+            <button
+              type="button"
+              class="tool-btn"
+              onclick={() => teamStore.openPersonaBuilder()}
+              title="Create a new persona in chat"
+            >
+              <UserPlus size={12} aria-hidden="true" />
+              <span>New persona</span>
             </button>
             <button
               type="button"
@@ -1090,6 +1120,7 @@
     </div>
   </div>
 </div>
+{/if}
 
 {#snippet actionCard(card: TeamActionCard)}
   {@const project = projectLabel(card)}
@@ -1287,6 +1318,11 @@
   <TeamPersonaModal
     initialPersonaId={personaModal.personaId ?? selectedPersona?.id ?? null}
     startNew={personaModal.startNew}
+    initialDraft={personaModal.draft ?? null}
+    onCreated={(created) => {
+      personaModal = null;
+      store.openTeam(created.id);
+    }}
     onClose={() => (personaModal = null)}
   />
 {/if}
@@ -1467,9 +1503,11 @@
 
   .ph-actions {
     display: inline-flex;
+    flex-wrap: wrap;
+    min-width: 0;
+    max-width: 100%;
     align-items: center;
     gap: 6px;
-    flex-shrink: 0;
   }
 
   .meta-chip {

@@ -2401,6 +2401,13 @@ class AppStore {
     this.persistUiState();
   }
 
+  openTeamBuilder() {
+    teamStore.openPersonaBuilder();
+    this.workspaceView = 'team';
+    this.sidebarTab = 'team';
+    this.persistUiState();
+  }
+
   showChatWorkspace() {
     this.workspaceView = 'chat';
     this.sidebarTab = 'chats';

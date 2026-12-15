@@ -23,7 +23,6 @@
   } from 'lucide-svelte';
   import ChatStatusIcon from './ChatStatusIcon.svelte';
   import RobotAvatar from './RobotAvatar.svelte';
-  import TeamPersonaModal from './TeamPersonaModal.svelte';
   import { teamStore } from '../stores/team.svelte';
   import {
     PERSONA_HEALTH_LABELS,
@@ -98,7 +97,6 @@
   let now = $state(Date.now());
   let tablistEl = $state<HTMLDivElement | null>(null);
   let teamListEl = $state<HTMLUListElement | null>(null);
-  let newBotOpen = $state(false);
   let focusedTeamId = $state<string | null>(null);
   let clanksCollapsed = $state(readStorage(CLANKS_COLLAPSED_KEY) === '1');
   let showAllClanks = $state(false);
@@ -1239,13 +1237,13 @@
     <nav class="sb-scroll" aria-label="Team personas">
       <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
       <ul class="sb-list" role="list" bind:this={teamListEl} onkeydown={handleTeamListKeydown}>
-        <li class="sb-item" class:active={teamView && teamStore.selectedPersona === 'all'}>
+        <li class="sb-item" class:active={teamView && !teamStore.builderVisible && teamStore.selectedPersona === 'all'}>
           <button
             type="button"
             class="sb-team-btn"
             tabindex={teamTabStopId === 'all' ? 0 : -1}
             onfocus={() => (focusedTeamId = 'all')}
-            aria-current={teamView && teamStore.selectedPersona === 'all' ? 'page' : undefined}
+            aria-current={teamView && !teamStore.builderVisible && teamStore.selectedPersona === 'all' ? 'page' : undefined}
             aria-label={`All Team, ${teamStore.personas.length} personas${teamStore.pendingCount > 0 ? `, ${teamStore.pendingCount} pending` : ''}`}
             onclick={() => store.openTeam('all')}
           >
@@ -1322,7 +1320,7 @@
           {:else if teamStore.connectionStatus === 'error'}
             Team brain unreachable
           {:else}
-            No personas yet
+            No personas yet — chat to create one
           {/if}
         </div>
       {/if}
@@ -1333,8 +1331,10 @@
         <button
           type="button"
           class="sb-new-btn"
-          aria-haspopup="dialog"
-          onclick={() => (newBotOpen = true)}
+          class:active={teamView && teamStore.builderVisible}
+          aria-current={teamView && teamStore.builderVisible ? 'page' : undefined}
+          onclick={() => store.openTeamBuilder()}
+          title="Create a new persona in chat"
         >
           <UserPlus size={14} aria-hidden="true" />
           <span>New persona</span>
@@ -1467,10 +1467,6 @@
       <span>{ctxMenu.confirmingDelete ? 'Click again to delete permanently' : 'Delete…'}</span>
     </button>
   </div>
-{/if}
-
-{#if newBotOpen}
-  <TeamPersonaModal startNew onClose={() => (newBotOpen = false)} />
 {/if}
 
 <style>

@@ -1,11 +1,13 @@
 use crate::routes::{AppState, AuthContext};
 use crate::team::auth::{self as team_auth, TeamPrincipal};
+use crate::team::builder;
 use crate::team::db::{self as team_db, DeletePersonaError};
 use crate::team::models::{
     is_valid_card_action_type, is_valid_card_kind, is_valid_persona_runtime,
     is_valid_trigger_source, normalize_persona_avatar, CreatePersonaReq, CreateTeamMessageReq,
-    CreateTeamMessageResponse, NewActionCard, PersonaPostReq, TeamStateResponse, TeamWsEvent,
-    TriggerPersonaReq, UpdateCardStatusReq, UpdatePersonaReq, UpsertChatOutcomeReq,
+    CreateTeamMessageResponse, NewActionCard, PersonaBuilderChatReq, PersonaPostReq,
+    TeamStateResponse, TeamWsEvent, TriggerPersonaReq, UpdateCardStatusReq, UpdatePersonaReq,
+    UpsertChatOutcomeReq,
 };
 use crate::ws::ServerEvent;
 use axum::{
@@ -31,6 +33,10 @@ pub fn team_router() -> Router<AppState> {
     Router::new()
         .route("/api/team/state", get(get_team_state))
         .route("/api/team/personas", post(create_persona))
+        .route(
+            "/api/team/persona-builder/chat",
+            post(persona_builder_chat),
+        )
         .route(
             "/api/team/personas/{id}",
             patch(update_persona).delete(delete_persona),
@@ -87,6 +93,16 @@ async fn get_team_state(State(state): State<AppState>) -> Response {
     match load_state_response(&state).await {
         Ok(resp) => Json(resp).into_response(),
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn persona_builder_chat(
+    State(state): State<AppState>,
+    Json(req): Json<PersonaBuilderChatReq>,
+) -> Response {
+    match builder::handle_builder_chat(&state, req).await {
+        Ok(resp) => Json(resp).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
     }
 }
 
@@ -811,6 +827,23 @@ mod tests {
         (addr, handle)
     }
 
+    fn seed_test_persona(db: &Database, name: &str, role: &str, schedule_minutes: i64) -> String {
+        team_db::create_persona(
+            db,
+            CreatePersonaReq {
+                name: name.into(),
+                role: role.into(),
+                system_prompt: format!("You are {name} ({role})."),
+                enabled: Some(true),
+                schedule_minutes: Some(schedule_minutes),
+                sources: Some(vec!["chats".into()]),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .id
+    }
+
     #[tokio::test]
     async fn test_team_rest_endpoints_auth_and_ws_events() {
         let (addr, state, handle) = spawn_team_server("team-secret").await;
@@ -826,7 +859,7 @@ mod tests {
             .unwrap();
         assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
 
-        // 1. GET /api/team/state
+        // 1. GET /api/team/state starts empty (no seeded personas or demo messages)
         let state_res: Value = client
             .get(format!("{base}/api/team/state"))
             .bearer_auth("team-secret")
@@ -836,13 +869,9 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(state_res["personas"].as_array().unwrap().len(), 3);
-        assert_eq!(state_res["messages"].as_array().unwrap().len(), 3);
+        assert_eq!(state_res["personas"].as_array().unwrap().len(), 0);
+        assert_eq!(state_res["messages"].as_array().unwrap().len(), 0);
         assert!(state_res["runner"]["running_persona_ids"].is_array());
-        // Derived workspace_dir is populated and absolute
-        let pm_ws = state_res["personas"][0]["workspace_dir"].as_str().unwrap();
-        assert!(PathBuf::from(pm_ws).is_absolute());
-        assert!(pm_ws.ends_with("/pm"));
 
         // 2. POST /api/team/personas -> 201 (and workspace created!)
         let create_resp = client
@@ -865,6 +894,7 @@ mod tests {
         assert_eq!(created["is_builtin"], false);
         assert_eq!(created["runtime"], "llm");
         let custom_ws = PathBuf::from(created["workspace_dir"].as_str().unwrap());
+        assert!(custom_ws.is_absolute());
         assert!(custom_ws.join("INSTRUCTIONS.md").is_file());
         assert!(custom_ws.join(".clankers/env").is_file());
         assert!(custom_ws.join("bin/trigger").is_file());
@@ -883,15 +913,7 @@ mod tests {
         assert_eq!(patched["role"], "Release Eng");
         assert_eq!(patched["enabled"], false);
 
-        // 4. DELETE builtin -> 400; DELETE custom -> 200 (moves workspace to .trash)
-        let del_builtin = client
-            .delete(format!("{base}/api/team/personas/pm"))
-            .bearer_auth("team-secret")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(del_builtin.status(), StatusCode::BAD_REQUEST);
-
+        // 4. DELETE custom -> 200 (moves workspace to .trash)
         let del_custom: Value = client
             .delete(format!("{base}/api/team/personas/{custom_id}"))
             .bearer_auth("team-secret")
@@ -904,6 +926,10 @@ mod tests {
         assert_eq!(del_custom["deleted"], true);
         assert!(!custom_ws.exists());
         assert!(state.team.workspace_root().join(".trash").is_dir());
+
+        // Create two active personas for messaging, cards, and run checks
+        let eng_id = seed_test_persona(&state.db, "Devon", "Tech Lead", 60);
+        let qa_id = seed_test_persona(&state.db, "Sora", "QA", 0);
 
         // 5. POST /api/team/messages -> user_message + reply_pending + async persona reply
         let msg_res: Value = client
@@ -931,10 +957,10 @@ mod tests {
                 .json()
                 .await
                 .unwrap();
-            if st["messages"].as_array().unwrap().len() >= 5 {
+            if st["messages"].as_array().unwrap().len() >= 2 {
                 let last = st["messages"].as_array().unwrap().last().unwrap();
                 assert_eq!(last["author_kind"], "persona");
-                assert_eq!(last["persona_id"], "eng");
+                assert_eq!(last["persona_id"], eng_id);
                 saw_reply = true;
                 break;
             }
@@ -942,9 +968,41 @@ mod tests {
         }
         assert!(saw_reply, "expected async persona reply to persist");
 
+        // Create two action cards for card status and outcome linkage tests
+        let card1 = team_db::create_message(
+            &state.db,
+            "persona",
+            Some(&eng_id),
+            "Card 1",
+            Some(NewActionCard {
+                kind: "linear".into(),
+                ref_code: "ENG-142".into(),
+                title: "Shortcut".into(),
+                ..Default::default()
+            }),
+        )
+        .unwrap()
+        .action_card
+        .unwrap();
+        let card2 = team_db::create_message(
+            &state.db,
+            "persona",
+            Some(&eng_id),
+            "Card 2",
+            Some(NewActionCard {
+                kind: "linear".into(),
+                ref_code: "ENG-156".into(),
+                title: "WS reconnect".into(),
+                ..Default::default()
+            }),
+        )
+        .unwrap()
+        .action_card
+        .unwrap();
+
         // 6. POST /api/team/cards/{id}/status
         let card_res: Value = client
-            .post(format!("{base}/api/team/cards/card-eng-142/status"))
+            .post(format!("{base}/api/team/cards/{}/status", card1.id))
             .bearer_auth("team-secret")
             .json(&json!({ "status": "dismissed" }))
             .send()
@@ -964,7 +1022,7 @@ mod tests {
                 "title": "Fix WS reconnect",
                 "project_name": "Clankers",
                 "status": "started",
-                "card_id": "card-eng-156"
+                "card_id": card2.id
             }))
             .send()
             .await
@@ -973,15 +1031,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(outcome_res["chat_id"], "local-chat-99");
-        let card_156 = team_db::get_card(&state.db, "card-eng-156")
-            .unwrap()
-            .unwrap();
+        let card_156 = team_db::get_card(&state.db, &card2.id).unwrap().unwrap();
         assert_eq!(card_156.status, "started");
         assert_eq!(card_156.started_chat_id.as_deref(), Some("local-chat-99"));
 
-        // 8. POST /api/team/personas/qa/run & POST /api/team/run
+        // 8. POST /api/team/personas/{qa_id}/run & POST /api/team/run
         let run_one: Value = client
-            .post(format!("{base}/api/team/personas/qa/run"))
+            .post(format!("{base}/api/team/personas/{qa_id}/run"))
             .bearer_auth("team-secret")
             .send()
             .await
@@ -990,7 +1046,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(run_one["started"], true);
-        assert_eq!(run_one["persona_id"], "qa");
+        assert_eq!(run_one["persona_id"], qa_id);
 
         let run_all: Value = client
             .post(format!("{base}/api/team/run"))
@@ -1006,7 +1062,7 @@ mod tests {
         // Wait for background checks to finish before reset
         tokio::time::sleep(Duration::from_millis(150)).await;
 
-        // 9. POST /api/team/reset
+        // 9. POST /api/team/reset clears feed without re-seeding starter messages
         let reset_res: Value = client
             .post(format!("{base}/api/team/reset"))
             .bearer_auth("team-secret")
@@ -1016,7 +1072,7 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(reset_res["messages"].as_array().unwrap().len(), 3);
+        assert_eq!(reset_res["messages"].as_array().unwrap().len(), 0);
 
         // Verify flat WS JSON payloads were broadcast on EventHub
         let mut saw_types = std::collections::HashSet::new();
@@ -1107,9 +1163,12 @@ mod tests {
         assert_eq!(acp_val["runtime"], "acp");
         assert_eq!(acp_val["agent_id"], "mock");
 
+        let pm_id = seed_test_persona(&state.db, "Planner", "PM", 30);
+        let qa_id = seed_test_persona(&state.db, "Tester", "QA", 0);
+
         // Trigger validation: empty event -> 400
         let empty_ev = client
-            .post(format!("{base}/api/team/personas/pm/trigger"))
+            .post(format!("{base}/api/team/personas/{pm_id}/trigger"))
             .bearer_auth("secret")
             .json(&json!({ "event": "   " }))
             .send()
@@ -1120,7 +1179,7 @@ mod tests {
         // Trigger payload > 32 KiB -> 413
         let big_payload = "a".repeat(33 * 1024);
         let too_big = client
-            .post(format!("{base}/api/team/personas/pm/trigger"))
+            .post(format!("{base}/api/team/personas/{pm_id}/trigger"))
             .bearer_auth("secret")
             .json(&json!({ "event": "big", "payload": { "data": big_payload } }))
             .send()
@@ -1157,7 +1216,7 @@ mod tests {
 
         // Valid trigger on pm -> 202 + team_trigger_updated WS event + GET /triggers
         let trig_resp = client
-            .post(format!("{base}/api/team/personas/pm/trigger"))
+            .post(format!("{base}/api/team/personas/{pm_id}/trigger"))
             .bearer_auth("secret")
             .json(&json!({
                 "event": "Check linear backlog",
@@ -1169,7 +1228,7 @@ mod tests {
             .unwrap();
         assert_eq!(trig_resp.status(), StatusCode::ACCEPTED);
         let trig_val: Value = trig_resp.json().await.unwrap();
-        assert_eq!(trig_val["persona_id"], "pm");
+        assert_eq!(trig_val["persona_id"], pm_id);
         assert!(trig_val["trigger_id"].as_str().unwrap().starts_with("trg_"));
         assert_eq!(trig_val["runtime"], "llm");
 
@@ -1177,7 +1236,7 @@ mod tests {
         let mut list_res = Value::Null;
         for _ in 0..80 {
             let res: Value = client
-                .get(format!("{base}/api/team/personas/pm/triggers?limit=5"))
+                .get(format!("{base}/api/team/personas/{pm_id}/triggers?limit=5"))
                 .bearer_auth("secret")
                 .send()
                 .await
@@ -1201,10 +1260,10 @@ mod tests {
         assert_eq!(list_res[0]["status"], "done");
 
         // Rate limit: 30 triggers/minute on qa -> 31st returns 429
-        let _hold = state.team.test_hold_running_slot("qa");
+        let _hold = state.team.test_hold_running_slot(&qa_id);
         for i in 0..30 {
             let r = client
-                .post(format!("{base}/api/team/personas/qa/trigger"))
+                .post(format!("{base}/api/team/personas/{qa_id}/trigger"))
                 .bearer_auth("secret")
                 .json(&json!({ "event": format!("burst {i}") }))
                 .send()
@@ -1213,7 +1272,7 @@ mod tests {
             assert_eq!(r.status(), StatusCode::ACCEPTED, "expected 202 on call {i}");
         }
         let r31 = client
-            .post(format!("{base}/api/team/personas/qa/trigger"))
+            .post(format!("{base}/api/team/personas/{qa_id}/trigger"))
             .bearer_auth("secret")
             .json(&json!({ "event": "burst 31" }))
             .send()
@@ -1221,9 +1280,9 @@ mod tests {
             .unwrap();
         assert_eq!(r31.status(), StatusCode::TOO_MANY_REQUESTS);
 
-        // POST /api/team/personas/qa/stop returns stopped: true while running
+        // POST /api/team/personas/{qa_id}/stop returns stopped: true while running
         let stop_res: Value = client
-            .post(format!("{base}/api/team/personas/qa/stop"))
+            .post(format!("{base}/api/team/personas/{qa_id}/stop"))
             .bearer_auth("secret")
             .send()
             .await
@@ -1232,7 +1291,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(stop_res["stopped"], true);
-        let _ = state.team.test_release_running_slot("qa");
+        let _ = state.team.test_release_running_slot(&qa_id);
 
         // Verify flat team_trigger_updated WS event was emitted
         let mut saw_trigger_ws = false;
@@ -1267,9 +1326,12 @@ mod tests {
             })
             .unwrap();
 
+        let pm_id = seed_test_persona(&state.db, "Planner", "PM", 30);
+        let eng_id = seed_test_persona(&state.db, "Reviewer", "Tech Lead", 60);
+
         // Empty text without card -> 400
         let bad_empty = client
-            .post(format!("{base}/api/team/personas/pm/post"))
+            .post(format!("{base}/api/team/personas/{pm_id}/post"))
             .bearer_auth("secret")
             .json(&json!({ "text": "   " }))
             .send()
@@ -1279,7 +1341,7 @@ mod tests {
 
         // Unknown project_id -> 400
         let bad_proj = client
-            .post(format!("{base}/api/team/personas/pm/post"))
+            .post(format!("{base}/api/team/personas/{pm_id}/post"))
             .bearer_auth("secret")
             .json(&json!({
                 "text": "Card with unknown project",
@@ -1296,7 +1358,7 @@ mod tests {
 
         // Unknown agent_id -> 400
         let bad_agent = client
-            .post(format!("{base}/api/team/personas/pm/post"))
+            .post(format!("{base}/api/team/personas/{pm_id}/post"))
             .bearer_auth("secret")
             .json(&json!({
                 "text": "Card with unknown agent",
@@ -1313,7 +1375,7 @@ mod tests {
 
         // Valid confirm card post -> 201 (even with empty text because action_card is present!)
         let post_resp = client
-            .post(format!("{base}/api/team/personas/pm/post"))
+            .post(format!("{base}/api/team/personas/{pm_id}/post"))
             .bearer_auth("secret")
             .json(&json!({
                 "text": "",
@@ -1338,7 +1400,7 @@ mod tests {
         assert_eq!(post_resp.status(), StatusCode::CREATED);
         let msg: Value = post_resp.json().await.unwrap();
         assert_eq!(msg["author_kind"], "persona");
-        assert_eq!(msg["persona_id"], "pm");
+        assert_eq!(msg["persona_id"], pm_id);
         let card = &msg["action_card"];
         let card_id = card["id"].as_str().unwrap().to_string();
         assert_eq!(card["ref_code"], "CONF-101"); // uppercased
@@ -1348,7 +1410,7 @@ mod tests {
 
         // Duplicate ref_code -> 409 with card_id
         let dup_resp = client
-            .post(format!("{base}/api/team/personas/eng/post"))
+            .post(format!("{base}/api/team/personas/{eng_id}/post"))
             .bearer_auth("secret")
             .json(&json!({
                 "text": "Duplicate",
@@ -1364,7 +1426,7 @@ mod tests {
         let dup_val: Value = dup_resp.json().await.unwrap();
         assert_eq!(dup_val["card_id"], card_id);
 
-        // Approve the confirm card -> updates status AND enqueues a `source: "card"` trigger to `pm`
+        // Approve the confirm card -> updates status AND enqueues a `source: "card"` trigger to owner
         let approve_resp = client
             .post(format!("{base}/api/team/cards/{card_id}/status"))
             .bearer_auth("secret")
@@ -1378,7 +1440,7 @@ mod tests {
 
         let mut triggers = Vec::new();
         for _ in 0..40 {
-            triggers = team_db::list_triggers(&state.db, "pm", 10).unwrap();
+            triggers = team_db::list_triggers(&state.db, &pm_id, 10).unwrap();
             if !triggers.is_empty() {
                 break;
             }
@@ -1401,11 +1463,13 @@ mod tests {
         let agents = AgentRegistry::open_in_temp().unwrap();
         let state = AppState::new(db, agents, 47821);
         let client = reqwest::Client::new();
+        let pm_id = seed_test_persona(&state.db, "Planner", "PM", 30);
+        let eng_id = seed_test_persona(&state.db, "Reviewer", "Tech Lead", 60);
 
-        // 1. Persona("pm") caller
+        // 1. Persona caller
         let persona_ctx = AuthContext::AgentSession(SessionTokenInfo {
             token: "clks_pm".into(),
-            chat_id: "team:pm".into(),
+            chat_id: format!("team:{pm_id}"),
             agent_id: "claude".into(),
             workspace_dir: "/tmp".into(),
             created_at: "2026-12-15T00:00:00Z".into(),
@@ -1415,7 +1479,7 @@ mod tests {
 
         // Self-trigger -> 409
         let self_trig = client
-            .post(format!("{base_p}/api/team/personas/pm/trigger"))
+            .post(format!("{base_p}/api/team/personas/{pm_id}/trigger"))
             .json(&json!({ "event": "loop myself" }))
             .send()
             .await
@@ -1424,7 +1488,7 @@ mod tests {
 
         // Triggering another persona -> 202
         let other_trig = client
-            .post(format!("{base_p}/api/team/personas/eng/trigger"))
+            .post(format!("{base_p}/api/team/personas/{eng_id}/trigger"))
             .json(&json!({ "event": "please review" }))
             .send()
             .await
@@ -1433,7 +1497,7 @@ mod tests {
 
         // Posting as another persona -> 403
         let post_other = client
-            .post(format!("{base_p}/api/team/personas/eng/post"))
+            .post(format!("{base_p}/api/team/personas/{eng_id}/post"))
             .json(&json!({ "text": "spoofed" }))
             .send()
             .await
@@ -1441,9 +1505,9 @@ mod tests {
         assert_eq!(post_other.status(), StatusCode::FORBIDDEN);
 
         // Posting as self -> 201 and sets turn_posted for pm
-        state.team.clear_turn_posted("pm");
+        state.team.clear_turn_posted(&pm_id);
         let post_self = client
-            .post(format!("{base_p}/api/team/personas/pm/post"))
+            .post(format!("{base_p}/api/team/personas/{pm_id}/post"))
             .json(&json!({ "text": "PM self update" }))
             .send()
             .await
@@ -1451,15 +1515,15 @@ mod tests {
         assert_eq!(post_self.status(), StatusCode::CREATED);
         let posted_msg: Value = post_self.json().await.unwrap();
         assert_eq!(
-            state.team.take_turn_posted("pm"),
+            state.team.take_turn_posted(&pm_id),
             Some(Some(posted_msg["id"].as_str().unwrap().to_string()))
         );
         h_p.abort();
 
-        // 2. Automation("pm") caller
+        // 2. Automation caller
         let auto_ctx = AuthContext::AgentSession(SessionTokenInfo {
             token: "clks_auto_pm".into(),
-            chat_id: "team-automation:pm".into(),
+            chat_id: format!("team-automation:{pm_id}"),
             agent_id: "team-automation".into(),
             workspace_dir: "/tmp".into(),
             created_at: "2026-12-15T00:00:00Z".into(),
@@ -1469,7 +1533,7 @@ mod tests {
 
         // Automation triggering its own persona IS allowed -> 202
         let auto_self_trig = client
-            .post(format!("{base_a}/api/team/personas/pm/trigger"))
+            .post(format!("{base_a}/api/team/personas/{pm_id}/trigger"))
             .json(&json!({ "event": "poller found alert", "source": "cron" }))
             .send()
             .await
@@ -1478,7 +1542,7 @@ mod tests {
 
         // Automation triggering another persona -> 403
         let auto_other_trig = client
-            .post(format!("{base_a}/api/team/personas/eng/trigger"))
+            .post(format!("{base_a}/api/team/personas/{eng_id}/trigger"))
             .json(&json!({ "event": "nope" }))
             .send()
             .await
@@ -1486,19 +1550,19 @@ mod tests {
         assert_eq!(auto_other_trig.status(), StatusCode::FORBIDDEN);
 
         // Automation posting as its own persona -> 201 (and does NOT set turn_posted)
-        state.team.clear_turn_posted("pm");
+        state.team.clear_turn_posted(&pm_id);
         let auto_post_self = client
-            .post(format!("{base_a}/api/team/personas/pm/post"))
+            .post(format!("{base_a}/api/team/personas/{pm_id}/post"))
             .json(&json!({ "text": "automation notice" }))
             .send()
             .await
             .unwrap();
         assert_eq!(auto_post_self.status(), StatusCode::CREATED);
-        assert_eq!(state.team.take_turn_posted("pm"), None);
+        assert_eq!(state.team.take_turn_posted(&pm_id), None);
 
         // Automation posting as another persona -> 403
         let auto_post_other = client
-            .post(format!("{base_a}/api/team/personas/eng/post"))
+            .post(format!("{base_a}/api/team/personas/{eng_id}/post"))
             .json(&json!({ "text": "spoofed" }))
             .send()
             .await
@@ -1514,12 +1578,14 @@ mod tests {
         let agents = AgentRegistry::open_in_temp().unwrap();
         let state = AppState::new(db, agents, 47821);
         let client = reqwest::Client::new();
+        let pm_id = seed_test_persona(&state.db, "Planner", "PM", 30);
+        let _eng_id = seed_test_persona(&state.db, "Reviewer", "Tech Lead", 60);
 
-        // Create a confirm card owned by pm
+        // Create a confirm card and a regular start_chat card owned by pm
         let confirm_msg = team_db::create_message(
             &state.db,
             "persona",
-            Some("pm"),
+            Some(&pm_id),
             "Approve deploy?",
             Some(NewActionCard {
                 kind: "pr".into(),
@@ -1531,11 +1597,28 @@ mod tests {
         )
         .unwrap();
         let confirm_card_id = confirm_msg.action_card.unwrap().id;
+        let start_card_id = team_db::create_message(
+            &state.db,
+            "persona",
+            Some(&pm_id),
+            "Work item",
+            Some(NewActionCard {
+                kind: "linear".into(),
+                ref_code: "ENG-142".into(),
+                title: "Start task".into(),
+                action_type: "start_chat".into(),
+                ..Default::default()
+            }),
+        )
+        .unwrap()
+        .action_card
+        .unwrap()
+        .id;
 
-        // 1. Persona("pm") caller cannot self-loop via /run or /api/team/run and cannot approve/dismiss confirm cards
+        // 1. Persona caller cannot self-loop via /run or /api/team/run and cannot approve/dismiss confirm cards
         let persona_ctx = AuthContext::AgentSession(SessionTokenInfo {
             token: "clks_pm".into(),
-            chat_id: "team:pm".into(),
+            chat_id: format!("team:{pm_id}"),
             agent_id: "claude".into(),
             workspace_dir: "/tmp".into(),
             created_at: "2026-12-15T00:00:00Z".into(),
@@ -1545,13 +1628,13 @@ mod tests {
 
         // Self /run -> 409
         let self_run = client
-            .post(format!("{base_p}/api/team/personas/pm/run"))
+            .post(format!("{base_p}/api/team/personas/{pm_id}/run"))
             .send()
             .await
             .unwrap();
         assert_eq!(self_run.status(), StatusCode::CONFLICT);
 
-        // /api/team/run skips self ("pm")
+        // /api/team/run skips self
         let run_all: Value = client
             .post(format!("{base_p}/api/team/run"))
             .send()
@@ -1566,7 +1649,7 @@ mod tests {
             .iter()
             .filter_map(Value::as_str)
             .collect();
-        assert!(!ids.contains(&"pm"), "run_all must skip calling persona");
+        assert!(!ids.contains(&pm_id.as_str()), "run_all must skip calling persona");
 
         // Persona trying to approve its confirm card -> 403
         let approve_attempt = client
@@ -1616,30 +1699,30 @@ mod tests {
 
         // Agent marking a normal start_chat card "started" is still allowed
         let agent_start = client
-            .post(format!("{base_ag}/api/team/cards/card-eng-142/status"))
+            .post(format!("{base_ag}/api/team/cards/{start_card_id}/status"))
             .json(&json!({ "status": "started", "started_chat_id": "chat-abc" }))
             .send()
             .await
             .unwrap();
         assert_eq!(agent_start.status(), StatusCode::OK);
 
-        // Agent flooding /run on pm hits 429 after 30 calls
-        let _hold = state.team.test_hold_running_slot("pm");
+        // Agent flooding /run hits 429 after 30 calls
+        let _hold = state.team.test_hold_running_slot(&pm_id);
         for i in 0..30 {
             let r = client
-                .post(format!("{base_ag}/api/team/personas/pm/run"))
+                .post(format!("{base_ag}/api/team/personas/{pm_id}/run"))
                 .send()
                 .await
                 .unwrap();
             assert_eq!(r.status(), StatusCode::OK, "expected 200 on call {i}");
         }
         let r31 = client
-            .post(format!("{base_ag}/api/team/personas/pm/run"))
+            .post(format!("{base_ag}/api/team/personas/{pm_id}/run"))
             .send()
             .await
             .unwrap();
         assert_eq!(r31.status(), StatusCode::TOO_MANY_REQUESTS);
-        let _ = state.team.test_release_running_slot("pm");
+        let _ = state.team.test_release_running_slot(&pm_id);
 
         h_ag.abort();
     }
@@ -1766,7 +1849,7 @@ mod tests {
         let client = reqwest::Client::new();
         let mut rx = state.events.subscribe();
 
-        // 1. Builtin personas expose default avatars in GET /api/team/state
+        // 1. Fresh DB starts with empty personas list
         let state_res: Value = client
             .get(format!("{base}/api/team/state"))
             .bearer_auth("avatar-secret")
@@ -1776,13 +1859,7 @@ mod tests {
             .json()
             .await
             .unwrap();
-        let personas = state_res["personas"].as_array().unwrap();
-        assert_eq!(personas[0]["id"], "pm");
-        assert_eq!(personas[0]["avatar"], "envoy");
-        assert_eq!(personas[1]["id"], "eng");
-        assert_eq!(personas[1]["avatar"], "vanguard");
-        assert_eq!(personas[2]["id"], "qa");
-        assert_eq!(personas[2]["avatar"], "sentinel");
+        assert!(state_res["personas"].as_array().unwrap().is_empty());
 
         // 2. Reject unknown avatar on POST /api/team/personas with 400
         let bad_create = client
@@ -1890,20 +1967,7 @@ mod tests {
             "expected team_persona_updated WS event with updated avatar='roger'"
         );
 
-        // 7. Builtin avatar can be customized via PATCH
-        let pm_patch: Value = client
-            .patch(format!("{base}/api/team/personas/pm"))
-            .bearer_auth("avatar-secret")
-            .json(&json!({ "avatar": "spectre" }))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert_eq!(pm_patch["avatar"], "spectre");
-
-        // 8. Empty string clears avatar cleanly to null
+        // 7. Empty string clears avatar cleanly to null
         let cleared: Value = client
             .patch(format!("{base}/api/team/personas/{pid}"))
             .bearer_auth("avatar-secret")
@@ -1915,6 +1979,99 @@ mod tests {
             .await
             .unwrap();
         assert!(cleared["avatar"].is_null());
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_persona_builder_chat_route_refines_and_creates_valid_persona() {
+        let (addr, _state, handle) = spawn_team_server("builder-secret").await;
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        // Empty messages -> 400
+        let bad = client
+            .post(format!("{base}/api/team/persona-builder/chat"))
+            .bearer_auth("builder-secret")
+            .json(&json!({ "messages": [] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+        // Turn 1: describe desired teammate -> returns draft + suggestions
+        let t1: Value = client
+            .post(format!("{base}/api/team/persona-builder/chat"))
+            .bearer_auth("builder-secret")
+            .json(&json!({
+                "session_id": "sess-1",
+                "messages": [
+                    { "role": "user", "content": "I want a QA teammate to check accessibility and tests" }
+                ]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(t1["ready"], true);
+        assert_eq!(t1["create_now"], false);
+        assert!(t1["draft"]["name"].as_str().unwrap().len() > 0);
+        assert!(t1["draft"]["system_prompt"].as_str().unwrap().len() > 0);
+
+        // Turn 2: refine name + cadence
+        let t2: Value = client
+            .post(format!("{base}/api/team/persona-builder/chat"))
+            .bearer_auth("builder-secret")
+            .json(&json!({
+                "session_id": "sess-1",
+                "draft": t1["draft"],
+                "messages": [
+                    { "role": "user", "content": "I want a QA teammate to check accessibility and tests" },
+                    { "role": "assistant", "content": t1["reply"] },
+                    { "role": "user", "content": "Call them Juno and check every 30m" }
+                ]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(t2["draft"]["name"], "Juno");
+        assert_eq!(t2["draft"]["schedule_minutes"], 30);
+
+        // Turn 3: confirm creation -> create_now = true and draft works directly with POST /api/team/personas
+        let t3: Value = client
+            .post(format!("{base}/api/team/persona-builder/chat"))
+            .bearer_auth("builder-secret")
+            .json(&json!({
+                "session_id": "sess-1",
+                "draft": t2["draft"],
+                "messages": [
+                    { "role": "user", "content": "Create this persona" }
+                ]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(t3["create_now"], true);
+
+        let create_resp = client
+            .post(format!("{base}/api/team/personas"))
+            .bearer_auth("builder-secret")
+            .json(&t3["draft"])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+        let created: Value = create_resp.json().await.unwrap();
+        assert_eq!(created["name"], "Juno");
+        assert_eq!(created["schedule_minutes"], 30);
 
         handle.abort();
     }

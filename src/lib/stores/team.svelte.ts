@@ -2,6 +2,7 @@ import {
   DEFAULT_TEAM_BRAIN_CONFIG,
   apiCreatePersona,
   apiDeletePersona,
+  apiPersonaBuilderChat,
   apiPostChatOutcome,
   apiPostTeamMessage,
   apiResetTeam,
@@ -24,6 +25,8 @@ import {
   triggerPersona
 } from '../teamApi';
 import type {
+  PersonaBuilderChatInput,
+  PersonaBuilderChatResponse,
   PostAsPersonaInput,
   TeamActionCard,
   TeamBrainConfig,
@@ -52,45 +55,6 @@ const REPLY_PENDING_TIMEOUT_MS = 90_000;
 const MAX_RECENT_TRIGGERS = 50;
 /** How long a finished trigger keeps the "activity" indicator lit. */
 const TRIGGER_ACTIVITY_MS = 6_000;
-
-// Legacy static roster kept only until the Team panel renders store.personas.
-export const TEAM_PERSONAS: Record<string, TeamPersona> = {
-  pm: legacyPersona('pm', 'Maya', 'PM', 'MY', '#5e6ad2', 'envoy', 'online'),
-  eng: legacyPersona('eng', 'Devon', 'Tech Lead', 'DV', '#3fb950', 'vanguard', 'online'),
-  qa: legacyPersona('qa', 'Sora', 'QA', 'SR', '#f59e0b', 'sentinel', 'idle')
-};
-export const TEAM_PERSONA_LIST: TeamPersona[] = Object.values(TEAM_PERSONAS);
-
-function legacyPersona(
-  id: string,
-  name: string,
-  role: string,
-  initials: string,
-  accent: string,
-  avatar: string,
-  status: TeamPersona['status']
-): TeamPersona {
-  return {
-    id,
-    name,
-    role,
-    initials,
-    accent,
-    avatar,
-    status,
-    systemPrompt: '',
-    enabled: true,
-    scheduleMinutes: 0,
-    sources: [],
-    lastRunAt: null,
-    isBuiltin: true,
-    runtime: 'llm',
-    agentId: null,
-    model: null,
-    workspaceDir: '',
-    lastError: null
-  };
-}
 
 function loadLastSeenAt(): string {
   try {
@@ -144,6 +108,7 @@ class TeamStore {
   messages = $state<TeamMessage[]>([]);
   chatOutcomes = $state<TeamChatOutcome[]>([]);
   selectedPersona = $state<string>('all');
+  builderOpen = $state(false);
   brainConfig = $state<TeamBrainConfig>(loadBrainConfig());
   connectionStatus = $state<TeamConnectionStatus>('disconnected');
   connectionError = $state<string | null>(null);
@@ -186,6 +151,17 @@ class TeamStore {
 
   get isAnyRunning(): boolean {
     return this.runningPersonaIds.length > 0;
+  }
+
+  /** The builder doubles as the empty state, so it shows with zero personas even when not opened. */
+  get builderVisible(): boolean {
+    return (
+      this.builderOpen ||
+      (!this.isLoading &&
+        this.personas.length === 0 &&
+        this.selectedPersona === 'all' &&
+        this.connectionStatus !== 'error')
+    );
   }
 
   get pendingCount(): number {
@@ -277,6 +253,23 @@ class TeamStore {
 
   setFilter(filter: string): void {
     this.selectedPersona = filter;
+    this.builderOpen = false;
+  }
+
+  openPersonaBuilder(): void {
+    this.selectedPersona = 'all';
+    this.builderOpen = true;
+  }
+
+  closePersonaBuilder(): void {
+    this.builderOpen = false;
+  }
+
+  personaBuilderChat(
+    input: PersonaBuilderChatInput,
+    signal?: AbortSignal
+  ): Promise<PersonaBuilderChatResponse> {
+    return apiPersonaBuilderChat(this.target(), input, signal);
   }
 
   /** True when a chat was started from a Team card or already reported to the Brain. */

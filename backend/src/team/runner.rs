@@ -593,36 +593,20 @@ impl TeamRunner {
             }
         }
 
-        // Builtin keyword routing
-        if contains_any_word(
-            &lower,
-            &["devon", "tech", "pr", "ws", "websocket", "arch", "backend"],
-        ) {
-            if let Some(p) = personas.iter().find(|p| p.id == "eng") {
-                return Some(p.clone());
-            }
-        }
-        if contains_any_word(
-            &lower,
-            &["sora", "qa", "test", "tests", "a11y", "accessibility", "bug"],
-        ) {
-            if let Some(p) = personas.iter().find(|p| p.id == "qa") {
-                return Some(p.clone());
-            }
-        }
-        if contains_any_word(
-            &lower,
-            &["maya", "pm", "linear", "roadmap", "triage", "priority"],
-        ) {
-            if let Some(p) = personas.iter().find(|p| p.id == "pm") {
+        // Word-boundary role match for any persona
+        for p in &personas {
+            let role_lower = p.role.to_lowercase();
+            if role_lower
+                .split_whitespace()
+                .any(|w| w.len() >= 2 && contains_word(&lower, w))
+            {
                 return Some(p.clone());
             }
         }
 
         personas
             .iter()
-            .find(|p| p.id == "pm")
-            .or_else(|| personas.iter().find(|p| p.enabled))
+            .find(|p| p.enabled)
             .or_else(|| personas.first())
             .cloned()
     }
@@ -1999,38 +1983,61 @@ mod tests {
         assert!(!is_persona_due(&p, now));
     }
 
+    fn create_test_persona(db: &Database, name: &str, role: &str, schedule_minutes: i64) -> TeamPersonaRecord {
+        team_db::create_persona(
+            db,
+            crate::team::models::CreatePersonaReq {
+                name: name.into(),
+                role: role.into(),
+                system_prompt: format!("You are {name} ({role})."),
+                enabled: Some(true),
+                schedule_minutes: Some(schedule_minutes),
+                sources: Some(vec!["linear".into(), "chats".into()]),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    }
+
     #[test]
     fn test_resolve_reply_persona_routing() {
         let db = Database::open_in_memory().unwrap();
         let runner = TeamRunner::new();
 
+        // Empty team returns None
+        assert!(runner.resolve_reply_persona(&db, None, "hello").is_none());
+
+        let pm = create_test_persona(&db, "Maya", "PM", 30);
+        let eng = create_test_persona(&db, "Devon", "Tech Lead", 60);
+        let qa = create_test_persona(&db, "Sora", "QA", 0);
+
         assert_eq!(
             runner
-                .resolve_reply_persona(&db, Some("qa"), "hello")
+                .resolve_reply_persona(&db, Some(&qa.id), "hello")
                 .unwrap()
                 .id,
-            "qa"
+            qa.id
         );
         assert_eq!(
             runner
-                .resolve_reply_persona(&db, None, "@eng check ws")
+                .resolve_reply_persona(&db, None, &format!("@{} check ws", eng.id))
                 .unwrap()
                 .id,
-            "eng"
+            eng.id
         );
         assert_eq!(
             runner
                 .resolve_reply_persona(&db, None, "Hey Sora can you test this?")
                 .unwrap()
                 .id,
-            "qa"
+            qa.id
         );
         assert_eq!(
             runner
                 .resolve_reply_persona(&db, None, "general status update")
                 .unwrap()
                 .id,
-            "pm"
+            pm.id
         );
     }
 
@@ -2047,7 +2054,7 @@ mod tests {
         let mut state = AppState::new(db, agents, 0);
         state.external = ext;
 
-        let pm = team_db::get_persona(&state.db, "pm").unwrap().unwrap();
+        let pm = create_test_persona(&state.db, "Maya", "PM", 30);
 
         // Run PM check multiple times: every generated card ref_code must be strictly unique
         for _ in 0..5 {
@@ -2088,7 +2095,7 @@ mod tests {
             "scheduled run with no new card should not post a status-only message"
         );
 
-        let updated_pm = team_db::get_persona(&state.db, "pm").unwrap().unwrap();
+        let updated_pm = team_db::get_persona(&state.db, &pm.id).unwrap().unwrap();
         assert!(updated_pm.last_run_at.is_some());
         assert_ne!(updated_pm.status, "running");
 
@@ -2119,7 +2126,7 @@ mod tests {
         let agents = AgentRegistry::open_in_temp().unwrap();
         let state = AppState::new(db, agents, 0);
 
-        let mut linear_only = team_db::get_persona(&state.db, "pm").unwrap().unwrap();
+        let mut linear_only = create_test_persona(&state.db, "Maya", "PM", 30);
         linear_only.sources = vec!["linear".to_string()];
         let ctx = state.team.gather_context(&state, &linear_only).await;
         assert!(ctx.recent_chats.is_empty());
@@ -2161,11 +2168,12 @@ mod tests {
         let agents = AgentRegistry::open_in_temp().unwrap();
         let mut state = AppState::new(db, agents, 47821);
         state.team = TeamRunner::with_data_dir(&tmp_data);
+        let pm = create_test_persona(&state.db, "Planner", "PM", 30);
 
         let handle = spawn_scheduler(state.clone());
 
         // Immediately after spawn_scheduler returns, workspaces & automation tokens exist
-        let pm_ws = tmp_data.join("team/workspaces/pm");
+        let pm_ws = tmp_data.join("team/workspaces").join(&pm.id);
         assert!(pm_ws.join("INSTRUCTIONS.md").is_file());
         assert!(pm_ws.join("CLAUDE.md").is_file());
         assert!(pm_ws.join("AGENTS.md").is_file());
@@ -2185,7 +2193,7 @@ mod tests {
             .trim_start_matches("CLANKERS_SESSION_TOKEN=")
             .trim_matches('\'');
         let info = state.session_tokens.lookup(tok).expect("automation token must be live");
-        assert_eq!(info.chat_id, "team-automation:pm");
+        assert_eq!(info.chat_id, format!("team-automation:{}", pm.id));
         assert_eq!(info.agent_id, "team-automation");
 
         // Re-syncing does not double-mint a different token
@@ -2202,12 +2210,12 @@ mod tests {
         let db = Database::open_in_memory().unwrap();
         let agents = AgentRegistry::open_in_temp().unwrap();
         let state = AppState::new(db, agents, 47821);
-        let pm = team_db::get_persona(&state.db, "pm").unwrap().unwrap();
+        let pm = create_test_persona(&state.db, "Planner", "PM", 30);
 
-        // Hold PM's running slot to deterministically test queueing, dedupe, and max-10 cap
+        // Hold persona's running slot to deterministically test queueing, dedupe, and max-10 cap
         let mut stop_rx = state
             .team
-            .test_hold_running_slot("pm")
+            .test_hold_running_slot(&pm.id)
             .expect("should acquire slot");
 
         let r1 = state
@@ -2255,11 +2263,11 @@ mod tests {
         }
 
         // Stop fires the cancel handle
-        assert!(state.team.stop_persona("pm"));
+        assert!(state.team.stop_persona(&pm.id));
         assert!(stop_rx.try_recv().is_ok());
 
         // Release slot and verify queued triggers were capped at 10 (Alerts 3..=12)
-        let drained = state.team.test_release_running_slot("pm");
+        let drained = state.team.test_release_running_slot(&pm.id);
         assert_eq!(drained.len(), 10);
         assert_eq!(drained[0].event, "Alert 3");
         assert_eq!(drained[9].event, "Alert 12");
@@ -2270,7 +2278,7 @@ mod tests {
         let db = Database::open_in_memory().unwrap();
         let agents = AgentRegistry::open_in_temp().unwrap();
         let state = AppState::new(db, agents, 47821);
-        let pm = team_db::get_persona(&state.db, "pm").unwrap().unwrap();
+        let pm = create_test_persona(&state.db, "Planner", "PM", 30);
 
         let count_before = team_db::list_messages(&state.db).unwrap().len();
         // Simulate persona posting via /post during a turn
@@ -2297,12 +2305,13 @@ mod tests {
         let agents = AgentRegistry::open_in_temp().unwrap();
         let mut state = AppState::new(db, agents, 47821);
         state.team = TeamRunner::with_data_dir(&tmp_data);
+        let created = create_test_persona(&state.db, "Planner", "PM", 30);
 
-        // Simulate a previous backend crash: pm left "running" and two triggers left queued/running with dedupe keys
-        team_db::update_persona_run_state(&state.db, "pm", "running", None).unwrap();
+        // Simulate a previous backend crash: persona left "running" and two triggers left queued/running with dedupe keys
+        team_db::update_persona_run_state(&state.db, &created.id, "running", None).unwrap();
         let stale_q = TeamTriggerRecord {
             id: "trg_stale_q".into(),
-            persona_id: "pm".into(),
+            persona_id: created.id.clone(),
             source: "poller".into(),
             event: "Old queued event".into(),
             payload: None,
@@ -2316,7 +2325,7 @@ mod tests {
         };
         let stale_r = TeamTriggerRecord {
             id: "trg_stale_r".into(),
-            persona_id: "pm".into(),
+            persona_id: created.id.clone(),
             source: "poller".into(),
             event: "Old running event".into(),
             payload: None,
@@ -2338,10 +2347,10 @@ mod tests {
         // Boot reconciliation via spawn_scheduler
         let handle = spawn_scheduler(state.clone());
 
-        let pm = team_db::get_persona(&state.db, "pm").unwrap().unwrap();
+        let pm = team_db::get_persona(&state.db, &created.id).unwrap().unwrap();
         assert_eq!(pm.status, "online");
 
-        let triggers = team_db::list_triggers(&state.db, "pm", 10).unwrap();
+        let triggers = team_db::list_triggers(&state.db, &created.id, 10).unwrap();
         assert_eq!(triggers.len(), 2);
         for t in &triggers {
             assert_eq!(t.status, "failed");

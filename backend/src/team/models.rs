@@ -267,6 +267,88 @@ pub struct PersonaPostReq {
     pub reply_to_trigger_id: Option<String>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PersonaBuilderDraft {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub initials: Option<String>,
+    #[serde(default)]
+    pub accent: Option<String>,
+    #[serde(default)]
+    pub avatar: Option<String>,
+    #[serde(default)]
+    pub system_prompt: String,
+    #[serde(default = "default_persona_runtime")]
+    pub runtime: String, // "llm" | "acp" | "cursor"
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub schedule_minutes: i64,
+    #[serde(default)]
+    pub sources: Vec<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl Default for PersonaBuilderDraft {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            role: String::new(),
+            initials: None,
+            accent: None,
+            avatar: None,
+            system_prompt: String::new(),
+            runtime: default_persona_runtime(),
+            agent_id: None,
+            model: None,
+            schedule_minutes: 0,
+            sources: vec!["linear".to_string(), "chats".to_string()],
+            enabled: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PersonaBuilderMessage {
+    pub role: String, // "user" | "assistant"
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PersonaBuilderChatReq {
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub messages: Vec<PersonaBuilderMessage>,
+    #[serde(default)]
+    pub draft: Option<PersonaBuilderDraft>,
+    #[serde(default)]
+    pub agent_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PersonaBuilderChatResp {
+    pub reply: String,
+    pub draft: Option<PersonaBuilderDraft>,
+    #[serde(default)]
+    pub suggestions: Vec<String>,
+    #[serde(default)]
+    pub ready: bool,
+    #[serde(default)]
+    pub create_now: bool,
+    pub provider: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct NewActionCard {
     pub id: Option<String>,

@@ -1,6 +1,9 @@
 import { getApiBase, getAuthToken } from './api';
 import type {
   NewActionCardInput,
+  PersonaBuilderChatInput,
+  PersonaBuilderChatResponse,
+  PersonaBuilderDraft,
   PersonaRuntime,
   PostAsPersonaInput,
   TeamActionCard,
@@ -411,6 +414,67 @@ export async function apiPostChatOutcome(
   if (input.summary) body.summary = input.summary;
   if (input.cardId) body.card_id = input.cardId;
   return mapChatOutcome(await teamReq<any>(target, '/api/team/chat-outcomes', json(body)));
+}
+
+export function mapBuilderDraft(raw: any): PersonaBuilderDraft {
+  return {
+    name: typeof raw?.name === 'string' ? raw.name : '',
+    role: typeof raw?.role === 'string' ? raw.role : '',
+    initials: optStr(raw?.initials),
+    accent: optStr(raw?.accent),
+    avatar: optStr(raw?.avatar),
+    systemPrompt: typeof raw?.system_prompt === 'string' ? raw.system_prompt : '',
+    runtime: mapRuntime(raw?.runtime),
+    agentId: optStr(raw?.agent_id),
+    model: optStr(raw?.model),
+    scheduleMinutes: Number(raw?.schedule_minutes ?? 0),
+    sources: strArray(raw?.sources),
+    enabled: raw?.enabled ?? true
+  };
+}
+
+function builderDraftBody(draft: PersonaBuilderDraft): Record<string, unknown> {
+  return {
+    name: draft.name,
+    role: draft.role,
+    initials: draft.initials,
+    accent: draft.accent,
+    avatar: draft.avatar,
+    system_prompt: draft.systemPrompt,
+    runtime: draft.runtime,
+    agent_id: draft.agentId,
+    model: draft.model,
+    schedule_minutes: draft.scheduleMinutes,
+    sources: draft.sources,
+    enabled: draft.enabled
+  };
+}
+
+export async function apiPersonaBuilderChat(
+  target: TeamApiTarget,
+  input: PersonaBuilderChatInput,
+  signal?: AbortSignal
+): Promise<PersonaBuilderChatResponse> {
+  const body: Record<string, unknown> = {
+    messages: input.messages.map((m) => ({ role: m.role, content: m.content }))
+  };
+  if (input.sessionId) body.session_id = input.sessionId;
+  if (input.draft) body.draft = builderDraftBody(input.draft);
+  if (input.agentId) body.agent_id = input.agentId;
+
+  const res = await teamReq<any>(target, '/api/team/persona-builder/chat', {
+    method: 'POST',
+    body: JSON.stringify(body),
+    signal
+  });
+  return {
+    reply: typeof res?.reply === 'string' ? res.reply : '',
+    draft: res?.draft ? mapBuilderDraft(res.draft) : null,
+    suggestions: strArray(res?.suggestions),
+    ready: Boolean(res?.ready),
+    createNow: Boolean(res?.create_now),
+    provider: typeof res?.provider === 'string' ? res.provider : 'fallback'
+  };
 }
 
 export async function apiResetTeam(target: TeamApiTarget): Promise<TeamState> {
