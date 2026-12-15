@@ -20,6 +20,7 @@
     GitCompare
   } from 'lucide-svelte';
   import ToolStepList from './ToolStepList.svelte';
+  import InlineTerminalCard from './InlineTerminalCard.svelte';
   import { resolveAttachmentUrl } from '../api';
   import { formatElapsedDuration } from '../chatStreams';
   import { extractMessageMarkdownPaths } from '../docComments';
@@ -37,6 +38,7 @@
   import { parseFormattedQuestionAnswers } from '../questionOptions';
   import { tokenizeSlashSkills } from '../slashSkills';
   import { store } from '../stores/app.svelte';
+  import { terminalStore } from '../stores/terminal.svelte';
   import type { Attachment, ChatMarkdownFile, ChatMessage } from '../types';
 
   interface Props {
@@ -557,6 +559,10 @@
     if (collapsed) block.scrollIntoView({ block: 'nearest' });
   }
 
+  const inlineTerminals = $derived(
+    isUser ? [] : terminalStore.inlineEntriesForMessage(message.id)
+  );
+
   function handleMarkdownClick(e: MouseEvent) {
     const expandBtn = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>('.code-expand-btn');
     if (expandBtn) {
@@ -567,6 +573,17 @@
     handleMarkdownClickEvent(e, {
       onOpenFile: (filePath, lineStart, lineEnd) =>
         void store.openDocFile(filePath, lineStart, lineEnd),
+      onRunCode: (code, btnEl) => {
+        const blocks = Array.from(contentEl?.querySelectorAll<HTMLElement>('.code-block') ?? []);
+        const blockEl = btnEl.closest<HTMLElement>('.code-block');
+        const blockIndex = blockEl ? Math.max(0, blocks.indexOf(blockEl)) : 0;
+        void terminalStore.runInlineCommand({
+          messageId: message.id,
+          blockIndex,
+          code,
+          chatId: targetChatId || null
+        });
+      },
       onCopyCode: async (code) => {
         const ok = await writeClipboard(code);
         if (ok) store.showToast('Code copied', { variant: 'success' });
@@ -861,6 +878,14 @@
             {@html renderedHtml}
           </div>
         {/if}
+      {/if}
+
+      {#if inlineTerminals.length > 0 && !editing}
+        <div class="msg-inline-terminals">
+          {#each inlineTerminals as entry (entry.sessionId)}
+            <InlineTerminalCard {entry} />
+          {/each}
+        </div>
       {/if}
 
       {#if markdownChips.length > 0 && !editing}

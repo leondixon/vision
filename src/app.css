@@ -581,6 +581,25 @@ summary:focus-visible,
   text-transform: lowercase;
   letter-spacing: 0.02em;
 }
+.md-content .code-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.md-content .code-run-btn {
+  padding: 2px 9px;
+  border-radius: 6px;
+  background: var(--accent-soft, rgba(96, 165, 250, 0.16));
+  color: var(--accent, #60a5fa);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+.md-content .code-run-btn:hover {
+  background: var(--accent, #60a5fa);
+  color: #ffffff;
+}
 .md-content .code-copy-btn {
   padding: 2px 8px;
   border-radius: 6px;

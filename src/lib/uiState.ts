@@ -21,7 +21,15 @@ export const TRANSCRIPT_DETAIL_MODE_STORAGE_KEY = 'clankers.transcriptDetailMode
 const MAX_STORED_DRAFTS = 50;
 const MAX_STORED_DRAWER_STATES = 100;
 
-export type ContextDrawerTab = 'home' | 'linear' | 'slack' | 'diff' | 'swarm' | 'sidechat' | 'docs';
+export type ContextDrawerTab =
+  | 'home'
+  | 'linear'
+  | 'slack'
+  | 'diff'
+  | 'swarm'
+  | 'sidechat'
+  | 'docs'
+  | 'terminal';
 export type SettingsTab = 'general' | 'approvals' | 'agents' | 'providers' | 'integrations' | 'brain';
 export type WorkspaceView = 'chat' | 'team';
 export type SidebarTab = 'chats' | 'team';
@@ -65,7 +73,8 @@ function isContextDrawerTab(value: unknown): value is ContextDrawerTab {
     value === 'diff' ||
     value === 'swarm' ||
     value === 'sidechat' ||
-    value === 'docs'
+    value === 'docs' ||
+    value === 'terminal'
   );
 }
 

@@ -50,7 +50,8 @@
     Users,
     FileText,
     Maximize2,
-    Minimize2
+    Minimize2,
+    Terminal
   } from 'lucide-svelte';
   import { untrack } from 'svelte';
   import { api } from '../api';
@@ -59,8 +60,10 @@
   import { store } from '../stores/app.svelte';
   import { swarmStore } from '../stores/swarm.svelte';
   import { teamStore } from '../stores/team.svelte';
+  import { terminalStore } from '../stores/terminal.svelte';
   import ChangesPanel from './ChangesPanel.svelte';
   import MarkdownDocViewer from './MarkdownDocViewer.svelte';
+  import TerminalPanel from './TerminalPanel.svelte';
   import {
     DRAWER_DEFAULT_WIDTH,
     DRAWER_MAX_WIDTH,
@@ -71,9 +74,10 @@
   import SwarmPanel from './swarm/SwarmPanel.svelte';
   import type { SlackChannel } from '../types';
 
-  type PanelTab = 'sidechat' | 'docs' | 'linear' | 'slack' | 'diff' | 'swarm';
+  type PanelTab = 'sidechat' | 'terminal' | 'docs' | 'linear' | 'slack' | 'diff' | 'swarm';
   const TABS: { id: PanelTab; label: string }[] = [
     { id: 'sidechat', label: 'Side Chat' },
+    { id: 'terminal', label: 'Terminal' },
     { id: 'docs', label: 'Docs' },
     { id: 'linear', label: 'Linear' },
     { id: 'slack', label: 'Slack' },
@@ -160,6 +164,7 @@
       : (store.activeGitDiff?.files?.length ?? 0)
   );
   const sideChatCount = $derived(store.activeChatSideChats.length);
+  const terminalRunningCount = $derived(terminalStore.runningCountForChat(store.activeChatId));
   const docFileCount = $derived(store.chatMarkdownFiles.length);
   const docOpenCommentCount = $derived(store.totalOpenDocCommentCount);
 
@@ -210,8 +215,8 @@
 
   let docsWidened = false;
   $effect(() => {
-    const onDocs = store.contextDrawerOpen && activeTab === 'docs';
-    if (!onDocs) {
+    const onWideTab = store.contextDrawerOpen && (activeTab === 'docs' || activeTab === 'terminal');
+    if (!onWideTab) {
       docsWidened = false;
       return;
     }
@@ -700,6 +705,8 @@
               <Network size={12} />
             {:else if tab.id === 'sidechat'}
               <MessagesSquare size={12} />
+            {:else if tab.id === 'terminal'}
+              <Terminal size={12} />
             {:else if tab.id === 'docs'}
               <FileText size={12} />
             {:else}
@@ -710,6 +717,14 @@
               <span class="tab-badge">{diffFileCount}</span>
             {:else if tab.id === 'sidechat' && sideChatCount > 0}
               <span class="tab-badge">{sideChatCount}</span>
+            {:else if tab.id === 'terminal' && terminalRunningCount > 0}
+              <span class="tab-live-dot" aria-hidden="true"></span>
+              {#if terminalRunningCount > 1}
+                <span class="tab-badge live">{terminalRunningCount}</span>
+              {/if}
+              <span class="sr-only">
+                ({terminalRunningCount} running {terminalRunningCount === 1 ? 'terminal' : 'terminals'})
+              </span>
             {:else if tab.id === 'docs' && docOpenCommentCount > 0}
               <span class="tab-badge" aria-hidden="true">{docOpenCommentCount}</span>
               <span class="sr-only">
@@ -761,7 +776,7 @@
   <div
     class="drawer-body"
     class:home-body={activeTab === 'home'}
-    class:swarm-body={activeTab === 'swarm' || activeTab === 'sidechat' || activeTab === 'docs'}
+    class:swarm-body={activeTab === 'swarm' || activeTab === 'sidechat' || activeTab === 'docs' || activeTab === 'terminal'}
   >
     {#if activeTab === 'home'}
       <div class="launcher-shell">
@@ -779,6 +794,22 @@
               </span>
               <span class="launcher-label">
                 Side Chat{#if sideChatCount > 0} ({sideChatCount}){/if}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              class="launcher-item"
+              onclick={() => selectTab('terminal')}
+            >
+              <span class="launcher-icon" aria-hidden="true">
+                <Terminal size={16} />
+              </span>
+              <span class="launcher-label">
+                Terminal
+                {#if terminalRunningCount > 0}
+                  <span class="launcher-count">{terminalRunningCount}</span>
+                {/if}
               </span>
             </button>
 
@@ -1281,6 +1312,15 @@
         class="swarm-tab-panel"
       >
         <SideChatPanel />
+      </div>
+    {:else if activeTab === 'terminal'}
+      <div
+        id="ctx-panel-terminal"
+        role="tabpanel"
+        aria-labelledby="ctx-tab-terminal"
+        class="swarm-tab-panel"
+      >
+        <TerminalPanel />
       </div>
     {:else if activeTab === 'docs'}
       <div

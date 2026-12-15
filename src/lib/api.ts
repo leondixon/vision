@@ -35,6 +35,9 @@ import type {
   SkillsResponse,
   SlackChannelsResponse,
   SlackHistoryResponse,
+  CreateTerminalInput,
+  TerminalBufferResponse,
+  TerminalSessionInfo,
   ToolCallRecord,
   UpdateDocCommentInput,
   UpsertAgentRequest
@@ -526,5 +529,32 @@ export const api = {
   listBrowserScreenshots: (chatId?: string) => {
     const suffix = chatId ? `?chat_id=${encodeURIComponent(chatId)}` : '';
     return req<BrowserScreenshot[]>(`/api/integrations/browser/screenshots${suffix}`);
-  }
+  },
+
+  // Interactive PTY Terminals
+  listTerminals: (chatId?: string | null) => {
+    const suffix = chatId ? `?chat_id=${encodeURIComponent(chatId)}` : '';
+    return req<{ sessions: TerminalSessionInfo[] }>(`/api/terminals${suffix}`);
+  },
+  createTerminal: (body: CreateTerminalInput) =>
+    req<TerminalSessionInfo>('/api/terminals', {
+      method: 'POST',
+      body: JSON.stringify(body)
+    }),
+  getTerminalBuffer: (id: string) =>
+    req<TerminalBufferResponse>(`/api/terminals/${encodeURIComponent(id)}/buffer`),
+  writeTerminalInput: (id: string, data: string) =>
+    req<{ ok: boolean }>(`/api/terminals/${encodeURIComponent(id)}/input`, {
+      method: 'POST',
+      body: JSON.stringify({ data })
+    }),
+  resizeTerminal: (id: string, cols: number, rows: number) =>
+    req<{ ok: boolean }>(`/api/terminals/${encodeURIComponent(id)}/resize`, {
+      method: 'POST',
+      body: JSON.stringify({ cols, rows })
+    }),
+  deleteTerminal: (id: string) =>
+    req<{ ok: boolean }>(`/api/terminals/${encodeURIComponent(id)}`, {
+      method: 'DELETE'
+    })
 };

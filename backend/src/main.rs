@@ -15,6 +15,7 @@ mod routes;
 mod skills;
 mod swarm;
 mod team;
+mod terminal;
 mod ws;
 
 use crate::acp_manager::{SessionTokenInfo, SessionTokenStore};

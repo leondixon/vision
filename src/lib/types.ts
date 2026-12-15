@@ -542,7 +542,9 @@ export type ServerWsEvent =
   | {
       type: 'skills:updated';
       payload: { agent_id: string; workspace_dir: string; skills: SkillInfo[] };
-    };
+    }
+  | { type: 'terminal:output'; payload: { id: string; data_b64: string } }
+  | { type: 'terminal:exit'; payload: { id: string; exit_code: number | null } };
 
 export interface PickedFile {
   name: string;
@@ -800,4 +802,29 @@ export interface UpdateDocCommentInput {
   block_index?: number | null;
   line_start?: number | null;
   line_end?: number | null;
+}
+
+export interface TerminalSessionInfo {
+  id: string;
+  chat_id: string | null;
+  cwd: string;
+  command: string | null;
+  status: 'running' | 'exited' | string;
+  exit_code: number | null;
+  created_at: string;
+}
+
+export interface TerminalBufferResponse {
+  id: string;
+  data_b64: string;
+  status: 'running' | 'exited' | string;
+  exit_code: number | null;
+}
+
+export interface CreateTerminalInput {
+  chat_id?: string | null;
+  cwd?: string | null;
+  initial_command?: string | null;
+  cols?: number;
+  rows?: number;
 }

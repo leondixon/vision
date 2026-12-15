@@ -85,6 +85,13 @@ pub enum ServerEvent {
     },
     #[serde(rename = "team:event")]
     Team(crate::team::models::TeamWsEvent),
+    #[serde(rename = "terminal:output")]
+    TerminalOutput { id: String, data_b64: String },
+    #[serde(rename = "terminal:exit")]
+    TerminalExit {
+        id: String,
+        exit_code: Option<i32>,
+    },
 }
 
 impl ServerEvent {
@@ -144,6 +151,10 @@ enum ClientWsMessage {
         text: String,
         channel: Option<String>,
     },
+    #[serde(rename = "terminal:input")]
+    TerminalInput { id: String, data: String },
+    #[serde(rename = "terminal:resize")]
+    TerminalResize { id: String, cols: u16, rows: u16 },
 }
 
 fn default_swarm_author() -> String {
@@ -233,6 +244,12 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                             if let Some(inst) = state.swarms.get(&swarm_id) {
                                 let _ = inst.post_message(&author, channel.as_deref(), &text);
                             }
+                        }
+                        ClientWsMessage::TerminalInput { id, data } => {
+                            let _ = state.terminals.write_input(&id, data.as_bytes()).await;
+                        }
+                        ClientWsMessage::TerminalResize { id, cols, rows } => {
+                            let _ = state.terminals.resize(&id, cols, rows).await;
                         }
                     }
                 }

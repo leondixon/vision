@@ -41,6 +41,16 @@ export class ClankersWsClient {
     return this.send('swarm:post', payload);
   }
 
+  /** Send raw terminal keystrokes/input over the WS (`terminal:input`). */
+  sendTerminalInput(id: string, data: string): boolean {
+    return this.send('terminal:input', { id, data });
+  }
+
+  /** Resize a PTY terminal session over the WS (`terminal:resize`). */
+  sendTerminalResize(id: string, cols: number, rows: number): boolean {
+    return this.send('terminal:resize', { id, cols, rows });
+  }
+
   onStatus(listener: WsStatusListener): () => void {
     this.statusListeners.add(listener);
     listener(this.connected);

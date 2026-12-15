@@ -26,6 +26,7 @@ export interface RenderMarkdownOptions {
 export interface MarkdownClickHandlers {
   /** Resolve `false` or throw to signal a failed copy; the button shows the outcome either way. */
   onCopyCode?: (code: string) => void | boolean | Promise<void | boolean>;
+  onRunCode?: (code: string, buttonEl: HTMLButtonElement) => void;
   onOpenUrl?: (url: string, external: boolean) => void;
   onOpenFile?: (path: string, lineStart?: number, lineEnd?: number) => void;
   onAnchor?: (id: string) => void;
@@ -1058,13 +1059,19 @@ function renderCodeLines(lang: string, rawCode: string): string {
     .join('\n');
 }
 
+const SHELL_CODE_LANGS = new Set(['bash', 'sh', 'zsh', 'shell', 'console', 'terminal']);
+
 function renderCodeBlock(lang: string, rawCode: string): string {
   const langLabel = lang ? escapeHtml(lang) : 'code';
-  const langClass = lang ? ` language-${escapeAttr(lang.toLowerCase())}` : '';
+  const langLower = lang.toLowerCase();
+  const langClass = lang ? ` language-${escapeAttr(langLower)}` : '';
+  const runBtnHtml = SHELL_CODE_LANGS.has(langLower)
+    ? `<button type="button" class="code-run-btn" data-code="${escapeAttr(rawCode)}" aria-label="Run ${langLabel} command in terminal">Run</button>`
+    : '';
   return (
     `<div class="code-block">` +
     `<div class="code-header"><span class="code-lang">${langLabel}</span>` +
-    `<button type="button" class="code-copy-btn" data-code="${escapeAttr(rawCode)}" aria-label="Copy ${langLabel} code">Copy</button></div>` +
+    `<div class="code-header-actions">${runBtnHtml}<button type="button" class="code-copy-btn" data-code="${escapeAttr(rawCode)}" aria-label="Copy ${langLabel} code">Copy</button></div></div>` +
     `<pre tabindex="0" aria-label="${langLabel} code block"><code class="hljs${langClass}">${renderCodeLines(lang, rawCode)}</code></pre>` +
     `</div>`
   );
@@ -1488,6 +1495,13 @@ export function handleMarkdownClickEvent(
     if (Number.isFinite(parsedIdx) && parsedIdx >= 0) {
       handlers.onOpenContextRef?.(parsedIdx);
     }
+    return true;
+  }
+
+  const runBtn = target.closest<HTMLButtonElement>('.code-run-btn');
+  if (runBtn) {
+    e.stopPropagation();
+    handlers.onRunCode?.(runBtn.dataset.code ?? '', runBtn);
     return true;
   }
 

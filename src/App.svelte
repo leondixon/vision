@@ -14,6 +14,7 @@
     Network,
     RefreshCw,
     ScrollText,
+    Terminal,
     WifiOff,
     X
   } from 'lucide-svelte';
@@ -23,6 +24,7 @@
   import ResizeHandle from './lib/components/ResizeHandle.svelte';
   import RobotAvatar from './lib/components/RobotAvatar.svelte';
   import SwarmPanel from './lib/components/swarm/SwarmPanel.svelte';
+  import TerminalPanel from './lib/components/TerminalPanel.svelte';
   import { hasEscapeLayers } from './lib/escapeStack';
   import type { MenuCommand } from './lib/types';
   import {
@@ -36,6 +38,7 @@
   import { store, type Toast } from './lib/stores/app.svelte';
   import { swarmStore, type SwarmAlert } from './lib/stores/swarm.svelte';
   import { teamStore } from './lib/stores/team.svelte';
+  import { terminalStore } from './lib/stores/terminal.svelte';
 
   const SIDEBAR_COLLAPSED_KEY = 'clankers.sidebarCollapsed';
   /** Below this shell width the right drawer floats over the chat instead of squeezing it. */
@@ -143,6 +146,9 @@
   let clankWorkspaceId = $state<string | null>(null);
   let clankAnchorChatId: string | null = null;
   const clankView = $derived(clankWorkspaceId !== null && !teamView);
+  const terminalView = $derived(terminalStore.fullscreen && !teamView && !clankView);
+  const terminalRunningCount = $derived(terminalStore.runningCountForChat(store.activeChatId));
+  const terminalTotalCount = $derived(terminalStore.sessionsForChat(store.activeChatId).length);
   const clankWorkspaceMeta = $derived(
     clankWorkspaceId ? (swarmStore.allSwarms.find((s) => s.id === clankWorkspaceId) ?? null) : null
   );
@@ -181,7 +187,7 @@
   const isWinElectron = isElectron && isWin;
   const diffFileCount = $derived(store.activeGitDiff?.files?.length ?? 0);
   const sideChatCount = $derived(store.activeChatSideChats.length);
-  const chatWorkspaceActive = $derived(!teamView && !clankView);
+  const chatWorkspaceActive = $derived(!teamView && !clankView && !terminalView);
   const showSideChatPill = $derived(
     sideChatCount > 0 || (chatWorkspaceActive && Boolean(store.activeChatId))
   );
@@ -189,7 +195,7 @@
     chatWorkspaceActive && store.contextDrawerOpen && store.contextDrawerTab === 'sidechat'
   );
   const splitOpen = $derived(chatWorkspaceActive && Boolean(store.splitChatId));
-  const drawerOpenInChat = $derived(!teamView && !clankView && store.contextDrawerOpen);
+  const drawerOpenInChat = $derived(!teamView && !clankView && !terminalView && store.contextDrawerOpen);
   const splitLayout = $derived(
     computeSplitLayout(
       shellWidth - (sidebarCollapsed || sidebarOverlay ? SIDEBAR_RAIL_WIDTH : store.sidebarWidth),
@@ -232,13 +238,15 @@
 
   function openDocsPanel() {
     clankWorkspaceId = null;
+    terminalStore.fullscreen = false;
     store.showChatWorkspace();
     store.openContextDrawer('docs');
   }
 
   /** Drawer controls belong to the chat workspace; using them from Team / Clank switches back first. */
-  function openDrawerTab(tab: 'sidechat' | 'diff' | 'swarm') {
+  function openDrawerTab(tab: 'sidechat' | 'diff' | 'swarm' | 'terminal') {
     clankWorkspaceId = null;
+    terminalStore.fullscreen = false;
     store.showChatWorkspace();
     store.contextDrawerTab = tab;
     store.contextDrawerOpen = true;
@@ -246,6 +254,7 @@
 
   async function startSideChat() {
     clankWorkspaceId = null;
+    terminalStore.fullscreen = false;
     store.showChatWorkspace();
     const started = await store.startEmptySideChat();
     if (!started) store.showToast('Open a chat to start a side chat');
@@ -367,6 +376,7 @@
 
   onMount(() => {
     void store.init();
+    void terminalStore.refresh();
     const offAlert = swarmStore.onAlert((alert) => {
       store.showToast(describeAlert(alert), {
         variant: 'error',
@@ -817,6 +827,23 @@
         </button>
       {/if}
 
+      {#if terminalTotalCount > 0}
+        <button
+          type="button"
+          class="titlebar-diff-pill"
+          class:active={(drawerOpenInChat && store.contextDrawerTab === 'terminal') || terminalView}
+          aria-pressed={(drawerOpenInChat && store.contextDrawerTab === 'terminal') || terminalView}
+          aria-label={`Open Terminal (${terminalRunningCount} running)`}
+          title="Open Terminal"
+          onclick={() => openDrawerTab('terminal')}
+        >
+          <Terminal size={13} aria-hidden="true" />
+          <span
+            ><span class="pill-word">Terminal</span>{#if terminalRunningCount > 0}&nbsp;·&nbsp;{terminalRunningCount}{/if}</span
+          >
+        </button>
+      {/if}
+
       {#if diffFileCount > 0}
         <button
           type="button"
@@ -1030,6 +1057,31 @@
           </div>
           <div class="swarm-workspace-expanded">
             <SwarmPanel />
+          </div>
+        </section>
+      {:else if terminalView}
+        <section class="clank-workspace" aria-label="Full screen terminal">
+          <div class="clank-workspace-bar">
+            <button
+              type="button"
+              class="btn btn-ghost clank-bar-btn"
+              onclick={() => (terminalStore.fullscreen = false)}
+            >
+              <ArrowLeft size={14} aria-hidden="true" />
+              Back to chat
+            </button>
+            <span class="clank-workspace-title">Terminal</span>
+            <button
+              type="button"
+              class="btn btn-secondary clank-bar-btn"
+              onclick={() => openDrawerTab('terminal')}
+            >
+              <Minimize2 size={13} aria-hidden="true" />
+              Side panel
+            </button>
+          </div>
+          <div class="swarm-workspace-expanded">
+            <TerminalPanel fullscreen={true} />
           </div>
         </section>
       {:else}
