@@ -1,5 +1,6 @@
 import { defineConfig } from 'vite';
 import { svelte } from '@sveltejs/vite-plugin-svelte';
+import { fileURLToPath } from 'node:url';
 
 export default defineConfig({
   base: './',
@@ -19,6 +20,10 @@ export default defineConfig({
     outDir: 'dist',
     emptyOutDir: true,
     rollupOptions: {
+      input: {
+        main: fileURLToPath(new URL('./index.html', import.meta.url)),
+        'quick-entry': fileURLToPath(new URL('./quick-entry.html', import.meta.url))
+      },
       output: {
         manualChunks(id) {
           if (id.includes('node_modules/highlight.js/')) return 'vendor-hljs';

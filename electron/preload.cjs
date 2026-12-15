@@ -11,7 +11,31 @@ contextBridge.exposeInMainWorld('clankers', {
   uploadPickedFile: (token) => ipcRenderer.invoke('upload-picked-file', token),
   pickDirectory: () => ipcRenderer.invoke('pick-directory'),
   copyText: (text) => ipcRenderer.invoke('copy-text', text),
-  notify: (title, body) => ipcRenderer.invoke('notify', { title, body }),
+  notify: (titleOrOpts, body, chatId) =>
+    ipcRenderer.invoke(
+      'notify',
+      titleOrOpts && typeof titleOrOpts === 'object' ? titleOrOpts : { title: titleOrOpts, body, chatId }
+    ),
+  onNotificationOpenChat: (callback) => {
+    const handler = (_event, payload) => callback(payload);
+    ipcRenderer.on('notification:open-chat', handler);
+    return () => ipcRenderer.removeListener('notification:open-chat', handler);
+  },
+  getQuickEntryConfig: () => ipcRenderer.invoke('quick-entry:get-config'),
+  setQuickEntryConfig: (cfg) => ipcRenderer.invoke('quick-entry:set-config', cfg),
+  toggleQuickEntry: () => ipcRenderer.invoke('quick-entry:toggle'),
+  submitQuickEntry: (payload) => ipcRenderer.invoke('quick-entry:submit', payload),
+  closeQuickEntry: () => ipcRenderer.invoke('quick-entry:close'),
+  onQuickEntrySubmit: (callback) => {
+    const handler = (_event, payload) => callback(payload);
+    ipcRenderer.on('quick-entry:submit', handler);
+    return () => ipcRenderer.removeListener('quick-entry:submit', handler);
+  },
+  onQuickEntryShown: (callback) => {
+    const handler = () => callback();
+    ipcRenderer.on('quick-entry:shown', handler);
+    return () => ipcRenderer.removeListener('quick-entry:shown', handler);
+  },
   getAppVersion: () => ipcRenderer.invoke('get-app-version'),
   getDeviceInfo: () => ipcRenderer.invoke('get-device-info'),
   onNavCommand: (callback) => {

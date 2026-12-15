@@ -1,0 +1,367 @@
+<script lang="ts">
+  import { onMount, tick } from 'svelte';
+
+  type QuickEntryTarget = 'current' | 'new';
+
+  type QuickEntryBridge = {
+    submitQuickEntry: (payload: { text: string; target: QuickEntryTarget }) => Promise<boolean>;
+    closeQuickEntry: () => Promise<boolean>;
+    onQuickEntryShown?: (callback: () => void) => () => void;
+    platform: string;
+  };
+
+  const TARGET_STORAGE_KEY = 'roger.quickEntry.target';
+  const TARGETS: { value: QuickEntryTarget; label: string }[] = [
+    { value: 'current', label: 'Current chat' },
+    { value: 'new', label: 'New chat' }
+  ];
+
+  // window.clankers is typed for the main app in src/lib/types.ts; quick entry needs a different slice of the bridge.
+  const bridge = (window as unknown as { clankers?: Partial<QuickEntryBridge> }).clankers;
+  const isMac = bridge?.platform === 'darwin';
+
+  let text = $state('');
+  let target = $state<QuickEntryTarget>(readStoredTarget());
+  let sending = $state(false);
+  let error = $state('');
+  let textarea: HTMLTextAreaElement | undefined = $state();
+  const targetButtons: HTMLButtonElement[] = [];
+
+  const canSend = $derived(text.trim().length > 0 && !sending);
+
+  function readStoredTarget(): QuickEntryTarget {
+    const stored = localStorage.getItem(TARGET_STORAGE_KEY);
+    return stored === 'new' ? 'new' : 'current';
+  }
+
+  function selectTarget(next: QuickEntryTarget) {
+    target = next;
+    localStorage.setItem(TARGET_STORAGE_KEY, next);
+  }
+
+  async function focusComposer() {
+    await tick();
+    textarea?.focus();
+    textarea?.select();
+  }
+
+  async function close() {
+    error = '';
+    if (!bridge?.closeQuickEntry) return;
+    await bridge.closeQuickEntry();
+  }
+
+  async function submit() {
+    const trimmed = text.trim();
+    if (!trimmed || sending) return;
+    if (!bridge?.submitQuickEntry) {
+      error = 'Quick entry is only available in the Roger desktop app.';
+      return;
+    }
+    sending = true;
+    error = '';
+    try {
+      await bridge.submitQuickEntry({ text: trimmed, target });
+      text = '';
+    } catch (err) {
+      error = err instanceof Error ? err.message : String(err);
+    } finally {
+      sending = false;
+    }
+    if (error) {
+      await tick();
+      textarea?.focus();
+    }
+  }
+
+  function handleComposerKeydown(event: KeyboardEvent) {
+    if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+      event.preventDefault();
+      void submit();
+    }
+  }
+
+  function handleWindowKeydown(event: KeyboardEvent) {
+    if (event.key === 'Escape' && !event.isComposing) {
+      event.preventDefault();
+      void close();
+    }
+  }
+
+  function handleTargetKeydown(event: KeyboardEvent, index: number) {
+    const delta =
+      event.key === 'ArrowRight' || event.key === 'ArrowDown'
+        ? 1
+        : event.key === 'ArrowLeft' || event.key === 'ArrowUp'
+          ? -1
+          : 0;
+    if (delta === 0) return;
+    event.preventDefault();
+    const nextIndex = (index + delta + TARGETS.length) % TARGETS.length;
+    selectTarget(TARGETS[nextIndex].value);
+    targetButtons[nextIndex]?.focus();
+  }
+
+  onMount(() => {
+    void focusComposer();
+    return bridge?.onQuickEntryShown?.(() => {
+      error = '';
+      void focusComposer();
+    });
+  });
+</script>
+
+<svelte:window onkeydown={handleWindowKeydown} />
+
+<main class="shell">
+  <form
+    class="card"
+    aria-label="Roger quick entry"
+    onsubmit={(event) => {
+      event.preventDefault();
+      void submit();
+    }}
+  >
+    <label class="visually-hidden" for="quick-entry-input">Message Roger</label>
+    <textarea
+      id="quick-entry-input"
+      bind:this={textarea}
+      bind:value={text}
+      onkeydown={handleComposerKeydown}
+      placeholder="Ask Roger anything…"
+      rows="2"
+      spellcheck="true"
+      aria-describedby="quick-entry-hint quick-entry-error"
+      disabled={sending}
+    ></textarea>
+
+    <div class="footer">
+      <div class="targets" role="radiogroup" aria-label="Send to">
+        {#each TARGETS as option, index (option.value)}
+          <button
+            type="button"
+            role="radio"
+            class="target"
+            class:selected={target === option.value}
+            aria-checked={target === option.value}
+            tabindex={target === option.value ? 0 : -1}
+            bind:this={targetButtons[index]}
+            onclick={() => selectTarget(option.value)}
+            onkeydown={(event) => handleTargetKeydown(event, index)}
+          >
+            {option.label}
+          </button>
+        {/each}
+      </div>
+
+      <span id="quick-entry-hint" class="hint">
+        <kbd>↵</kbd> send · <kbd>{isMac ? '⇧↵' : 'Shift+↵'}</kbd> newline · <kbd>Esc</kbd> close
+      </span>
+
+      <button type="submit" class="send" disabled={!canSend} aria-label={sending ? 'Sending…' : 'Send message'}>
+        <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" focusable="false">
+          <path d="M8 13V3M3.5 7.5 8 3l4.5 4.5" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" />
+        </svg>
+      </button>
+    </div>
+
+    <p id="quick-entry-error" class="error" role="alert" aria-live="assertive">{error}</p>
+  </form>
+</main>
+
+<style>
+  :global(html),
+  :global(body) {
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    background: transparent;
+    overflow: hidden;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .shell {
+    --qe-surface: rgba(250, 250, 248, 0.97);
+    --qe-hairline: rgba(20, 20, 24, 0.1);
+    --qe-text: #17181c;
+    --qe-muted: #5f636b;
+    --qe-pill-bg: rgba(20, 20, 24, 0.05);
+    --qe-pill-selected: #ffffff;
+    --qe-pill-selected-border: rgba(20, 20, 24, 0.14);
+    --qe-accent: #5e6ad2;
+    --qe-accent-hover: #4f5bc4;
+    --qe-on-accent: #ffffff;
+    --qe-focus: #5e6ad2;
+    --qe-error: #b42318;
+    --qe-shadow: 0 1px 2px rgba(0, 0, 0, 0.06), 0 8px 24px rgba(0, 0, 0, 0.12);
+
+    box-sizing: border-box;
+    height: 100vh;
+    padding: 10px;
+    font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'SF Pro Text', system-ui, sans-serif;
+    color: var(--qe-text);
+  }
+
+  @media (prefers-color-scheme: dark) {
+    .shell {
+      --qe-surface: rgba(24, 25, 30, 0.97);
+      --qe-hairline: rgba(255, 255, 255, 0.1);
+      --qe-text: #eef0f2;
+      --qe-muted: #9aa0a9;
+      --qe-pill-bg: rgba(255, 255, 255, 0.05);
+      --qe-pill-selected: rgba(255, 255, 255, 0.1);
+      --qe-pill-selected-border: rgba(255, 255, 255, 0.14);
+      --qe-focus: #7b84e8;
+      --qe-error: #ff8a80;
+      --qe-shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 8px 24px rgba(0, 0, 0, 0.45);
+    }
+  }
+
+  .card {
+    box-sizing: border-box;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 14px 14px 10px;
+    background: var(--qe-surface);
+    border: 1px solid var(--qe-hairline);
+    border-radius: 18px;
+    box-shadow: var(--qe-shadow);
+    -webkit-app-region: drag;
+    position: relative;
+  }
+
+  textarea,
+  button {
+    -webkit-app-region: no-drag;
+  }
+
+  textarea {
+    flex: 1;
+    min-height: 0;
+    resize: none;
+    border: none;
+    outline: none;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    font-size: 15px;
+    line-height: 1.45;
+    padding: 0 2px;
+  }
+
+  textarea::placeholder {
+    color: var(--qe-muted);
+  }
+
+  .footer {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .targets {
+    display: inline-flex;
+    padding: 2px;
+    gap: 2px;
+    border-radius: 999px;
+    background: var(--qe-pill-bg);
+  }
+
+  .target {
+    border: 1px solid transparent;
+    border-radius: 999px;
+    background: transparent;
+    color: var(--qe-muted);
+    font: inherit;
+    font-size: 12px;
+    font-weight: 500;
+    padding: 3px 10px;
+    cursor: pointer;
+  }
+
+  .target.selected {
+    background: var(--qe-pill-selected);
+    border-color: var(--qe-pill-selected-border);
+    color: var(--qe-text);
+  }
+
+  .hint {
+    flex: 1;
+    min-width: 0;
+    text-align: right;
+    font-size: 11px;
+    color: var(--qe-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  kbd {
+    font: inherit;
+  }
+
+  .send {
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 28px;
+    border: none;
+    border-radius: 999px;
+    background: var(--qe-accent);
+    color: var(--qe-on-accent);
+    cursor: pointer;
+    transition: background-color 120ms ease, opacity 120ms ease;
+  }
+
+  .send:hover:not(:disabled) {
+    background: var(--qe-accent-hover);
+  }
+
+  .send:disabled {
+    opacity: 0.4;
+    cursor: default;
+  }
+
+  .target:focus-visible,
+  .send:focus-visible {
+    outline: 2px solid var(--qe-focus);
+    outline-offset: 2px;
+  }
+
+  .error {
+    position: absolute;
+    left: 16px;
+    right: 16px;
+    bottom: 42px;
+    margin: 0;
+    font-size: 11px;
+    color: var(--qe-error);
+    pointer-events: none;
+  }
+
+  .error:empty {
+    display: none;
+  }
+
+  .visually-hidden {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+    border: 0;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .send {
+      transition: none;
+    }
+  }
+</style>

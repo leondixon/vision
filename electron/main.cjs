@@ -1,4 +1,17 @@
-const { app, BrowserWindow, ipcMain, dialog, clipboard, shell, Notification, Menu, screen, nativeImage, nativeTheme } = require('electron');
+const {
+  app,
+  BrowserWindow,
+  ipcMain,
+  dialog,
+  clipboard,
+  shell,
+  Notification,
+  Menu,
+  screen,
+  nativeImage,
+  nativeTheme,
+  globalShortcut
+} = require('electron');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
@@ -60,6 +73,8 @@ if (!gotSingleInstanceLock) {
 }
 
 let backendProc = null;
+let mainWindow = null;
+let quickEntryWindow = null;
 let backendRestartCount = 0;
 let isQuitting = false;
 let isShuttingDownBackend = false;
@@ -235,8 +250,19 @@ function saveWindowState(win, sync = false) {
   }
 }
 
+function getAppWindows() {
+  return BrowserWindow.getAllWindows().filter((w) => !w.isDestroyed() && w !== quickEntryWindow);
+}
+
+function getMainWindow() {
+  if (mainWindow && !mainWindow.isDestroyed()) return mainWindow;
+  mainWindow = getAppWindows()[0] || null;
+  return mainWindow;
+}
+
 function sendMenuCommand(cmd) {
-  const win = BrowserWindow.getFocusedWindow() || BrowserWindow.getAllWindows()[0];
+  const focused = BrowserWindow.getFocusedWindow();
+  const win = focused && focused !== quickEntryWindow ? focused : getMainWindow();
   if (win && !win.isDestroyed()) {
     if (win.isMinimized()) win.restore();
     if (!win.isFocused()) win.focus();
@@ -449,7 +475,7 @@ function isAllowedNavigationUrl(rawUrl) {
 function createWindow(target = null) {
   const botId = typeof target === 'string' ? target : target?.botId || null;
   const threadId = typeof target === 'object' && target ? target.threadId || null : null;
-  const existingCount = BrowserWindow.getAllWindows().length;
+  const existingCount = getAppWindows().length;
   const saved = loadWindowState();
   const offset = existingCount > 0 ? Math.min(existingCount * 24, 120) : 0;
 
@@ -492,6 +518,16 @@ function createWindow(target = null) {
   if (saved.isMaximized && existingCount === 0) {
     win.maximize();
   }
+
+  if (!mainWindow || mainWindow.isDestroyed()) mainWindow = win;
+  win.on('focus', () => {
+    mainWindow = win;
+  });
+  win.on('closed', () => {
+    if (mainWindow === win) mainWindow = getAppWindows()[0] || null;
+    // A hidden quick-entry window would otherwise keep the app alive after the last real window closes.
+    if (process.platform !== 'darwin' && getAppWindows().length === 0) destroyQuickEntryWindow();
+  });
 
   let saveTimer = null;
   const scheduleSave = () => {
@@ -778,15 +814,291 @@ ipcMain.handle('copy-image-from-url', async (_event, url) => {
   }
 });
 
-ipcMain.handle('notify', (_event, { title, body }) => {
-  if (Notification.isSupported()) {
-    new Notification({
-      title: String(title || APP_NAME),
-      body: String(body || '')
-    }).show();
-    return true;
+function sendWhenLoaded(win, channel, payload) {
+  if (win.webContents.isLoading()) {
+    win.webContents.once('did-finish-load', () => {
+      if (!win.isDestroyed()) win.webContents.send(channel, payload);
+    });
+    return;
   }
-  return false;
+  win.webContents.send(channel, payload);
+}
+
+function focusMainWindow() {
+  const existing = getMainWindow();
+  const win = existing || createWindow();
+  if (win.isMinimized()) win.restore();
+  if (!win.isVisible()) win.show();
+  win.focus();
+  if (process.platform === 'darwin') app.focus({ steal: true });
+  return win;
+}
+
+function isMainWindowFocused() {
+  const win = getMainWindow();
+  return Boolean(win && win.isVisible() && win.isFocused());
+}
+
+// Electron drops click handlers if the Notification object is garbage-collected while still on screen.
+const activeNotifications = new Set();
+
+ipcMain.handle('notify', (_event, opts) => {
+  const { title, body, chatId } = opts && typeof opts === 'object' ? opts : {};
+  if (!Notification.isSupported()) return { shown: false, reason: 'unsupported' };
+  if (isMainWindowFocused()) return { shown: false, reason: 'focused' };
+
+  const targetChatId = typeof chatId === 'string' && chatId.trim() ? chatId.trim() : null;
+  const notification = new Notification({
+    title: String(title || APP_NAME),
+    body: String(body || '')
+  });
+  activeNotifications.add(notification);
+  const release = () => activeNotifications.delete(notification);
+  notification.on('close', release);
+  notification.on('failed', release);
+  notification.on('click', () => {
+    release();
+    const win = focusMainWindow();
+    if (targetChatId) sendWhenLoaded(win, 'notification:open-chat', { chatId: targetChatId });
+  });
+  notification.show();
+  return { shown: true };
+});
+
+const QUICK_ENTRY_WIDTH = 580;
+const QUICK_ENTRY_HEIGHT = 150;
+const QUICK_ENTRY_MAX_TEXT = 100_000;
+const QUICK_ENTRY_DEFAULT_SHORTCUT = 'CommandOrControl+Shift+Space';
+const QUICK_ENTRY_TARGETS = new Set(['current', 'new']);
+
+let quickEntryConfig = null;
+let registeredQuickEntryShortcut = null;
+let quickEntryShortcutError = null;
+let quickEntryReturnFocus = false;
+
+function getQuickEntryConfigPath() {
+  return path.join(app.getPath('userData'), 'quick-entry-config.json');
+}
+
+function defaultQuickEntryConfig() {
+  return { enabled: process.platform === 'darwin', shortcut: QUICK_ENTRY_DEFAULT_SHORTCUT };
+}
+
+function normalizeShortcut(value) {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 100) return null;
+  return trimmed;
+}
+
+function loadQuickEntryConfig() {
+  const defaults = defaultQuickEntryConfig();
+  let raw;
+  try {
+    raw = fs.readFileSync(getQuickEntryConfigPath(), 'utf8');
+  } catch {
+    return defaults;
+  }
+  try {
+    const parsed = JSON.parse(raw);
+    return {
+      enabled: typeof parsed?.enabled === 'boolean' ? parsed.enabled : defaults.enabled,
+      shortcut: normalizeShortcut(parsed?.shortcut) || defaults.shortcut
+    };
+  } catch (err) {
+    console.warn('[quick-entry] ignoring malformed quick-entry-config.json:', err);
+    return defaults;
+  }
+}
+
+function saveQuickEntryConfig(cfg) {
+  const filePath = getQuickEntryConfigPath();
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, JSON.stringify(cfg, null, 2), 'utf8');
+}
+
+function getQuickEntryStatus() {
+  const cfg = quickEntryConfig || loadQuickEntryConfig();
+  return {
+    enabled: cfg.enabled,
+    shortcut: cfg.shortcut,
+    registered: registeredQuickEntryShortcut !== null,
+    error: quickEntryShortcutError,
+    platform: process.platform
+  };
+}
+
+function unregisterQuickEntryShortcut() {
+  if (!registeredQuickEntryShortcut) return;
+  globalShortcut.unregister(registeredQuickEntryShortcut);
+  registeredQuickEntryShortcut = null;
+}
+
+function applyQuickEntryShortcut() {
+  unregisterQuickEntryShortcut();
+  quickEntryShortcutError = null;
+  const cfg = quickEntryConfig;
+  if (!cfg || !cfg.enabled) return;
+  let ok = false;
+  try {
+    ok = globalShortcut.register(cfg.shortcut, toggleQuickEntry);
+  } catch (err) {
+    // register() throws on malformed accelerators; surface it instead of crashing startup.
+    quickEntryShortcutError = `Invalid shortcut "${cfg.shortcut}": ${err instanceof Error ? err.message : String(err)}`;
+    console.warn(`[quick-entry] ${quickEntryShortcutError}`);
+    return;
+  }
+  if (!ok) {
+    // Another app holds the shortcut, or the platform (e.g. Wayland) refuses global hotkeys.
+    quickEntryShortcutError = `Shortcut "${cfg.shortcut}" is unavailable (in use by another app or unsupported on this system).`;
+    console.warn(`[quick-entry] ${quickEntryShortcutError}`);
+    return;
+  }
+  registeredQuickEntryShortcut = cfg.shortcut;
+}
+
+function positionQuickEntryWindow(win) {
+  const display = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
+  const wa = display.workArea;
+  const x = Math.round(wa.x + (wa.width - QUICK_ENTRY_WIDTH) / 2);
+  // Upper third, Spotlight-style, so it does not cover the middle of whatever the user is doing.
+  const y = Math.round(wa.y + wa.height * 0.28 - QUICK_ENTRY_HEIGHT / 2);
+  win.setBounds({ x, y, width: QUICK_ENTRY_WIDTH, height: QUICK_ENTRY_HEIGHT });
+}
+
+function createQuickEntryWindow() {
+  const isMac = process.platform === 'darwin';
+  const win = new BrowserWindow({
+    width: QUICK_ENTRY_WIDTH,
+    height: QUICK_ENTRY_HEIGHT,
+    show: false,
+    frame: false,
+    resizable: false,
+    movable: true,
+    minimizable: false,
+    maximizable: false,
+    fullscreenable: false,
+    skipTaskbar: true,
+    alwaysOnTop: true,
+    transparent: true,
+    hasShadow: false,
+    backgroundColor: '#00000000',
+    title: `${APP_NAME} Quick Entry`,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true
+    }
+  });
+  win.setAlwaysOnTop(true, 'floating');
+  if (isMac) win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+
+  // Focus has already moved elsewhere on blur, so just get out of the way without re-hiding the app.
+  win.on('blur', () => hideQuickEntry({ restoreFocus: false }));
+  win.on('closed', () => {
+    if (quickEntryWindow === win) quickEntryWindow = null;
+  });
+
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    if (isAllowedExternalUrl(url)) shell.openExternal(url);
+    return { action: 'deny' };
+  });
+  win.webContents.on('will-navigate', (event, url) => {
+    if (!isAllowedNavigationUrl(url)) event.preventDefault();
+  });
+
+  if (IS_DEV) {
+    win.loadURL(`${DEV_SERVER_ORIGIN}/quick-entry.html`);
+  } else {
+    win.loadFile(path.join(__dirname, '..', 'dist', 'quick-entry.html'));
+  }
+  return win;
+}
+
+function destroyQuickEntryWindow() {
+  if (quickEntryWindow && !quickEntryWindow.isDestroyed()) quickEntryWindow.destroy();
+  quickEntryWindow = null;
+}
+
+function showQuickEntry() {
+  if (!quickEntryWindow || quickEntryWindow.isDestroyed()) quickEntryWindow = createQuickEntryWindow();
+  const win = quickEntryWindow;
+  const focused = BrowserWindow.getFocusedWindow();
+  quickEntryReturnFocus = Boolean(focused && focused !== win);
+  positionQuickEntryWindow(win);
+  const reveal = () => {
+    if (win.isDestroyed()) return;
+    win.show();
+    win.focus();
+    if (process.platform === 'darwin') app.focus({ steal: true });
+    win.webContents.send('quick-entry:shown');
+  };
+  if (win.webContents.isLoading()) win.webContents.once('did-finish-load', reveal);
+  else reveal();
+}
+
+function hideQuickEntry({ restoreFocus }) {
+  const win = quickEntryWindow;
+  if (!win || win.isDestroyed() || !win.isVisible()) return;
+  win.hide();
+  // On macOS, hand focus back to whichever app was frontmost before the shortcut, unless Roger itself was.
+  if (restoreFocus && process.platform === 'darwin' && !quickEntryReturnFocus) app.hide();
+}
+
+function toggleQuickEntry() {
+  if (quickEntryWindow && !quickEntryWindow.isDestroyed() && quickEntryWindow.isVisible()) {
+    hideQuickEntry({ restoreFocus: true });
+    return;
+  }
+  showQuickEntry();
+}
+
+ipcMain.handle('quick-entry:get-config', () => getQuickEntryStatus());
+
+ipcMain.handle('quick-entry:set-config', (_event, cfg) => {
+  if (!cfg || typeof cfg !== 'object') throw new Error('quick-entry:set-config expects an object');
+  const current = quickEntryConfig || loadQuickEntryConfig();
+  const next = { ...current };
+  if ('enabled' in cfg) {
+    if (typeof cfg.enabled !== 'boolean') throw new Error('quick-entry config "enabled" must be a boolean');
+    next.enabled = cfg.enabled;
+  }
+  if ('shortcut' in cfg) {
+    const shortcut = normalizeShortcut(cfg.shortcut);
+    if (!shortcut) throw new Error('quick-entry config "shortcut" must be a non-empty accelerator string');
+    next.shortcut = shortcut;
+  }
+  saveQuickEntryConfig(next);
+  quickEntryConfig = next;
+  if (app.isReady()) applyQuickEntryShortcut();
+  return getQuickEntryStatus();
+});
+
+ipcMain.handle('quick-entry:toggle', () => {
+  toggleQuickEntry();
+  return true;
+});
+
+ipcMain.handle('quick-entry:close', () => {
+  hideQuickEntry({ restoreFocus: true });
+  return true;
+});
+
+ipcMain.handle('quick-entry:submit', (event, payload) => {
+  if (!quickEntryWindow || event.sender !== quickEntryWindow.webContents) {
+    throw new Error('quick-entry:submit is only accepted from the quick-entry window');
+  }
+  const text = typeof payload?.text === 'string' ? payload.text.trim() : '';
+  const target = payload?.target;
+  if (!text) throw new Error('quick-entry:submit requires non-empty text');
+  if (text.length > QUICK_ENTRY_MAX_TEXT) throw new Error(`quick-entry:submit text exceeds ${QUICK_ENTRY_MAX_TEXT} characters`);
+  if (!QUICK_ENTRY_TARGETS.has(target)) throw new Error('quick-entry:submit target must be "current" or "new"');
+
+  hideQuickEntry({ restoreFocus: false });
+  const win = focusMainWindow();
+  sendWhenLoaded(win, 'quick-entry:submit', { text, target });
+  return true;
 });
 
 const MIME_BY_EXT = {
@@ -988,7 +1300,7 @@ ipcMain.handle('get-device-info', () => ({
 
 if (gotSingleInstanceLock) {
   app.on('second-instance', () => {
-    const windows = BrowserWindow.getAllWindows();
+    const windows = getAppWindows();
     if (windows.length > 0) {
       const win = windows[0];
       if (win.isMinimized()) win.restore();
@@ -1024,8 +1336,7 @@ if (gotSingleInstanceLock) {
     nativeTheme.on('updated', () => {
       const dark = nativeTheme.shouldUseDarkColors;
       const nextBg = dark ? '#08090a' : '#f4f5f7';
-      for (const win of BrowserWindow.getAllWindows()) {
-        if (win.isDestroyed()) continue;
+      for (const win of getAppWindows()) {
         win.setBackgroundColor(nextBg);
         if (process.platform === 'win32' && typeof win.setTitleBarOverlay === 'function') {
           win.setTitleBarOverlay({
@@ -1036,6 +1347,8 @@ if (gotSingleInstanceLock) {
         }
       }
     });
+    quickEntryConfig = loadQuickEntryConfig();
+    applyQuickEntryShortcut();
     try {
       await ensureBackend();
       createWindow();
@@ -1047,7 +1360,7 @@ if (gotSingleInstanceLock) {
     }
 
     app.on('activate', () => {
-      if (BrowserWindow.getAllWindows().length === 0) createWindow();
+      if (getAppWindows().length === 0) createWindow();
     });
   });
 }
@@ -1094,6 +1407,10 @@ app.on('before-quit', (event) => {
   } catch {
     finishQuit();
   }
+});
+
+app.on('will-quit', () => {
+  globalShortcut.unregisterAll();
 });
 
 app.on('window-all-closed', () => {
