@@ -260,7 +260,7 @@
         info.id,
         info.backend,
         info.effort ?? undefined,
-        'Switched from Clankers UI'
+        'Switched from Roger UI'
       );
       if (ok) {
         switchOpenFor = null;

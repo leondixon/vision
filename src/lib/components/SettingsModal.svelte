@@ -886,7 +886,7 @@
     {:else if activeTab === 'integrations'}
       <div id="settings-panel-integrations" role="tabpanel" aria-labelledby="settings-tab-integrations" class="tab-content">
         <div class="provider-toolbar">
-          <span class="hint">External tools available to agents via the Clankers CLI &amp; approval gate.</span>
+          <span class="hint">External tools available to agents via the Roger CLI &amp; approval gate.</span>
           <button
             type="button"
             class="btn btn-secondary"
@@ -904,7 +904,7 @@
             <strong>API Credentials</strong>
           </div>
           <p class="provider-detail">
-            Stored locally in Clankers settings and never exposed to agent subprocesses. Environment variables
+            Stored locally in Roger settings and never exposed to agent subprocesses. Environment variables
             <code>LINEAR_API_KEY</code> and <code>SLACK_BOT_TOKEN</code> are also supported as fallbacks.
           </p>
 
@@ -1179,7 +1179,7 @@
         </form>
 
         <p class="provider-detail brain-note">
-          New to the Team VM? See <code>docs/team-vm-setup.md</code> to run the Clankers backend on an
+          New to the Team VM? See <code>docs/team-vm-setup.md</code> to run the Roger backend on an
           always-on VM and reach it privately over Tailscale (or HTTPS behind an auth token).
         </p>
       </div>

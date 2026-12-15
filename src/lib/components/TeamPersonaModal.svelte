@@ -592,7 +592,7 @@
               />
             </div>
             <span id="persona-workspace-hint" class="field-hint">
-              INSTRUCTIONS.md, MEMORY.md and automations live here. Managed by Clankers.
+              INSTRUCTIONS.md, MEMORY.md and automations live here. Managed by Roger.
             </span>
           </div>
         {/if}

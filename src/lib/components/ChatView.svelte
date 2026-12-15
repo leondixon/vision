@@ -42,6 +42,7 @@
   import type { BrowserScreenshot } from '../types';
 
   let workspaceEl = $state<HTMLElement | null>(null);
+  let emblemFailed = $state(false);
   let chatColumnEl = $state<HTMLDivElement | null>(null);
   let scrollEl = $state<HTMLDivElement | null>(null);
   let messagesInnerEl = $state<HTMLDivElement | null>(null);
@@ -455,6 +456,18 @@
     {:else if !chat}
       <div class="empty-shell">
         <div class="empty-inner">
+          {#if !emblemFailed}
+            <img
+              class="empty-emblem"
+              src="./icon.png"
+              alt=""
+              aria-hidden="true"
+              width="52"
+              height="52"
+              draggable="false"
+              onerror={() => (emblemFailed = true)}
+            />
+          {/if}
           <h1 class="empty-title">What would you like to work on?</h1>
           {#if activeProject}
             <div class="empty-repo-badge">
@@ -815,6 +828,20 @@
     display: flex;
     flex-direction: column;
     gap: 16px;
+  }
+
+  .empty-emblem {
+    align-self: center;
+    width: 52px;
+    height: 52px;
+    border-radius: 14px;
+    object-fit: cover;
+    margin-bottom: -2px;
+    box-shadow:
+      0 0 0 1px color-mix(in srgb, #d99b52 35%, transparent),
+      0 0 18px -4px color-mix(in srgb, #d99b52 45%, transparent),
+      0 6px 16px -8px rgba(0, 0, 0, 0.5);
+    user-select: none;
   }
 
   .empty-title {

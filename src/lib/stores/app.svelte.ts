@@ -930,7 +930,7 @@ class AppStore {
         // Team Brain is optional: never block or fail init if it's unreachable.
         void teamStore.init().catch(() => {});
       } catch (e: any) {
-        this.initError = e?.message || 'Failed to connect to Clankers backend';
+        this.initError = e?.message || 'Failed to connect to Roger backend';
         this.ready = true;
       }
     })();

@@ -49,6 +49,7 @@
 
   const teamView = $derived(store.workspaceView === 'team');
   const breadcrumbChat = $derived(teamView ? null : store.activeChat);
+  let brandIconFailed = $state(false);
   const teamCrumbPersona = $derived(
     teamStore.selectedPersona === 'all' ? undefined : teamStore.getPersona(teamStore.selectedPersona)
   );
@@ -198,7 +199,21 @@
     class:mac-inset={isMacElectron}
     aria-label="Application title bar"
   >
-    <span class="app-titlebar-brand">Clankers</span>
+    <span class="app-titlebar-brand-wrap">
+      {#if !brandIconFailed}
+        <img
+          class="app-titlebar-icon"
+          src="./icon.png"
+          alt=""
+          aria-hidden="true"
+          width="20"
+          height="20"
+          draggable="false"
+          onerror={() => (brandIconFailed = true)}
+        />
+      {/if}
+      <span class="app-titlebar-brand">Roger</span>
+    </span>
 
     {#if teamView}
       <nav class="titlebar-breadcrumb" aria-label="Current view">
@@ -496,6 +511,20 @@
 
   .app-titlebar.mac-inset {
     padding-left: 88px;
+  }
+
+  .app-titlebar-brand-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+  }
+
+  .app-titlebar-icon {
+    width: 20px;
+    height: 20px;
+    border-radius: 5px;
+    object-fit: cover;
+    box-shadow: 0 0 0 1px var(--border-subtle);
   }
 
   .app-titlebar-brand {

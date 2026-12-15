@@ -216,7 +216,7 @@
         onkeydown={handleConfirmKeydown}
       >
         <p id="proj-remove-consequence" class="confirm-text" role="alert">
-          Removes “{editing.name}” from Clankers. Files on disk are not touched.
+          Removes “{editing.name}” from Roger. Files on disk are not touched.
         </p>
         <div class="footer-right">
           <button

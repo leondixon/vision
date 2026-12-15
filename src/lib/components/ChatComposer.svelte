@@ -885,7 +885,7 @@
                 {#if skill.source === 'project'}
                   <span class="slash-item-badge">project</span>
                 {:else if skill.source === 'builtin'}
-                  <span class="slash-item-badge">clankers</span>
+                  <span class="slash-item-badge">roger</span>
                 {/if}
               </div>
               {#if skill.description}

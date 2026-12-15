@@ -452,7 +452,7 @@ function summarizeShellSegment(segment: string): string | null {
   }
 
   if (/^clankers\b/.test(primary)) {
-    return 'Running Clankers CLI';
+    return 'Running Roger CLI';
   }
 
   return null;
