@@ -364,6 +364,10 @@
     );
   }
 
+  function openGuide() {
+    void store.openChangeGuide(targetChatId);
+  }
+
   function openSideChat() {
     void store.startEmptySideChat(targetChatId || undefined);
   }
@@ -817,11 +821,18 @@
       {:else if displayContent.trim()}
         {#if isUser}
           {#if parsedQaAnswers}
-            <div class="user-bubble qa-bubble selectable" role="list" aria-label="Submitted answers">
+            <div
+              class="user-bubble qa-bubble selectable"
+              class:single={parsedQaAnswers.length === 1}
+              role="list"
+              aria-label="Submitted answers"
+            >
               {#each parsedQaAnswers as item (item.index)}
                 <div class="qa-item" role="listitem">
                   <div class="qa-question">
-                    <span class="qa-num" aria-hidden="true">{item.index}</span>
+                    {#if parsedQaAnswers.length > 1}
+                      <span class="qa-num" aria-hidden="true">{item.index}</span>
+                    {/if}
                     <span class="qa-question-text">{item.question}</span>
                   </div>
                   <div class="qa-answer">
@@ -886,14 +897,24 @@
                 {#if editedTotals.removed !== null}<span class="stat-del">−{editedTotals.removed}</span>{/if}
               </span>
             {/if}
-            <button
-              type="button"
-              class="turn-files-review"
-              aria-label={`Review ${filesChangedLabel} in this turn`}
-              onclick={reviewTurn}
-            >
-              Review
-            </button>
+            <div class="turn-files-actions">
+              <button
+                type="button"
+                class="turn-files-review"
+                aria-label={`Open change guide for ${filesChangedLabel}`}
+                onclick={openGuide}
+              >
+                Guide
+              </button>
+              <button
+                type="button"
+                class="turn-files-review"
+                aria-label={`Review ${filesChangedLabel} in this turn`}
+                onclick={reviewTurn}
+              >
+                Review
+              </button>
+            </div>
           </div>
           <ul class="turn-files-list">
             {#each editedFiles.slice(0, FILES_CARD_LIMIT) as file (file.path)}
@@ -1347,6 +1368,10 @@
     font-weight: 500;
     line-height: 1.45;
     color: var(--text-strong);
+  }
+
+  .user-bubble.qa-bubble.single .qa-answer {
+    padding-left: 0;
   }
 
   .qa-answer :global(.qa-check) {
@@ -2013,8 +2038,14 @@
     color: var(--danger);
   }
 
-  .turn-files-review {
+  .turn-files-actions {
     margin-left: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .turn-files-review {
     min-height: 24px;
     padding: 2px 10px;
     border-radius: 6px;

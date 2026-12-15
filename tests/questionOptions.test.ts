@@ -199,23 +199,40 @@ describe('extractQuestionOptions', () => {
     const trailingRes = extractQuestionOptionsWithRemainder(trailing);
     expect(trailingRes.questions).toHaveLength(1);
     expect(trailingRes.remainingMarkdown).toBe('');
+
+    const indexedBullets = [
+      '- [1] (Recommended) Thick colored left accent border on rounded cards',
+      '- [2] Colored / tinted full borders on cards',
+      '',
+      'Which border style did you mean?'
+    ].join('\n');
+
+    const indexedRes = extractQuestionOptionsWithRemainder(indexedBullets);
+    expect(indexedRes.questions).toHaveLength(1);
+    expect(indexedRes.questions[0].question).toBe('Which border style did you mean?');
+    expect(indexedRes.questions[0].options).toHaveLength(2);
+    expect(indexedRes.remainingMarkdown).toBe('');
   });
 });
 
 describe('formatQuestionAnswers', () => {
-  test('formats single-question preset and custom Other replies directly', () => {
+  test('formats single-question preset and custom Other replies as structured Q&A for the chat', () => {
     const qs = extractQuestionOptions('Pick a mode:\n1. Fast\n2. Thorough');
-    expect(
-      formatQuestionAnswers(qs, {
-        [qs[0].id]: { kind: 'preset', optionIndex: 0, text: 'Fast' }
-      })
-    ).toBe('Fast');
+    const presetReply = formatQuestionAnswers(qs, {
+      [qs[0].id]: { kind: 'preset', optionIndex: 0, text: 'Fast' }
+    });
+    expect(presetReply).toBe('1. Pick a mode\n   Fast');
+    expect(parseFormattedQuestionAnswers(presetReply)).toEqual([
+      { index: 1, question: 'Pick a mode', answer: 'Fast' }
+    ]);
 
-    expect(
-      formatQuestionAnswers(qs, {
-        [qs[0].id]: { kind: 'other', text: 'Balanced mode please' }
-      })
-    ).toBe('Balanced mode please');
+    const otherReply = formatQuestionAnswers(qs, {
+      [qs[0].id]: { kind: 'other', text: 'Balanced mode please' }
+    });
+    expect(otherReply).toBe('1. Pick a mode\n   Balanced mode please');
+    expect(parseFormattedQuestionAnswers(otherReply)).toEqual([
+      { index: 1, question: 'Pick a mode', answer: 'Balanced mode please' }
+    ]);
   });
 
   test('formats multi-question answers and omits skipped questions', () => {
@@ -264,7 +281,7 @@ describe('formatQuestionAnswers', () => {
       formatQuestionAnswers(qs, {
         [qs[0].id]: { kind: 'preset', optionIndex: 0, text: '(Recommended) Fast' }
       })
-    ).toBe('Fast');
+    ).toBe('1. Pick a mode\n   Fast');
   });
 });
 

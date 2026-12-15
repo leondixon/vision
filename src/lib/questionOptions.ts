@@ -292,8 +292,11 @@ export function extractQuestionOptionsWithRemainder(markdown: string): QuestionE
           questionTitle = normalizeQuestionTitle(lastNonEmptyLine);
           removeStart = lastNonEmptyLineIdx;
           removeEnd = j;
-        } else if (listKind !== 'bullet') {
-          // Check if a trailing question line immediately follows this ordered/lettered/bracketed list
+        } else if (
+          listKind !== 'bullet' ||
+          rawOptions.every((r) => OPTION_INDEX_PREFIX_RE.test(r.trim()))
+        ) {
+          // Check if a trailing question line immediately follows this ordered/lettered/bracketed/indexed list
           let afterIdx = j;
           while (afterIdx < lines.length && !lines[afterIdx].trim()) afterIdx += 1;
           if (
@@ -372,10 +375,6 @@ export function formatQuestionAnswers(
     .filter(({ a }) => a && a.text.trim().length > 0);
 
   if (answered.length === 0) return '';
-
-  if (questions.length === 1) {
-    return cleanAnswerText(answered[0].a.text);
-  }
 
   return answered
     .map(({ q, a }, idx) => `${idx + 1}. ${q.question}\n   ${cleanAnswerText(a.text)}`)

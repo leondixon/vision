@@ -296,6 +296,7 @@ class AppStore {
   generatingChangeGuide = $state(false);
   changeGuideScope = $state<ChangeGuideScope>('auto');
   changesView = $state<ChangesView>('guide');
+  changesViewRequestedChatId = $state<string | null>(null);
   guideDisplayOptions = $state<GuideDisplayOptions>(
     loadDisplayOptions(typeof localStorage !== 'undefined' ? localStorage : null)
   );
@@ -4059,6 +4060,21 @@ class AppStore {
     this.contextDrawerTab = 'diff';
     this.contextDrawerOpen = true;
     this.persistUiState();
+  }
+
+  async openChangeGuide(chatId: string) {
+    if (chatId !== this.activeChatId) {
+      await this.selectChat(chatId);
+      if (this.activeChatId !== chatId) return;
+    }
+    this.diffTurnFilter = null;
+    this.diffFocusPath = null;
+    this.changesView = 'guide';
+    this.changesViewRequestedChatId = chatId;
+    this.contextDrawerTab = 'diff';
+    this.contextDrawerOpen = true;
+    this.persistUiState();
+    void this.refreshActiveGuide();
   }
 
   clearDiffTurnFilter() {

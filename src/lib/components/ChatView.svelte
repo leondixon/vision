@@ -46,7 +46,10 @@
   import { swarmStore } from '../stores/swarm.svelte';
   import { sortChatClanksForFeed } from '../clankCard';
   import { deriveChatSessionStatus } from '../chatStatus';
-  import { extractQuestionOptionsWithRemainder } from '../questionOptions';
+  import {
+    extractQuestionOptionsWithRemainder,
+    type QuestionExtractionResult
+  } from '../questionOptions';
   import { computeSelectionPopoverPosition } from '../sideChat';
   import {
     createStickToBottomController,
@@ -87,6 +90,7 @@
   let completionAnnouncement = $state('');
   let showEarlierClanks = $state(false);
   let dismissedOptionMsgIds = $state<Record<string, boolean>>({});
+  let submittedOptionMsgIds = $state<Record<string, boolean>>({});
   let pendingAnnouncement = $state('');
   const announcedPendingIds = new Set<string>();
 
@@ -237,28 +241,56 @@
     }
   }
 
+  const questionOptionsById = $derived.by(() => {
+    const map = new Map<string, QuestionExtractionResult>();
+    for (const msg of messages) {
+      if (msg.role !== 'assistant' || !msg.content) continue;
+      const extracted = extractQuestionOptionsWithRemainder(stripAcpActivityMarkers(msg.content));
+      if (extracted.questions.length > 0) {
+        map.set(msg.id, extracted);
+      }
+    }
+    return map;
+  });
+
   const lastQuestionOptions = $derived.by(() => {
     if (isStreaming || hasPendingInput) return null;
     const lastMsg = messages[messages.length - 1];
-    if (!lastMsg || lastMsg.role !== 'assistant' || !lastMsg.content) return null;
-    const { questions, remainingMarkdown } = extractQuestionOptionsWithRemainder(
-      stripAcpActivityMarkers(lastMsg.content)
-    );
-    if (questions.length === 0) return null;
-    return { messageId: lastMsg.id, questions, remainingMarkdown };
+    if (!lastMsg || lastMsg.role !== 'assistant') return null;
+    const extracted = questionOptionsById.get(lastMsg.id);
+    if (!extracted) return null;
+    return { messageId: lastMsg.id, ...extracted };
   });
 
   const activeQuestionOptions = $derived(
-    lastQuestionOptions && !dismissedOptionMsgIds[lastQuestionOptions.messageId]
+    lastQuestionOptions &&
+      !dismissedOptionMsgIds[lastQuestionOptions.messageId] &&
+      !submittedOptionMsgIds[lastQuestionOptions.messageId]
       ? lastQuestionOptions
       : null
   );
 
   const dismissedSuggestionCount = $derived(
-    lastQuestionOptions && dismissedOptionMsgIds[lastQuestionOptions.messageId]
+    lastQuestionOptions &&
+      dismissedOptionMsgIds[lastQuestionOptions.messageId] &&
+      !submittedOptionMsgIds[lastQuestionOptions.messageId]
       ? lastQuestionOptions.questions.reduce((n, q) => n + q.options.length, 0)
       : 0
   );
+
+  function getMessageContentOverride(msgId: string): string | null {
+    const extracted = questionOptionsById.get(msgId);
+    if (!extracted) return null;
+    // If the user explicitly dismissed the active card without answering, reveal the original options in chat.
+    if (
+      lastQuestionOptions?.messageId === msgId &&
+      dismissedOptionMsgIds[msgId] &&
+      !submittedOptionMsgIds[msgId]
+    ) {
+      return null;
+    }
+    return extracted.remainingMarkdown;
+  }
 
   function dismissQuestionOptions(messageId: string) {
     dismissedOptionMsgIds = { ...dismissedOptionMsgIds, [messageId]: true };
@@ -270,11 +302,14 @@
   }
 
   async function submitQuestionOptions(messageId: string, replyText: string) {
-    dismissQuestionOptions(messageId);
     if (!targetChatId) return;
-    const sent = store.sendMessageToChat(targetChatId, replyText);
+    submittedOptionMsgIds = { ...submittedOptionMsgIds, [messageId]: true };
+    const sent = store.sendMessageToChat(targetChatId, replyText, [], []);
     followOwnSend();
-    await sent;
+    if (!(await sent)) {
+      const { [messageId]: _restored, ...rest } = submittedOptionMsgIds;
+      submittedOptionMsgIds = rest;
+    }
   }
 
   // Only the primary pane hosts the tray, and the split chat's approvals already render inline beside it.
@@ -903,9 +938,7 @@
                   chatId={targetChatId ?? undefined}
                   turnStartedAt={turnStartById.get(msg.id) ?? null}
                   highlighted={msg.id === flashMessageId}
-                  contentOverride={activeQuestionOptions?.messageId === msg.id
-                    ? activeQuestionOptions.remainingMarkdown
-                    : null}
+                  contentOverride={getMessageContentOverride(msg.id)}
                 />
               </div>
             {/each}

@@ -119,8 +119,17 @@
     untrack(() => {
       if (chatId === viewChatId) return;
       viewChatId = chatId;
-      // An "Open in Diff" or per-turn diff request already chose the view; don't override it.
-      if (store.diffFocusPath || store.diffTurnFilter?.chatId === chatId) return;
+      // An "Open in Diff", "Guide", or per-turn diff request already chose the view; don't override it.
+      if (
+        store.diffFocusPath ||
+        store.diffTurnFilter?.chatId === chatId ||
+        store.changesViewRequestedChatId === chatId
+      ) {
+        if (store.changesViewRequestedChatId === chatId) {
+          store.changesViewRequestedChatId = null;
+        }
+        return;
+      }
       store.changesView = (chatId && viewByChat.get(chatId)) || 'guide';
     });
   });
