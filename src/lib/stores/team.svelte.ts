@@ -55,9 +55,9 @@ const TRIGGER_ACTIVITY_MS = 6_000;
 
 // Legacy static roster kept only until the Team panel renders store.personas.
 export const TEAM_PERSONAS: Record<string, TeamPersona> = {
-  pm: legacyPersona('pm', 'Maya', 'PM', 'MY', '#5e6ad2', 'online'),
-  eng: legacyPersona('eng', 'Devon', 'Tech Lead', 'DV', '#3fb950', 'online'),
-  qa: legacyPersona('qa', 'Sora', 'QA', 'SR', '#f59e0b', 'idle')
+  pm: legacyPersona('pm', 'Maya', 'PM', 'MY', '#5e6ad2', 'envoy', 'online'),
+  eng: legacyPersona('eng', 'Devon', 'Tech Lead', 'DV', '#3fb950', 'vanguard', 'online'),
+  qa: legacyPersona('qa', 'Sora', 'QA', 'SR', '#f59e0b', 'sentinel', 'idle')
 };
 export const TEAM_PERSONA_LIST: TeamPersona[] = Object.values(TEAM_PERSONAS);
 
@@ -67,6 +67,7 @@ function legacyPersona(
   role: string,
   initials: string,
   accent: string,
+  avatar: string,
   status: TeamPersona['status']
 ): TeamPersona {
   return {
@@ -75,6 +76,7 @@ function legacyPersona(
     role,
     initials,
     accent,
+    avatar,
     status,
     systemPrompt: '',
     enabled: true,

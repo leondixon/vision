@@ -123,6 +123,7 @@ export function mapPersona(raw: any): TeamPersona {
     role: raw.role ?? '',
     initials: raw.initials ?? String(raw.name ?? '?').slice(0, 2).toUpperCase(),
     accent: raw.accent ?? '#5e6ad2',
+    avatar: optStr(raw.avatar),
     status: raw.status === 'running' || raw.status === 'idle' ? raw.status : 'online',
     systemPrompt: raw.system_prompt ?? '',
     enabled: raw.enabled ?? true,
@@ -237,6 +238,7 @@ function personaBody(input: Partial<UpsertPersonaInput>): Record<string, unknown
   if (input.role !== undefined) body.role = input.role;
   if (input.initials !== undefined) body.initials = input.initials;
   if (input.accent !== undefined) body.accent = input.accent;
+  if (input.avatar !== undefined) body.avatar = input.avatar;
   if (input.systemPrompt !== undefined) body.system_prompt = input.systemPrompt;
   if (input.enabled !== undefined) body.enabled = input.enabled;
   if (input.scheduleMinutes !== undefined) body.schedule_minutes = input.scheduleMinutes;

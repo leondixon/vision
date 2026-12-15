@@ -22,6 +22,8 @@ export interface TeamPersona {
   role: string;
   initials: string;
   accent: string;
+  /** Robot avatar id (see robotAvatars.ts); null falls back to a deterministic default. */
+  avatar?: string | null;
   status: PersonaStatus;
   systemPrompt: string;
   enabled: boolean;
@@ -143,6 +145,7 @@ export interface UpsertPersonaInput {
   role: string;
   initials?: string;
   accent?: string;
+  avatar?: string | null;
   systemPrompt: string;
   enabled?: boolean;
   scheduleMinutes?: number;
