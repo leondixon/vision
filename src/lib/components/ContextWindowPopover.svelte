@@ -12,6 +12,8 @@
   import { formatModelLabel, getModelBrand } from '../models';
   import { listenOutsideClick } from '../outsideClick';
   import { store } from '../stores/app.svelte';
+  import { resolveModelUsage } from '../usage';
+  import UsagePopover from './UsagePopover.svelte';
 
   interface Props {
     placement?: 'up' | 'down';
@@ -28,6 +30,17 @@
   let resetting = $state(false);
   let popoverEl = $state<HTMLDivElement | null>(null);
   let popoverStyle = $state('');
+  let activeTab = $state<'context' | 'usage'>('context');
+  let contextTabEl = $state<HTMLButtonElement | null>(null);
+  let usageTabEl = $state<HTMLButtonElement | null>(null);
+
+  const uid = Math.random().toString(36).slice(2, 8);
+  const popoverKey = `context-window-popover-${uid}`;
+  const resetConsequenceId = `ctx-win-reset-consequence-${uid}`;
+  const contextTabId = `ctx-win-tab-context-${uid}`;
+  const usageTabId = `ctx-win-tab-usage-${uid}`;
+  const contextPanelId = `ctx-win-panel-context-${uid}`;
+  const usagePanelId = `ctx-win-panel-usage-${uid}`;
 
   const POPOVER_WIDTH = 304;
   const EDGE_PAD = 10;
@@ -90,6 +103,33 @@
     })
   );
 
+  const usage = $derived(
+    resolveModelUsage({
+      agentId: store.activeAgentId,
+      modelId: store.activeModel,
+      providerModels: store.providerModels,
+      usage: store.antigravityUsage
+    })
+  );
+
+  const usagePeakPct = $derived(
+    usage.available ? Math.max(usage.primaryRingPct, usage.secondaryRingPct ?? 0) : 0
+  );
+  const usageSeverity = $derived<ContextWindowSeverity>(
+    usagePeakPct >= 90 ? 'critical' : usagePeakPct >= 75 ? 'warning' : 'normal'
+  );
+
+  // One quiet control replaces two unlabelled rings, so the accessible name must carry both readings.
+  const triggerLabel = $derived.by(() => {
+    const ctx = `Context ${resolved.exactPctLabel} used (${resolved.formattedUsed} of ${resolved.formattedSize} tokens)`;
+    const use = usage.available
+      ? `usage limits ${usagePeakPct}% used`
+      : usage.supported
+        ? 'usage limits unavailable'
+        : null;
+    return `${ctx}${use ? `, ${use}` : ''}. Open context and usage details`;
+  });
+
   const activeModelLabel = $derived(formatModelLabel(store.activeModel, store.providerModels));
   const activeModelBrand = $derived(getModelBrand(activeModelLabel || store.activeModel));
   const isStreaming = $derived(store.isActiveChatStreaming);
@@ -108,7 +148,7 @@
   function severityColor(sev: ContextWindowSeverity): string {
     if (sev === 'critical') return 'var(--danger)';
     if (sev === 'warning') return 'var(--warning)';
-    return 'var(--accent-color)';
+    return 'var(--text-secondary)';
   }
 
   const strokeColor = $derived(severityColor(resolved.severity));
@@ -117,15 +157,38 @@
     e.stopPropagation();
     open = !open;
     if (open) {
+      activeTab = usageSeverity !== 'normal' && resolved.severity === 'normal' ? 'usage' : 'context';
       updatePopoverPosition();
       window.dispatchEvent(
-        new CustomEvent('clankers:close-popovers', { detail: 'context-window-popover' })
+        new CustomEvent('clankers:close-popovers', { detail: popoverKey })
       );
       requestAnimationFrame(() => {
         updatePopoverPosition();
-        popoverEl?.focus();
+        (activeTab === 'usage' ? usageTabEl : contextTabEl)?.focus();
       });
     }
+  }
+
+  async function selectTab(tab: 'context' | 'usage', focus = false) {
+    if (tab !== 'context') confirmingReset = false;
+    activeTab = tab;
+    await tick();
+    updatePopoverPosition();
+    if (focus) (tab === 'usage' ? usageTabEl : contextTabEl)?.focus();
+  }
+
+  function handleTabKeydown(e: KeyboardEvent) {
+    let next: 'context' | 'usage' | null = null;
+    if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+      next = activeTab === 'context' ? 'usage' : 'context';
+    } else if (e.key === 'Home') {
+      next = 'context';
+    } else if (e.key === 'End') {
+      next = 'usage';
+    }
+    if (!next) return;
+    e.preventDefault();
+    void selectTab(next, true);
   }
 
   function closePopover(restoreFocus = false) {
@@ -139,7 +202,7 @@
 
   $effect(() => {
     if (!open) return;
-    return untrack(() => registerEscapeLayer('context-window-popover', handleEscape));
+    return untrack(() => registerEscapeLayer(popoverKey, handleEscape));
   });
 
   $effect(() => {
@@ -217,7 +280,7 @@
 
   $effect(() => {
     const onClosePopovers = (e: Event) => {
-      if ((e as CustomEvent).detail !== 'context-window-popover' && open) {
+      if ((e as CustomEvent).detail !== popoverKey && open) {
         closePopover();
       }
     };
@@ -255,8 +318,8 @@
     class:critical={resolved.severity === 'critical'}
     aria-haspopup="dialog"
     aria-expanded={open}
-    aria-label={resolved.summaryText}
-    title={resolved.summaryText}
+    aria-label={triggerLabel}
+    title={triggerLabel}
     onclick={togglePopover}
   >
     <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true">
@@ -283,7 +346,16 @@
         />
       {/if}
     </svg>
-    <span class="ctx-win-pct">{resolved.compactPctLabel}</span>
+    {#if resolved.severity !== 'normal'}
+      <span class="ctx-win-pct" aria-hidden="true">{resolved.compactPctLabel}</span>
+    {/if}
+    {#if usageSeverity !== 'normal'}
+      <span
+        class="ctx-win-usage-dot"
+        class:critical={usageSeverity === 'critical'}
+        aria-hidden="true"
+      ></span>
+    {/if}
   </button>
 
   {#if open}
@@ -294,10 +366,65 @@
       class:down={placement === 'down'}
       style={popoverStyle}
       role="dialog"
-      aria-label="Context window usage"
+      aria-label="Context and usage"
       tabindex="-1"
       onclick={(e) => e.stopPropagation()}
     >
+      <div class="ctx-win-tabs" role="tablist" aria-label="Context and usage">
+        <button
+          bind:this={contextTabEl}
+          id={contextTabId}
+          type="button"
+          class="ctx-win-tab"
+          role="tab"
+          aria-selected={activeTab === 'context'}
+          aria-controls={contextPanelId}
+          tabindex={activeTab === 'context' ? 0 : -1}
+          onclick={() => void selectTab('context')}
+          onkeydown={handleTabKeydown}
+        >
+          Context
+          {#if resolved.severity !== 'normal'}
+            <span class="ctx-win-tab-flag" class:critical={resolved.severity === 'critical'} aria-hidden="true"></span>
+          {/if}
+        </button>
+        <button
+          bind:this={usageTabEl}
+          id={usageTabId}
+          type="button"
+          class="ctx-win-tab"
+          role="tab"
+          aria-selected={activeTab === 'usage'}
+          aria-controls={usagePanelId}
+          tabindex={activeTab === 'usage' ? 0 : -1}
+          onclick={() => void selectTab('usage')}
+          onkeydown={handleTabKeydown}
+        >
+          Usage
+          {#if usageSeverity !== 'normal'}
+            <span class="ctx-win-tab-flag" class:critical={usageSeverity === 'critical'} aria-hidden="true"></span>
+          {/if}
+        </button>
+      </div>
+
+      {#if activeTab === 'usage'}
+        <div
+          id={usagePanelId}
+          class="ctx-win-panel"
+          role="tabpanel"
+          aria-labelledby={usageTabId}
+          tabindex="0"
+        >
+          <UsagePopover embedded />
+        </div>
+      {:else}
+      <div
+        id={contextPanelId}
+        class="ctx-win-panel"
+        role="tabpanel"
+        aria-labelledby={contextTabId}
+        tabindex="0"
+      >
       <div class="ctx-win-hdr">
         <div class="ctx-win-hdr-text">
           <div class="ctx-win-title">Context window</div>
@@ -402,8 +529,8 @@
       </div>
 
       {#if confirmingReset}
-        <div class="ctx-win-confirm" role="group" aria-labelledby="ctx-win-reset-consequence">
-          <p id="ctx-win-reset-consequence" class="ctx-win-confirm-text">
+        <div class="ctx-win-confirm" role="group" aria-labelledby={resetConsequenceId}>
+          <p id={resetConsequenceId} class="ctx-win-confirm-text">
             Agent forgets this conversation; messages stay.
           </p>
           <div class="ctx-win-confirm-actions">
@@ -422,7 +549,7 @@
               type="button"
               class="btn btn-danger"
               aria-disabled={resetting ? 'true' : undefined}
-              aria-describedby="ctx-win-reset-consequence"
+              aria-describedby={resetConsequenceId}
               onclick={() => void handleResetContext()}
             >
               <RotateCcw size={12} aria-hidden="true" />
@@ -463,6 +590,8 @@
           <p class="ctx-win-note">{STREAMING_HINT} to reset or hand off.</p>
         {/if}
       {/if}
+      </div>
+      {/if}
     </div>
   {/if}
 </div>
@@ -477,9 +606,11 @@
   .ctx-win-trigger {
     display: inline-flex;
     align-items: center;
+    justify-content: center;
     gap: 5px;
+    min-width: 28px;
     height: 28px;
-    padding: 0 7px 0 6px;
+    padding: 0 6px;
     border-radius: 999px;
     border: 1px solid transparent;
     background: transparent;
@@ -488,7 +619,10 @@
     font-weight: 500;
     cursor: pointer;
     flex-shrink: 0;
-    transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+    transition:
+      background var(--dur-fast, 100ms) var(--ease-out, ease),
+      border-color var(--dur-fast, 100ms) var(--ease-out, ease),
+      color var(--dur-fast, 100ms) var(--ease-out, ease);
   }
 
   .ctx-win-trigger:hover,
@@ -509,6 +643,84 @@
   .ctx-win-trigger:focus-visible {
     outline: 2px solid var(--focus-ring);
     outline-offset: 1px;
+  }
+
+  .ctx-win-usage-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--warning);
+    flex-shrink: 0;
+  }
+
+  .ctx-win-usage-dot.critical {
+    background: var(--danger);
+  }
+
+  .ctx-win-tabs {
+    display: flex;
+    gap: 2px;
+    padding: 2px;
+    border-radius: 9px;
+    background: var(--bg-surface);
+  }
+
+  .ctx-win-tab {
+    flex: 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    height: 26px;
+    border: none;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 12px;
+    font-weight: 500;
+    font-family: inherit;
+    cursor: pointer;
+    transition:
+      background var(--dur-fast, 100ms) var(--ease-out, ease),
+      color var(--dur-fast, 100ms) var(--ease-out, ease);
+  }
+
+  .ctx-win-tab:hover {
+    color: var(--text-primary);
+  }
+
+  .ctx-win-tab[aria-selected='true'] {
+    background: var(--bg-surface-active);
+    color: var(--text-strong);
+  }
+
+  .ctx-win-tab:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 1px;
+  }
+
+  .ctx-win-tab-flag {
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: var(--warning);
+  }
+
+  .ctx-win-tab-flag.critical {
+    background: var(--danger);
+  }
+
+  .ctx-win-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    border-radius: 8px;
+    outline: none;
+  }
+
+  .ctx-win-panel:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 2px;
   }
 
   .ctx-win-pct {
