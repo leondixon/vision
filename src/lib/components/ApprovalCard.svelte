@@ -162,14 +162,17 @@
   function handleCardKeydown(e: KeyboardEvent) {
     if (e.defaultPrevented || e.isComposing || rejecting || approval.status !== 'pending') return;
     const target = e.target as HTMLElement | null;
-    if (target?.closest('button, a, input, textarea, select, summary')) return;
-    if (e.key === 'Enter') {
-      e.preventDefault();
-      void approve(isEdited);
-    } else if (e.key === 'Escape') {
+    if (e.key === 'Escape') {
+      if (target?.closest('input, textarea, select')) return;
       e.preventDefault();
       e.stopPropagation();
       void startReject();
+      return;
+    }
+    // Buttons already activate on Enter natively; only map Enter on non-interactive focus.
+    if (e.key === 'Enter' && !target?.closest('button, a, input, textarea, select, summary')) {
+      e.preventDefault();
+      void approve(isEdited);
     }
   }
 
