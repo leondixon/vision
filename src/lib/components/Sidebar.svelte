@@ -34,6 +34,7 @@
   import {
     collectChatIdsNeedingInput,
     deriveChatSessionStatus,
+    groupChatsByStatus,
     type ChatSessionStatus
   } from '../chatStatus';
   import { store } from '../stores/app.svelte';
@@ -77,6 +78,15 @@
     key: string;
     label: string;
     chats: Chat[];
+    count?: number;
+  }
+
+  type SidebarGroupBy = 'date' | 'repo' | 'status';
+
+  function readGroupBy(): SidebarGroupBy {
+    const stored = readStorage(GROUP_BY_KEY);
+    if (stored === 'repo' || stored === 'status') return stored;
+    return 'date';
   }
 
   const DAY_MS = 86_400_000;
@@ -91,7 +101,7 @@
   let tablistEl = $state<HTMLDivElement | null>(null);
   let teamListEl = $state<HTMLUListElement | null>(null);
   let focusedTeamId = $state<string | null>(null);
-  let groupBy = $state<'date' | 'repo'>(readStorage(GROUP_BY_KEY) === 'repo' ? 'repo' : 'date');
+  let groupBy = $state<SidebarGroupBy>(readGroupBy());
   let pinnedCollapsed = $state(readStorage(PINNED_COLLAPSED_KEY) === '1');
   let railTip = $state<{ text: string; x: number; y: number } | null>(null);
 
@@ -110,7 +120,7 @@
     writeStorage(PINNED_COLLAPSED_KEY, pinnedCollapsed ? '1' : '0');
   }
 
-  function setGroupBy(mode: 'date' | 'repo') {
+  function setGroupBy(mode: SidebarGroupBy) {
     groupBy = mode;
     writeStorage(GROUP_BY_KEY, mode);
   }
@@ -280,6 +290,18 @@
   const groups = $derived.by<ChatGroup[]>(() => {
     if (showArchived) {
       return [{ key: 'archived', label: `Archived (${archivedChats.length})`, chats: archivedChats }];
+    }
+    if (groupBy === 'status') {
+      return groupChatsByStatus(activeChats, {
+        getStatus: (chat) => getChatStatus(chat.id),
+        isUnread: (chat) => store.activeChatId !== chat.id && store.isChatUnread(chat.id),
+        getTime: chatTime
+      }).map((g) => ({
+        key: g.key,
+        label: g.label,
+        chats: g.chats,
+        count: g.chats.length
+      }));
     }
     if (groupBy === 'repo') {
       const byProject = new Map<string, Chat[]>();
@@ -956,7 +978,7 @@
     </div>
 
     <nav class="sb-scroll" aria-label="Chats" bind:this={scrollEl}>
-      {#if hasRunning && !showArchived}
+      {#if hasRunning && !showArchived && groupBy !== 'status'}
         <section class="sb-section sb-running" aria-labelledby="sb-group-running">
           <div class="sb-section-hdr">
             <h2 class="sb-section-label" id="sb-group-running">
@@ -1013,6 +1035,15 @@
               onclick={() => setGroupBy('repo')}
             >
               Repo
+            </button>
+            <button
+              type="button"
+              class="sb-filter-btn"
+              class:active={groupBy === 'status'}
+              aria-pressed={groupBy === 'status'}
+              onclick={() => setGroupBy('status')}
+            >
+              Status
             </button>
           </div>
           {#if archivedChats.length > 0}
@@ -1072,7 +1103,12 @@
                 </button>
               </h2>
             {:else}
-              <h2 class="sb-section-label" id={`sb-group-${group.key}`}>{group.label}</h2>
+              <h2 class="sb-section-label" id={`sb-group-${group.key}`}>
+                {group.label}
+                {#if group.count !== undefined}
+                  <span class="sb-running-count">{group.count}</span>
+                {/if}
+              </h2>
             {/if}
             {#if group.key === 'archived'}
               <button
@@ -1902,9 +1938,10 @@
 
   .sb-list-tools {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 6px;
+    gap: 4px 6px;
     padding: 0 4px;
     margin-bottom: -8px;
   }

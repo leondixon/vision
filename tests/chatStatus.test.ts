@@ -3,8 +3,10 @@ import {
   collectChatIdsNeedingInput,
   deriveChatSessionDisplay,
   deriveChatSessionStatus,
+  deriveChatStatusBucket,
   getAnimationDelayOffset,
   getChatSessionStatusMeta,
+  groupChatsByStatus,
   type ChatSessionStatus
 } from '../src/lib/chatStatus';
 
@@ -192,5 +194,62 @@ describe('deriveChatSessionDisplay', () => {
       label: 'Running…',
       ariaLabel: 'Status: running'
     });
+  });
+});
+
+describe('deriveChatStatusBucket', () => {
+  test('maps needs_input and running ahead of unread and idle', () => {
+    expect(deriveChatStatusBucket({ status: 'needs_input', isUnread: true })).toBe('needs_input');
+    expect(deriveChatStatusBucket({ status: 'running', isUnread: true })).toBe('running');
+    expect(deriveChatStatusBucket({ status: 'ready', isUnread: true })).toBe('unread');
+    expect(deriveChatStatusBucket({ status: 'ready', isUnread: false })).toBe('idle');
+    expect(deriveChatStatusBucket({ status: 'ready' })).toBe('idle');
+  });
+});
+
+describe('groupChatsByStatus', () => {
+  interface MockChat {
+    id: string;
+    status: ChatSessionStatus;
+    unread?: boolean;
+    time: number;
+  }
+
+  test('separates chats into Needs input, Running, Unread, and Idle in priority order and sorts by recency', () => {
+    const chats: MockChat[] = [
+      { id: 'idle-old', status: 'ready', time: 100 },
+      { id: 'run-old', status: 'running', time: 200 },
+      { id: 'unread-1', status: 'ready', unread: true, time: 300 },
+      { id: 'input-1', status: 'needs_input', time: 150 },
+      { id: 'idle-new', status: 'ready', time: 500 },
+      { id: 'run-new', status: 'running', time: 400 }
+    ];
+
+    const groups = groupChatsByStatus(chats, {
+      getStatus: (c) => c.status,
+      isUnread: (c) => Boolean(c.unread),
+      getTime: (c) => c.time
+    });
+
+    expect(groups.map((g) => ({ key: g.key, label: g.label, ids: g.chats.map((c) => c.id) }))).toEqual([
+      { key: 'status-needs_input', label: 'Needs input', ids: ['input-1'] },
+      { key: 'status-running', label: 'Running', ids: ['run-new', 'run-old'] },
+      { key: 'status-unread', label: 'Unread', ids: ['unread-1'] },
+      { key: 'status-idle', label: 'Idle', ids: ['idle-new', 'idle-old'] }
+    ]);
+  });
+
+  test('omits empty status buckets', () => {
+    const chats: MockChat[] = [
+      { id: 'idle-1', status: 'ready', time: 100 },
+      { id: 'run-1', status: 'running', time: 200 }
+    ];
+
+    const groups = groupChatsByStatus(chats, {
+      getStatus: (c) => c.status,
+      getTime: (c) => c.time
+    });
+
+    expect(groups.map((g) => g.label)).toEqual(['Running', 'Idle']);
   });
 });
