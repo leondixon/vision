@@ -1,9 +1,10 @@
 <script lang="ts">
-  import { ShieldAlert, Check, X, Repeat } from 'lucide-svelte';
+  import { ShieldAlert, Check, X, Repeat, Clock } from 'lucide-svelte';
   import GitDiffView from './GitDiffView.svelte';
   import { isUnifiedDiff } from '../diff';
+  import { classifyPermissionOptions, pickRuleApprovalOption } from '../permissions';
   import { store } from '../stores/app.svelte';
-  import type { PermissionOption, PermissionRequestEvent } from '../types';
+  import type { PermissionOption, PermissionOptionTier, PermissionRequestEvent } from '../types';
 
   interface Props {
     permission: PermissionRequestEvent;
@@ -55,21 +56,47 @@
   );
   const hasPreview = $derived(Boolean(previewDiff || previewText));
 
-  function optionVariant(opt: PermissionOption): 'allow' | 'always' | 'deny' {
-    const k = opt.kind.toLowerCase();
-    if (k.includes('reject') || k.includes('deny')) return 'deny';
-    if (k.includes('always')) return 'always';
-    return 'allow';
+  const classified = $derived(classifyPermissionOptions(permission.options));
+  const firstOf = (tier: PermissionOptionTier) =>
+    classified.find((c) => c.tier === tier)?.option ?? null;
+
+  const onceOption = $derived(firstOf('once'));
+  const denyOption = $derived(firstOf('deny'));
+  // Session/always are Roger-side rules answered with an allow option, so they only need *some* allow.
+  const canAllow = $derived(pickRuleApprovalOption(permission.options) !== null);
+
+  // Options the canonical buttons already stand for; anything else the provider offers stays visible.
+  const absorbedIds = $derived(
+    new Set(
+      [onceOption, firstOf('session'), firstOf('always'), denyOption]
+        .filter((o): o is PermissionOption => o !== null)
+        .map((o) => o.option_id)
+    )
+  );
+  const extraOptions = $derived(
+    classified.filter((c) => !absorbedIds.has(c.option.option_id))
+  );
+
+  const project = $derived.by(() => {
+    const projectId = store.chats.find((c) => c.id === permission.chat_id)?.project_id ?? '';
+    if (!projectId) return null;
+    return store.projects.find((p) => p.id === projectId) ?? { id: projectId, name: projectId };
+  });
+
+  type PrimaryAction = 'once' | 'session' | null;
+  const primaryAction = $derived<PrimaryAction>(onceOption ? 'once' : canAllow ? 'session' : null);
+
+  async function respond(tier: PermissionOptionTier, option?: PermissionOption) {
+    if (busy) return;
+    busy = true;
+    try {
+      await store.respondPermissionWithTier(permission, tier, option);
+    } finally {
+      busy = false;
+    }
   }
 
-  const primaryAllow = $derived(
-    permission.options.find((o) => optionVariant(o) === 'allow') ?? null
-  );
-  const primaryDeny = $derived(
-    permission.options.find((o) => optionVariant(o) === 'deny') ?? null
-  );
-
-  async function selectOption(opt: PermissionOption) {
+  async function selectExact(opt: PermissionOption) {
     if (busy) return;
     busy = true;
     try {
@@ -79,14 +106,13 @@
     }
   }
 
-  async function cancelPermission() {
-    if (busy) return;
-    busy = true;
-    try {
-      await store.respondPermission(permission.id, 'cancelled');
-    } finally {
-      busy = false;
-    }
+  function allowPrimary() {
+    if (primaryAction === 'once' && onceOption) void respond('once', onceOption);
+    else if (primaryAction === 'session') void respond('session');
+  }
+
+  function deny() {
+    void respond('deny', denyOption ?? undefined);
   }
 
   function handleKeydown(e: KeyboardEvent) {
@@ -95,14 +121,13 @@
     if (e.key === 'Escape') {
       e.preventDefault();
       e.stopPropagation();
-      if (primaryDeny) void selectOption(primaryDeny);
-      else void cancelPermission();
+      deny();
       return;
     }
     // Buttons already activate on Enter natively; only map Enter on non-interactive focus.
-    if (e.key === 'Enter' && primaryAllow && !target?.closest('button, a, input, textarea, select')) {
+    if (e.key === 'Enter' && primaryAction && !target?.closest('button, a, input, textarea, select')) {
       e.preventDefault();
-      void selectOption(primaryAllow);
+      allowPrimary();
     }
   }
 </script>
@@ -161,56 +186,99 @@
     aria-label="Permission choices"
     aria-describedby={hasPreview ? previewId : titleId}
   >
-    {#each permission.options as opt (opt.option_id)}
-      {@const variant = optionVariant(opt)}
-      {@const isPrimary = opt.option_id === primaryAllow?.option_id}
-      {@const isPrimaryDeny = opt.option_id === primaryDeny?.option_id}
+    {#if onceOption}
+      <button
+        type="button"
+        class="btn btn-primary perm-btn"
+        data-pending-primary
+        aria-keyshortcuts="Enter"
+        title={onceOption.name !== 'Allow once' ? `Provider option: ${onceOption.name}` : undefined}
+        disabled={busy}
+        onclick={() => void respond('once', onceOption)}
+      >
+        <Check size={13} aria-hidden="true" />
+        <span>Allow once</span>
+        <kbd class="perm-kbd" aria-hidden="true">⏎</kbd>
+      </button>
+    {/if}
+
+    {#if canAllow}
       <button
         type="button"
         class="btn perm-btn"
-        class:btn-primary={variant === 'allow' && isPrimary}
-        class:btn-secondary={variant === 'always' || (variant === 'allow' && !isPrimary)}
-        class:btn-ghost={variant === 'deny'}
-        class:deny={variant === 'deny'}
-        data-pending-primary={isPrimary ? '' : undefined}
-        aria-keyshortcuts={isPrimary ? 'Enter' : isPrimaryDeny ? 'Escape' : undefined}
+        class:btn-primary={primaryAction === 'session'}
+        class:btn-secondary={primaryAction !== 'session'}
+        data-pending-primary={primaryAction === 'session' ? '' : undefined}
+        aria-keyshortcuts={primaryAction === 'session' ? 'Enter' : undefined}
+        title="Don’t ask again for this exact action until Roger restarts"
         disabled={busy}
-        onclick={() => void selectOption(opt)}
+        onclick={() => void respond('session')}
       >
-        {#if variant === 'deny'}
+        <Clock size={12} aria-hidden="true" />
+        <span>Allow for this session</span>
+        {#if primaryAction === 'session'}
+          <kbd class="perm-kbd" aria-hidden="true">⏎</kbd>
+        {/if}
+      </button>
+
+      <button
+        type="button"
+        class="btn btn-secondary perm-btn"
+        aria-describedby={`${titleId}-always-scope`}
+        disabled={busy}
+        onclick={() => void respond('always')}
+      >
+        <Repeat size={12} aria-hidden="true" />
+        <span>Always allow</span>
+        <span class="perm-always-badge" aria-hidden="true">⟳ {project ? 'always' : 'session'}</span>
+      </button>
+    {/if}
+
+    {#each extraOptions as { option: opt, tier } (opt.option_id)}
+      <button
+        type="button"
+        class="btn btn-secondary perm-btn"
+        class:perm-deny={tier === 'deny'}
+        title="Provider option"
+        disabled={busy}
+        onclick={() => void selectExact(opt)}
+      >
+        {#if tier === 'deny'}
           <X size={13} aria-hidden="true" />
-        {:else if variant === 'always'}
+        {:else if tier === 'always'}
           <Repeat size={12} aria-hidden="true" />
         {:else}
           <Check size={13} aria-hidden="true" />
         {/if}
         <span>{opt.name}</span>
-        {#if variant === 'always'}
-          <span class="perm-always-badge" aria-hidden="true">⟳ always</span>
-        {/if}
-        {#if isPrimary}
-          <kbd class="perm-kbd" aria-hidden="true">⏎</kbd>
-        {:else if isPrimaryDeny}
-          <kbd class="perm-kbd" aria-hidden="true">⎋</kbd>
-        {/if}
       </button>
     {/each}
 
-    {#if permission.options.length === 0}
-      <button
-        type="button"
-        class="btn btn-ghost perm-btn deny"
-        data-pending-primary
-        aria-keyshortcuts="Escape"
-        disabled={busy}
-        onclick={() => void cancelPermission()}
-      >
-        <X size={13} aria-hidden="true" />
-        <span>Cancel</span>
-        <kbd class="perm-kbd" aria-hidden="true">⎋</kbd>
-      </button>
-    {/if}
+    <button
+      type="button"
+      class="btn btn-secondary perm-btn perm-deny"
+      data-pending-primary={primaryAction ? undefined : ''}
+      aria-keyshortcuts="Escape"
+      title={denyOption && denyOption.name !== 'Deny' ? `Provider option: ${denyOption.name}` : undefined}
+      disabled={busy}
+      onclick={deny}
+    >
+      <X size={13} aria-hidden="true" />
+      <span>{denyOption ? 'Deny' : 'Cancel'}</span>
+      <kbd class="perm-kbd" aria-hidden="true">⎋</kbd>
+    </button>
   </div>
+
+  {#if canAllow}
+    <p id={`${titleId}-always-scope`} class="perm-scope-note">
+      {#if project}
+        <strong>Always allow</strong> saves this exact action for {project.name}. Revoke it anytime in
+        Settings → Approvals.
+      {:else}
+        This chat has no project, so <strong>Always allow</strong> only lasts for this session.
+      {/if}
+    </p>
+  {/if}
 </section>
 
 <style>
@@ -354,14 +422,27 @@
     margin-top: 2px;
   }
 
-  .perm-btn.deny {
+  /* Quiet at rest so it never competes with Allow once; destructive intent shows on hover. */
+  .perm-btn.perm-deny {
+    color: var(--text-secondary);
+  }
+
+  .perm-btn.perm-deny:hover:not(:disabled) {
+    background: var(--danger-soft);
     border-color: var(--danger-border);
     color: var(--danger);
   }
 
-  .perm-btn.deny:hover:not(:disabled) {
-    background: var(--danger-soft);
-    color: var(--danger);
+  .perm-scope-note {
+    margin: 0;
+    font-size: 11.5px;
+    line-height: 1.4;
+    color: var(--text-muted);
+  }
+
+  .perm-scope-note strong {
+    font-weight: 500;
+    color: var(--text-secondary);
   }
 
   .perm-always-badge {
