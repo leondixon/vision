@@ -1095,10 +1095,11 @@ async fn serve_chat_file_raw(
     );
 
     // Chromium's built-in PDF viewer inside an iframe breaks under `sandbox`, so PDF gets a
-    // PDFium-compatible CSP. Interactive HTML previews (`?preview=1`) run with scripts enabled
-    // inside an opaque sandbox (no `allow-same-origin`) so mockups work without accessing app origin.
+    // PDFium-compatible CSP. Interactive HTML previews (`?preview=1`) run on the backend origin
+    // (cross-origin from the Electron/Vite app UI) without CSP `sandbox` so mockups using
+    // `localStorage`, `sessionStorage`, or URL params work fully in iframes and webviews.
     let csp = if html_preview {
-        "default-src 'self' data: blob: http: https:; script-src 'unsafe-inline' 'unsafe-eval' data: blob: http: https:; style-src 'unsafe-inline' data: blob: http: https:; img-src 'self' data: blob: http: https:; font-src 'self' data: blob: http: https:; connect-src https: data: blob:; sandbox allow-scripts allow-forms allow-popups allow-modals"
+        "default-src 'self' data: blob: http: https:; script-src 'unsafe-inline' 'unsafe-eval' data: blob: http: https:; style-src 'unsafe-inline' data: blob: http: https:; img-src 'self' data: blob: http: https:; font-src 'self' data: blob: http: https:; connect-src 'self' http: https: data: blob:"
     } else {
         match kind {
             "pdf" => "default-src 'self'; object-src 'self'; style-src 'unsafe-inline'",

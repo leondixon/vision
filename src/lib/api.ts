@@ -99,7 +99,7 @@ export function resolveHtmlPreviewUrl(rawUrl: string, version?: string): string 
   const sep = rawUrl.includes('?') ? '&' : '?';
   let target = `${rawUrl}${sep}preview=1`;
   if (version) {
-    target += `&v=${encodeURIComponent(version)}`;
+    target += `&_cb=${encodeURIComponent(version)}`;
   }
   return resolveAttachmentUrl(target);
 }

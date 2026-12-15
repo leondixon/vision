@@ -3862,7 +3862,8 @@ async fn test_universal_file_viewer_endpoints_e2e() {
         .unwrap()
         .starts_with("attachment"));
 
-    // 4b. HTML interactive preview (?preview=1) serves inline with isolated script execution
+    // 4b. HTML interactive preview (?preview=1) serves inline with scripts enabled and no sandbox
+    // restriction that breaks localStorage in interactive mockups.
     let html_preview = client
         .get(format!("{base}/api/chats/{}/files/raw", chat.id))
         .query(&[("path", "preview.html"), ("preview", "1")])
@@ -3876,8 +3877,8 @@ async fn test_universal_file_viewer_endpoints_e2e() {
         .unwrap()
         .to_str()
         .unwrap();
-    assert!(html_preview_csp.contains("allow-scripts"));
-    assert!(!html_preview_csp.contains("allow-same-origin"));
+    assert!(html_preview_csp.contains("script-src 'unsafe-inline'"));
+    assert!(!html_preview_csp.contains("sandbox"));
     assert!(html_preview
         .headers()
         .get("content-disposition")

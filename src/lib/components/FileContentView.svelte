@@ -489,7 +489,7 @@
     </div>
     <iframe
       class="sandbox-frame"
-      sandbox="allow-scripts allow-forms allow-popups allow-modals"
+      sandbox="allow-scripts allow-forms allow-popups allow-modals allow-same-origin"
       src={htmlPreviewUrl}
       title={`HTML preview of ${file.name}`}
     ></iframe>

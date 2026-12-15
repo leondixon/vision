@@ -71,15 +71,7 @@
     store.chatMarkdownFiles.filter((f) => f.exists && /\.html?$/i.test(f.name))
   );
 
-  const isBackendPreviewUrl = $derived(
-    currentUrl.includes('/files/raw') && currentUrl.includes('preview=1')
-  );
-
-  const iframeSandbox = $derived(
-    isBackendPreviewUrl
-      ? 'allow-scripts allow-forms allow-popups allow-modals'
-      : 'allow-scripts allow-forms allow-popups allow-modals allow-same-origin'
-  );
+  const iframeSandbox = 'allow-scripts allow-forms allow-popups allow-modals allow-same-origin';
 
   function formatAddressBarUrl(raw: string): string {
     if (!raw) return '';
@@ -99,6 +91,23 @@
   function normalizeUrl(raw: string): { url: string | null; error: string | null } {
     const trimmed = raw.trim();
     if (!trimmed) return { url: null, error: null };
+
+    // Support pasting local file paths (e.g. /Users/.../mockup.html or file:///Users/.../mockup.html)
+    if (trimmed.startsWith('/') || trimmed.startsWith('file://')) {
+      const chatId = store.activeChatId;
+      if (!chatId) {
+        return { url: null, error: 'Open a chat to preview local HTML files.' };
+      }
+      let localPath = trimmed;
+      if (localPath.startsWith('file://')) {
+        try {
+          localPath = decodeURIComponent(new URL(localPath).pathname);
+        } catch {
+          localPath = localPath.replace(/^file:\/\//, '');
+        }
+      }
+      return { url: api.getChatFilePreviewUrl(chatId, localPath), error: null };
+    }
 
     let candidate = trimmed;
     if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(candidate)) {
@@ -294,6 +303,18 @@
     }
 
     if (webviewEl && webviewEl.parentElement === host) {
+      try {
+        const active = webviewReady ? webviewEl.getURL() : webviewEl.src;
+        if (active !== url) {
+          if (webviewReady) {
+            void webviewEl.loadURL(url);
+          } else {
+            webviewEl.src = url;
+          }
+        }
+      } catch {
+        webviewEl.src = url;
+      }
       return;
     }
 
