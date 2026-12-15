@@ -145,6 +145,16 @@
   }
 
   function proceed() {
+    // An open editor counts as intent: commit its draft rather than silently dropping it.
+    if (editingKey !== null) {
+      const text = draft.trim();
+      const next = { ...comments };
+      if (text) next[editingKey] = text;
+      else delete next[editingKey];
+      comments = next;
+      editingKey = null;
+      draft = '';
+    }
     onProceed?.(stepComments);
   }
 </script>
