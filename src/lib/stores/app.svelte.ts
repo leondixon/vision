@@ -53,7 +53,16 @@ import {
   resolveModelForEffort,
   type EffortLevel
 } from '../models';
-import { getPermissionSettingKeyForAgent } from '../permissions';
+import {
+  buildApprovalToolKey,
+  createApprovalRule,
+  findMatchingApprovalRule,
+  getPermissionSettingKeyForAgent,
+  loadSavedApprovals,
+  pickRuleApprovalOption,
+  saveSavedApprovals,
+  upsertApprovalRule
+} from '../permissions';
 import {
   clampPanelWidth,
   DRAWER_DEFAULT_WIDTH,
@@ -71,7 +80,13 @@ import {
   clearChatDrawerState,
   clearComposerDraft,
   DEFAULT_CHAT_DRAWER_STATE,
+  deriveRunningChats,
+  getComposerDraftKey,
   getInitialThreadIdFromLocation,
+  loadTranscriptDetailMode,
+  NEW_CHAT_DRAFT_KEY,
+  nextTranscriptDetailMode,
+  saveTranscriptDetailMode,
   loadChatDrawerState,
   loadComposerDraft,
   loadUiState,
@@ -112,12 +127,14 @@ import type {
   ApprovalRequestRecord,
   AttachedContextItem,
   Attachment,
+  ApprovalScope,
   BrowserScreenshot,
   Chat,
   ChatMarkdownFile,
   ChatMessage,
   ContextWindowUsage,
   CreateDocCommentInput,
+  DiffTurnFilter,
   DocComment,
   ExternalIntegrationsStatus,
   FileViewerContent,
@@ -131,13 +148,19 @@ import type {
   IntegrationsModelsResponse,
   IntegrationsStatusResponse,
   MarkdownFileContent,
+  PermissionOption,
+  PermissionOptionTier,
   PermissionRequestEvent,
   PlanEntry,
   Project,
   ProjectGitBranchesResponse,
+  RunningChatEntry,
+  SavedApprovalRule,
+  SendFailure,
   ServerWsEvent,
   SkillInfo,
   ToolCallRecord,
+  TranscriptDetailMode,
   UpdateDocCommentInput,
   UpsertAgentRequest
 } from '../types';
@@ -223,6 +246,10 @@ const DEFAULT_SETTINGS: AppSettings = {
   linear_api_key: '',
   slack_bot_token: ''
 };
+
+function appendMessageOnce(list: ChatMessage[], msg: ChatMessage): ChatMessage[] {
+  return list.some((m) => m.id === msg.id) ? list : [...list, msg];
+}
 
 class AppStore {
   private static initialUiState = loadUiState();
@@ -412,6 +439,46 @@ class AppStore {
   contextDrawerWidth = $state<number>(
     loadPanelWidth(DRAWER_STORAGE_KEY, DRAWER_DEFAULT_WIDTH, DRAWER_MIN_WIDTH, DRAWER_MAX_WIDTH)
   );
+
+  /** #1 Inline send/agent failures keyed by chat id (or NEW_CHAT_DRAFT_KEY when chat creation failed). */
+  sendFailures = $state<Record<string, SendFailure>>({});
+  private sendFailureSeq = 0;
+
+  /** #13 Stream start (epoch ms) for every chat with a live stream. */
+  chatRunStartedAt = $derived.by(() => {
+    const out: Record<string, number> = {};
+    for (const [chatId, stream] of Object.entries(this.activeStreams)) {
+      out[chatId] = stream.startedAt;
+    }
+    return out;
+  });
+  runningChats = $derived.by(
+    (): RunningChatEntry[] =>
+      deriveRunningChats({
+        chats: this.chats,
+        projects: this.projects,
+        runStartedAt: this.chatRunStartedAt,
+        pendingPermissions: this.pendingPermissions,
+        pendingApprovals: this.pendingApprovals
+      })
+  );
+  private electronListenersBound = false;
+
+  /** #14 */
+  transcriptDetailMode = $state<TranscriptDetailMode>(loadTranscriptDetailMode());
+
+  /** #16 'always' rules persist per project; 'session' rules live until reload. */
+  savedApprovals = $state<SavedApprovalRule[]>(loadSavedApprovals());
+  sessionApprovals = $state<SavedApprovalRule[]>([]);
+
+  /** #17 */
+  diffTurnFilter = $state<DiffTurnFilter | null>(null);
+
+  /** #18 Session-only: the chat shown beside the active chat, with its own message cache. */
+  splitChatId = $state<string | null>(null);
+  splitMessagesLoading = $state(false);
+  private splitMessages = $state<Record<string, ChatMessage[]>>({});
+  private splitLoadSeq = 0;
 
   private toastTimers = new Map<string, ToastTimer>();
   private toastSeq = 0;
@@ -974,6 +1041,7 @@ class AppStore {
         ) {
           this.sideChatMessages = [...this.sideChatMessages, msg];
         }
+        this.patchSplitMessages(msg.chat_id, (list) => appendMessageOnce(list, msg));
         break;
       }
       case 'chat:updated': {
@@ -1052,8 +1120,12 @@ class AppStore {
             this.sideChatMessages = [...this.sideChatMessages, message];
           }
         }
+        if (message) {
+          this.patchSplitMessages(chat_id, (list) => appendMessageOnce(list, message));
+        }
         this.activeStreams = endChatStream(this.activeStreams, chat_id);
         this.markChatUnread(chat_id);
+        this.notifyChatFinished(chat_id, message?.content);
         if (this.activeChatId === chat_id) {
           void this.refreshActiveDiff();
           void this.refreshChatMarkdownFiles(chat_id);
@@ -1086,15 +1158,23 @@ class AppStore {
           void this.refreshActiveDiff();
         }
         if (error) {
-          this.showErrorToast(error);
+          const lastUser = [...this.getChatMessages(chat_id)].reverse().find((m) => m.role === 'user');
+          this.recordSendFailure({
+            chatId: chat_id,
+            messageId: lastUser?.id,
+            prompt: lastUser?.content ?? '',
+            kind: 'agent',
+            reason: error
+          });
         }
         break;
       }
       case 'permission:requested': {
         const req = event.payload;
-        if (!this.pendingPermissions.some((p) => p.id === req.id)) {
-          this.pendingPermissions = [...this.pendingPermissions, req];
-        }
+        if (this.pendingPermissions.some((p) => p.id === req.id)) break;
+        if (this.autoApproveFromRule(req)) break;
+        this.pendingPermissions = [...this.pendingPermissions, req];
+        this.notifyChatNeedsInput(req.chat_id, req.title);
         break;
       }
       case 'permission:resolved': {
@@ -1114,6 +1194,7 @@ class AppStore {
             ];
           } else {
             this.pendingApprovals = [...this.pendingApprovals, req];
+            if (req.chat_id) this.notifyChatNeedsInput(req.chat_id, req.summary);
           }
         }
         break;
@@ -1146,6 +1227,7 @@ class AppStore {
       try {
         await initApiBase();
         this.bindWsListeners();
+        this.bindElectronListeners();
         wsClient.connect();
 
         const targetChatId = this.activeChatId ?? loadActiveChatId();
@@ -1308,6 +1390,7 @@ class AppStore {
       this.saveCurrentDrawerState();
     }
     this.activeChatId = null;
+    this.diffTurnFilter = null;
     this.resetNewChatDrawerState();
     this.syncSideChatForActiveChat();
     void swarmStore.syncForChat(this.activeChatId);
@@ -1485,7 +1568,10 @@ class AppStore {
       this.clearHighlightedMessage();
       this.diffLoadSeq += 1;
       this.loadingGitDiff = false;
+      this.diffTurnFilter = null;
     }
+    const swappedFromSplit =
+      switchingChat && this.splitChatId === chatId ? this.swapActiveIntoSplit(chatId) : null;
     this.activeChatId = chatId;
     if (switchingChat) {
       this.applyDrawerState(loadChatDrawerState(chatId));
@@ -1494,7 +1580,7 @@ class AppStore {
     void swarmStore.syncForChat(this.activeChatId);
     this.persistUiState();
     if (switchingChat) {
-      this.messages = [];
+      this.messages = swappedFromSplit ?? [];
     }
     this.activeGitDiff = null;
     this.resetChangeGuideState();
@@ -1782,6 +1868,8 @@ class AppStore {
       await api.deleteChat(chatId);
       clearComposerDraft(chatId);
       clearChatDrawerState(chatId);
+      this.clearSendFailure(chatId);
+      if (this.splitChatId === chatId) this.closeSplitView();
       swarmStore.clearChatViewState(chatId);
       this.chats = this.chats.filter((c) => c.id !== chatId);
       if (this.activeSideChatId === chatId) {
@@ -2286,6 +2374,8 @@ class AppStore {
     if (this.activeSideChatId === chatId) {
       this.sideChatMessages = [...this.sideChatMessages, optimisticMsg];
     }
+    this.patchSplitMessages(chatId, (list) => [...list, optimisticMsg]);
+    this.clearSendFailure(chatId);
 
     const abort = new AbortController();
     this.streamAborts.set(chatId, abort);
@@ -2483,18 +2573,7 @@ class AppStore {
     const agentId = this.activeAgentId;
 
     if (chatId && this.isChatStreaming(chatId)) {
-      this.nextQueueSeq += 1;
-      const queued: QueuedMessage = {
-        id: `q-${Date.now()}-${this.nextQueueSeq}`,
-        chatId,
-        content,
-        attachments: [...attachments],
-        contextItems: [...itemsToSend],
-        model,
-        agentId,
-        createdAt: Date.now()
-      };
-      this.queuedMessagesByChat = enqueueChatMessage(this.queuedMessagesByChat, queued);
+      this.enqueueMessage(chatId, { content, attachments, contextItems: itemsToSend, model, agentId });
       if (!contextItems) {
         this.pendingContextItems = [];
       }
@@ -2538,11 +2617,22 @@ class AppStore {
           void teamStore.markCardStarted(link.cardId, created.id, link.title, projectName);
         }
       } catch (e: any) {
-        this.showErrorToast(e?.message || 'Failed to create chat');
+        this.recordSendFailure({
+          chatId: NEW_CHAT_DRAFT_KEY,
+          prompt: content,
+          attachments: [...attachments],
+          // Undefined keeps the retry on the composer's still-pending context items.
+          contextItems: contextItems ? [...contextItems] : undefined,
+          model,
+          agentId,
+          kind: 'send',
+          reason: e?.message || 'Failed to create chat'
+        });
         return null;
       } finally {
         this.creatingChat = false;
       }
+      this.clearSendFailure(NEW_CHAT_DRAFT_KEY);
     }
 
     this.persistLastChatDefaults();
@@ -2570,6 +2660,7 @@ class AppStore {
     if (this.activeSideChatId === chatId) {
       this.sideChatMessages = this.sideChatMessages.filter((m) => m.id !== pendingId);
     }
+    this.patchSplitMessages(chatId, (list) => list.filter((m) => m.id !== pendingId));
   }
 
   private async runMessageStream(
@@ -2586,6 +2677,19 @@ class AppStore {
   ) {
     let streamErrored = false;
     let userMessageConfirmed = false;
+    let confirmedMessageId: string | undefined;
+    const recordFailure = (reason: string) =>
+      this.recordSendFailure({
+        chatId,
+        messageId: confirmedMessageId,
+        prompt: payload.content,
+        attachments: [...payload.attachments],
+        contextItems: [...payload.contextItems],
+        model: payload.model,
+        agentId: payload.agentId,
+        kind: userMessageConfirmed ? 'agent' : 'send',
+        reason
+      });
     try {
       await api.streamMessage(
         chatId,
@@ -2599,6 +2703,10 @@ class AppStore {
         {
           onUserMessage: (msg) => {
             userMessageConfirmed = true;
+            confirmedMessageId = msg.id;
+            this.patchSplitMessages(chatId, (list) =>
+              reconcileOptimisticUserMessage(list, pendingId, msg)
+            );
             void this.markDocCommentsSentFor(chatId, payload.contextItems, msg.id);
             if (this.activeChatId === chatId) {
               this.messages = reconcileOptimisticUserMessage(this.messages, pendingId, msg);
@@ -2642,7 +2750,11 @@ class AppStore {
                 this.sideChatMessages = [...this.sideChatMessages, assistantMsg];
               }
             }
+            if (assistantMsg) {
+              this.patchSplitMessages(chatId, (list) => appendMessageOnce(list, assistantMsg));
+            }
             this.markChatUnread(chatId);
+            this.notifyChatFinished(chatId, assistantMsg?.content);
             const existing = this.chats.find((c) => c.id === chatId);
             if (existing && assistantMsg) {
               this.upsertChat({
@@ -2659,7 +2771,7 @@ class AppStore {
             if (!userMessageConfirmed) {
               this.rollbackOptimisticMessage(chatId, pendingId);
             }
-            this.showErrorToast(err);
+            recordFailure(err);
           }
         },
         abort.signal
@@ -2670,7 +2782,7 @@ class AppStore {
         if (!userMessageConfirmed) {
           this.rollbackOptimisticMessage(chatId, pendingId);
         }
-        this.showErrorToast(e?.message || 'Streaming failed');
+        recordFailure(e?.message || 'Streaming failed');
       }
     } finally {
       this.flushPendingDeltas(chatId);
@@ -2712,6 +2824,14 @@ class AppStore {
           // ignore
         }
       }
+      if (abort.signal.aborted && this.splitChatId === chatId && this.activeChatId !== chatId) {
+        try {
+          const msgs = await api.listMessages(chatId);
+          this.patchSplitMessages(chatId, () => msgs);
+        } catch {
+          // ignore
+        }
+      }
       if (isCurrentStream && !abort.signal.aborted) {
         this.reportTeamChatOutcome(chatId, streamErrored ? 'blocked' : 'completed');
       }
@@ -2723,12 +2843,24 @@ class AppStore {
 
   async regenerateLastMessage() {
     const chatId = this.activeChatId;
-    if (!chatId || this.isChatStreaming(chatId)) return;
+    if (!chatId) return;
+    await this.regenerateChat(chatId);
+  }
 
-    // Optimistically drop last assistant message
-    if (this.messages.length > 0 && this.messages[this.messages.length - 1].role === 'assistant') {
-      this.messages = this.messages.slice(0, -1);
+  /** Regenerates the reply to `chatId`'s last user message; works for split/background chats too. */
+  async regenerateChat(chatId: string): Promise<boolean> {
+    if (this.isChatStreaming(chatId)) return false;
+    const chat = this.chats.find((c) => c.id === chatId) ?? null;
+    const model = chatId === this.activeChatId ? this.activeModel : chat?.model || this.activeModel;
+    const agentId = chat?.agent_id || this.activeAgentId;
+
+    const dropTrailingAssistant = (list: ChatMessage[]) =>
+      list.length > 0 && list[list.length - 1].role === 'assistant' ? list.slice(0, -1) : list;
+    if (this.activeChatId === chatId) {
+      this.messages = dropTrailingAssistant(this.messages);
     }
+    this.patchSplitMessages(chatId, dropTrailingAssistant);
+    this.clearSendFailure(chatId);
 
     const abort = new AbortController();
     this.streamAborts.set(chatId, abort);
@@ -2736,10 +2868,22 @@ class AppStore {
     this.activeStreams = startChatStream(this.activeStreams, chatId, 'sse');
 
     let streamErrored = false;
+    const recordFailure = (reason: string) => {
+      const lastUser = [...this.getChatMessages(chatId)].reverse().find((m) => m.role === 'user');
+      this.recordSendFailure({
+        chatId,
+        messageId: lastUser?.id,
+        prompt: lastUser?.content ?? '',
+        model,
+        agentId,
+        kind: 'agent',
+        reason
+      });
+    };
     try {
       await api.regenerateMessage(
         chatId,
-        { model: this.activeModel },
+        { model },
         {
           onChatUpdated: (updated) => this.upsertChat(updated),
           onDelta: (text) => {
@@ -2765,12 +2909,16 @@ class AppStore {
                 this.messages = [...this.messages, assistantMsg];
               }
             }
+            if (assistantMsg) {
+              this.patchSplitMessages(chatId, (list) => appendMessageOnce(list, assistantMsg));
+            }
             this.markChatUnread(chatId);
+            this.notifyChatFinished(chatId, assistantMsg?.content);
           },
           onError: (err) => {
             this.flushPendingDeltas(chatId);
             streamErrored = true;
-            this.showErrorToast(err);
+            recordFailure(err);
           }
         },
         abort.signal
@@ -2778,7 +2926,7 @@ class AppStore {
     } catch (e: any) {
       if (e?.name !== 'AbortError') {
         streamErrored = true;
-        this.showErrorToast(e?.message || 'Regeneration failed');
+        recordFailure(e?.message || 'Regeneration failed');
       }
     } finally {
       this.flushPendingDeltas(chatId);
@@ -2792,13 +2940,14 @@ class AppStore {
         void this.refreshActiveDiff();
         void this.refreshChatMarkdownFiles(chatId);
       }
-      if (this.activeAgentId === 'agy') {
+      if (agentId === 'agy') {
         void this.refreshAntigravityUsage(true);
       }
       if (isCurrentStream && !abort.signal.aborted && !streamErrored) {
         this.drainNextQueuedMessage(chatId);
       }
     }
+    return !streamErrored;
   }
 
   async stopGeneration(targetChatId?: string) {
@@ -2877,7 +3026,8 @@ class AppStore {
   // Permissions (ACP request_permission)
   async refreshPermissions() {
     try {
-      this.pendingPermissions = await api.listPermissions();
+      const list = await api.listPermissions();
+      this.pendingPermissions = list.filter((req) => !this.autoApproveFromRule(req));
     } catch {
       // ignore background error
     }
@@ -3584,6 +3734,448 @@ class AppStore {
     } finally {
       this.antigravityUsageLoading = false;
     }
+  }
+
+  private enqueueMessage(
+    chatId: string,
+    payload: {
+      content: string;
+      attachments: Attachment[];
+      contextItems: AttachedContextItem[];
+      model: string;
+      agentId: string;
+    }
+  ) {
+    this.nextQueueSeq += 1;
+    const queued: QueuedMessage = {
+      id: `q-${Date.now()}-${this.nextQueueSeq}`,
+      chatId,
+      content: payload.content,
+      attachments: [...payload.attachments],
+      contextItems: [...payload.contextItems],
+      model: payload.model,
+      agentId: payload.agentId,
+      createdAt: Date.now()
+    };
+    this.queuedMessagesByChat = enqueueChatMessage(this.queuedMessagesByChat, queued);
+  }
+
+  // --- #1 Inline send & agent failures ---------------------------------------
+
+  private sendFailureKey(chatId: string | null | undefined): string {
+    return getComposerDraftKey(chatId === undefined ? this.activeChatId : chatId);
+  }
+
+  /** Defaults to the active chat (or the new-chat draft when no chat is active). */
+  getSendFailure(chatId?: string | null): SendFailure | null {
+    return this.sendFailures[this.sendFailureKey(chatId)] ?? null;
+  }
+
+  clearSendFailure(chatId?: string | null) {
+    const key = this.sendFailureKey(chatId);
+    if (!(key in this.sendFailures)) return;
+    const next = { ...this.sendFailures };
+    delete next[key];
+    this.sendFailures = next;
+  }
+
+  /** Main-chat panes render failures inline; anything else (side chats, background chats, Team view) still gets a toast. */
+  private isChatPaneVisible(chatKey: string): boolean {
+    if (this.workspaceView !== 'chat') return false;
+    return chatKey === getComposerDraftKey(this.activeChatId) || chatKey === this.splitChatId;
+  }
+
+  private recordSendFailure(failure: Omit<SendFailure, 'id' | 'timestamp'>) {
+    const entry: SendFailure = {
+      ...failure,
+      id: `sf-${Date.now()}-${++this.sendFailureSeq}`,
+      timestamp: new Date().toISOString()
+    };
+    this.sendFailures = { ...this.sendFailures, [failure.chatId]: entry };
+    if (!this.isChatPaneVisible(failure.chatId)) {
+      const title = this.chats.find((c) => c.id === failure.chatId)?.title;
+      this.showErrorToast(title ? `${title}: ${failure.reason}` : failure.reason);
+    }
+  }
+
+  /** Clears the failure and retries: regenerates when the prompt was persisted, otherwise resends it. */
+  async retrySendFailure(chatId?: string | null): Promise<string | null> {
+    const failure = this.getSendFailure(chatId);
+    if (!failure) return null;
+    if (failure.chatId === NEW_CHAT_DRAFT_KEY) {
+      this.clearSendFailure(NEW_CHAT_DRAFT_KEY);
+      if (this.activeChatId !== null) this.newChat();
+      return this.sendMessage(failure.prompt, failure.attachments ?? [], failure.contextItems);
+    }
+    if (this.isChatStreaming(failure.chatId)) return null;
+    this.clearSendFailure(failure.chatId);
+    if (failure.kind === 'agent' && failure.messageId) {
+      return (await this.regenerateChat(failure.chatId)) ? failure.chatId : null;
+    }
+    return this.sendMessageToChat(
+      failure.chatId,
+      failure.prompt,
+      failure.attachments ?? [],
+      failure.contextItems ?? []
+    );
+  }
+
+  // --- #13 Background tasks & OS notifications -------------------------------
+
+  private bindElectronListeners() {
+    if (this.electronListenersBound || typeof window === 'undefined') return;
+    const bridge = window.clankers ?? window.electronAPI;
+    if (!bridge) return;
+    this.electronListenersBound = true;
+    bridge.onNotificationOpenChat?.((payload) => {
+      if (payload?.chatId) void this.openChatFromNotification(payload.chatId);
+    });
+    bridge.onQuickEntrySubmit?.((payload) => {
+      void this.submitQuickEntry(payload);
+    });
+  }
+
+  private notifyOs(chatId: string, body: string) {
+    if (typeof window === 'undefined') return;
+    const notify = window.clankers?.notify ?? window.electronAPI?.notify;
+    if (!notify) return;
+    const chat = this.chats.find((c) => c.id === chatId);
+    const title = chat?.title && chat.title !== 'New Chat' ? chat.title : 'Roger';
+    // Best-effort: the main process decides whether to show it (skips when Roger is focused).
+    Promise.resolve()
+      .then(() => notify({ title, body, chatId }))
+      .catch(() => {});
+  }
+
+  private notifyChatFinished(chatId: string, reply?: string | null) {
+    const chat = this.chats.find((c) => c.id === chatId);
+    if (chat?.parent_chat_id) return;
+    const preview = (reply ?? '').replace(/\s+/g, ' ').trim();
+    this.notifyOs(chatId, preview ? preview.slice(0, 140) : 'Finished');
+  }
+
+  private notifyChatNeedsInput(chatId: string, detail?: string | null) {
+    const text = (detail ?? '').trim();
+    this.notifyOs(chatId, text ? `Needs your input: ${text.slice(0, 120)}` : 'Needs your input');
+  }
+
+  async openChatFromNotification(chatId: string) {
+    const chat = this.chats.find((c) => c.id === chatId);
+    if (!chat) {
+      this.showErrorToast('That chat is no longer available');
+      return;
+    }
+    this.settingsOpen = false;
+    if (chat.parent_chat_id) {
+      await this.openSideChat(chatId);
+      return;
+    }
+    await this.selectChat(chatId);
+  }
+
+  /** Quick-entry window submit (forwarded by the Electron main process). */
+  async submitQuickEntry(payload: { text: string; target: 'current' | 'new' }): Promise<string | null> {
+    const text = (payload?.text ?? '').trim();
+    if (!text) return null;
+    if (payload.target === 'new' || !this.activeChatId) {
+      this.newChat();
+    }
+    this.workspaceView = 'chat';
+    return this.sendMessage(text, [], []);
+  }
+
+  // --- #14 Transcript detail modes -------------------------------------------
+
+  setTranscriptDetailMode(mode: TranscriptDetailMode) {
+    this.transcriptDetailMode = mode;
+    saveTranscriptDetailMode(mode);
+  }
+
+  cycleTranscriptDetailMode(): TranscriptDetailMode {
+    const next = nextTranscriptDetailMode(this.transcriptDetailMode);
+    this.setTranscriptDetailMode(next);
+    return next;
+  }
+
+  // --- #15 Discoverable side chats -------------------------------------------
+
+  /** Opens the side-chat drawer for the active (or given) chat with no quoted passage. */
+  async startEmptySideChat(chatId?: string): Promise<boolean> {
+    const targetId = chatId ?? this.activeChatId;
+    if (!targetId) return false;
+    const target = this.chats.find((c) => c.id === targetId);
+    // Side chats don't nest: starting one from a side chat branches its parent.
+    const parentId = target?.parent_chat_id ?? targetId;
+    if (parentId !== this.activeChatId) {
+      await this.selectChat(parentId);
+      if (this.activeChatId !== parentId) return false;
+    }
+    this.activeSideChatId = null;
+    this.sideChatMessages = [];
+    this.pendingSideChat = {
+      parentChatId: parentId,
+      quotedText: '',
+      sourceMessageId: null,
+      questionTarget: null
+    };
+    this.contextDrawerTab = 'sidechat';
+    this.contextDrawerOpen = true;
+    this.persistUiState();
+    return true;
+  }
+
+  // --- #16 Tiered approvals --------------------------------------------------
+
+  private projectForChat(chatId: string | null | undefined): { projectId: string; projectName: string } {
+    const chat = chatId ? this.chats.find((c) => c.id === chatId) : undefined;
+    const projectId = chat?.project_id ?? '';
+    const projectName = projectId ? (this.projects.find((p) => p.id === projectId)?.name ?? '') : '';
+    return { projectId, projectName };
+  }
+
+  /** Session rules win over persisted ones so a revoke of the 'always' rule is immediately honest. */
+  findApprovalRuleFor(request: PermissionRequestEvent): SavedApprovalRule | null {
+    const { projectId } = this.projectForChat(request.chat_id);
+    return (
+      findMatchingApprovalRule(request, projectId, this.sessionApprovals) ??
+      findMatchingApprovalRule(request, projectId, this.savedApprovals)
+    );
+  }
+
+  recordApprovalRule(
+    request: PermissionRequestEvent,
+    scope: ApprovalScope,
+    overrides: { toolKey?: string; label?: string } = {}
+  ): SavedApprovalRule {
+    const { projectId, projectName } = this.projectForChat(request.chat_id);
+    // 'always' rules are keyed by project; project-less chats fall back to the session tier.
+    const effectiveScope: ApprovalScope = scope === 'always' && !projectId ? 'session' : scope;
+    const rule = createApprovalRule({
+      projectId,
+      projectName,
+      toolKey: overrides.toolKey ?? buildApprovalToolKey(request),
+      label: overrides.label ?? (request.title.trim() || request.kind),
+      scope: effectiveScope
+    });
+    if (effectiveScope === 'always') {
+      this.savedApprovals = upsertApprovalRule(this.savedApprovals, rule);
+      saveSavedApprovals(this.savedApprovals);
+    } else {
+      this.sessionApprovals = upsertApprovalRule(this.sessionApprovals, rule);
+    }
+    return rule;
+  }
+
+  revokeSavedApproval(ruleId: string) {
+    if (this.savedApprovals.some((r) => r.id === ruleId)) {
+      this.savedApprovals = this.savedApprovals.filter((r) => r.id !== ruleId);
+      saveSavedApprovals(this.savedApprovals);
+    }
+    this.sessionApprovals = this.sessionApprovals.filter((r) => r.id !== ruleId);
+  }
+
+  clearSavedApprovalsForProject(projectId: string) {
+    this.savedApprovals = this.savedApprovals.filter((r) => r.projectId !== projectId);
+    saveSavedApprovals(this.savedApprovals);
+    this.sessionApprovals = this.sessionApprovals.filter((r) => r.projectId !== projectId);
+  }
+
+  /**
+   * Answers a permission request by tier. 'session'/'always' record a rule and answer with an
+   * allow-once option (see pickRuleApprovalOption for why).
+   */
+  async respondPermissionWithTier(
+    request: PermissionRequestEvent,
+    tier: PermissionOptionTier,
+    option?: PermissionOption
+  ) {
+    if (tier === 'deny') {
+      if (option) {
+        await this.respondPermission(request.id, 'selected', option.option_id);
+      } else {
+        await this.respondPermission(request.id, 'cancelled');
+      }
+      return;
+    }
+    if (tier === 'session' || tier === 'always') {
+      this.recordApprovalRule(request, tier);
+    }
+    const chosen = tier === 'once' && option ? option : pickRuleApprovalOption(request.options);
+    if (!chosen) {
+      this.showErrorToast('This request has no allow option');
+      return;
+    }
+    await this.respondPermission(request.id, 'selected', chosen.option_id);
+  }
+
+  /** Returns true when a session/always rule answered the request, so it never reaches the UI. */
+  private autoApproveFromRule(request: PermissionRequestEvent): boolean {
+    if (!this.findApprovalRuleFor(request)) return false;
+    const option = pickRuleApprovalOption(request.options);
+    if (!option) return false;
+    void api
+      .respondPermission(request.id, { outcome: 'selected', option_id: option.option_id })
+      .catch(() => {
+        // Surface the request for a manual answer rather than leaving the agent hanging.
+        if (!this.pendingPermissions.some((p) => p.id === request.id)) {
+          this.pendingPermissions = [...this.pendingPermissions, request];
+        }
+      });
+    return true;
+  }
+
+  // --- #17 Per-turn diff filter ----------------------------------------------
+
+  async openDiffForTurn(chatId: string, messageId: string, files: string[], label?: string) {
+    if (chatId !== this.activeChatId) {
+      await this.selectChat(chatId);
+      if (this.activeChatId !== chatId) return;
+    }
+    this.diffTurnFilter = {
+      chatId,
+      messageId,
+      files: [...new Set(files.filter(Boolean))],
+      label
+    };
+    this.changesView = 'diff';
+    this.contextDrawerTab = 'diff';
+    this.contextDrawerOpen = true;
+    this.persistUiState();
+  }
+
+  clearDiffTurnFilter() {
+    this.diffTurnFilter = null;
+  }
+
+  // --- #18 Split view --------------------------------------------------------
+
+  getChat(chatId: string | null | undefined): Chat | null {
+    if (!chatId) return null;
+    return this.chats.find((c) => c.id === chatId) ?? null;
+  }
+
+  getChatMessages(chatId: string | null | undefined): ChatMessage[] {
+    if (!chatId) return [];
+    if (chatId === this.activeChatId) return this.messages;
+    if (chatId === this.activeSideChatId) return this.sideChatMessages;
+    return this.splitMessages[chatId] ?? [];
+  }
+
+  getChatStream(chatId: string | null | undefined): ChatStreamState | null {
+    return chatId ? (this.activeStreams[chatId] ?? null) : null;
+  }
+
+  getChatPermissions(chatId: string | null | undefined): PermissionRequestEvent[] {
+    return chatId ? this.pendingPermissions.filter((p) => p.chat_id === chatId) : [];
+  }
+
+  getChatApprovals(chatId: string | null | undefined): ApprovalRequestRecord[] {
+    return chatId ? this.pendingApprovals.filter((a) => a.chat_id === chatId) : [];
+  }
+
+  private patchSplitMessages(chatId: string, update: (list: ChatMessage[]) => ChatMessage[]) {
+    if (chatId !== this.splitChatId || chatId === this.activeChatId) return;
+    const current = this.splitMessages[chatId];
+    if (!current) return;
+    this.splitMessages = { ...this.splitMessages, [chatId]: update(current) };
+  }
+
+  /** Called by selectChat when the split chat becomes active: the old active chat moves beside it. */
+  private swapActiveIntoSplit(chatId: string): ChatMessage[] {
+    const cached = this.splitMessages[chatId] ?? [];
+    const previousId = this.activeChatId;
+    this.splitLoadSeq += 1;
+    this.splitMessagesLoading = false;
+    if (previousId) {
+      this.splitChatId = previousId;
+      this.splitMessages = { [previousId]: this.messages };
+    } else {
+      this.splitChatId = null;
+      this.splitMessages = {};
+    }
+    return cached;
+  }
+
+  /** Loads messages for any chat without changing activeChatId. */
+  async loadChatMessages(chatId: string): Promise<ChatMessage[]> {
+    const loaded = await api.listMessages(chatId);
+    if (chatId === this.activeChatId) {
+      this.messages = mergeLoadedMessages(loaded, this.messages, chatId);
+      return this.messages;
+    }
+    if (chatId === this.splitChatId) {
+      const merged = mergeLoadedMessages(loaded, this.splitMessages[chatId] ?? [], chatId);
+      this.splitMessages = { ...this.splitMessages, [chatId]: merged };
+      return merged;
+    }
+    return loaded;
+  }
+
+  /** Sends to any chat without changing activeChatId; queues while that chat is streaming. */
+  async sendMessageToChat(
+    chatId: string,
+    content: string,
+    attachments: Attachment[] = [],
+    contextItems?: AttachedContextItem[]
+  ): Promise<string | null> {
+    if (chatId === this.activeChatId) {
+      return this.sendMessage(content, attachments, contextItems ?? []);
+    }
+    if (!this.ready && this.initPromise) {
+      await this.initPromise;
+    }
+    const chat = this.chats.find((c) => c.id === chatId);
+    if (!chat) return null;
+    const items = contextItems ?? [];
+    if (!content.trim() && attachments.length === 0 && items.length === 0) return null;
+    const model = chat.model || this.activeModel;
+    const agentId = chat.agent_id || this.activeAgentId;
+    if (this.isChatStreaming(chatId)) {
+      this.enqueueMessage(chatId, { content, attachments, contextItems: items, model, agentId });
+      return chatId;
+    }
+    this.startMessageStream(chatId, { content, model, agentId, attachments, contextItems: items });
+    return chatId;
+  }
+
+  async openChatBeside(chatId: string): Promise<boolean> {
+    const chat = this.chats.find((c) => c.id === chatId);
+    if (!chat || chat.parent_chat_id || chatId === this.activeChatId) return false;
+    this.workspaceView = 'chat';
+    this.markChatRead(chatId);
+    const seq = ++this.splitLoadSeq;
+    this.splitChatId = chatId;
+    this.splitMessages = { [chatId]: this.splitMessages[chatId] ?? [] };
+    this.splitMessagesLoading = true;
+    try {
+      const loaded = await api.listMessages(chatId);
+      if (seq === this.splitLoadSeq && this.splitChatId === chatId) {
+        this.splitMessages = {
+          [chatId]: mergeLoadedMessages(loaded, this.splitMessages[chatId] ?? [], chatId)
+        };
+      }
+    } catch (e: any) {
+      if (seq === this.splitLoadSeq && this.splitChatId === chatId) {
+        this.showErrorToast(e?.message || 'Failed to load messages');
+      }
+    } finally {
+      if (seq === this.splitLoadSeq) this.splitMessagesLoading = false;
+    }
+    return true;
+  }
+
+  closeSplitView() {
+    this.splitLoadSeq += 1;
+    this.splitChatId = null;
+    this.splitMessages = {};
+    this.splitMessagesLoading = false;
+  }
+
+  /** Makes the split chat active and moves the active chat beside it (see swapActiveIntoSplit). */
+  async swapSplitChats() {
+    const splitId = this.splitChatId;
+    if (!splitId) return;
+    await this.selectChat(splitId);
   }
 }
 
