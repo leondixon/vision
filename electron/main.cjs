@@ -34,10 +34,18 @@ app.setName(APP_NAME);
 // Preserve existing Clankers userData directory (settings.json, window-state.json, localStorage)
 app.setPath('userData', path.join(app.getPath('appData'), 'Clankers'));
 
+function resolveAppIconPath(platform = process.platform, baseDir = __dirname) {
+  if (platform === 'darwin') {
+    const macIconPath = path.join(baseDir, 'icon-mac.png');
+    if (fs.existsSync(macIconPath)) return macIconPath;
+  }
+  return path.join(baseDir, 'icon.png');
+}
+
 let cachedAppIcon;
 function getAppIcon() {
   if (cachedAppIcon !== undefined) return cachedAppIcon;
-  const icon = nativeImage.createFromPath(path.join(__dirname, 'icon.png'));
+  const icon = nativeImage.createFromPath(resolveAppIconPath());
   cachedAppIcon = icon && !icon.isEmpty() ? icon : null;
   return cachedAppIcon;
 }
@@ -1408,7 +1416,7 @@ if (gotSingleInstanceLock) {
   });
 
   app.whenReady().then(async () => {
-    if (process.platform === 'darwin' && app.dock) {
+    if (process.platform === 'darwin' && app.dock && !app.isPackaged) {
       const appIcon = getAppIcon();
       if (appIcon) {
         app.dock.setIcon(appIcon);
