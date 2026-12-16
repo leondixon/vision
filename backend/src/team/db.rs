@@ -181,6 +181,30 @@ fn cleanup_legacy_seeded_data(conn: &Connection) -> Result<(), String> {
         [],
     )
     .map_err(|e| format!("cleanup legacy starter messages: {e}"))?;
+    // Clean up any orphaned triggers, action cards, and persona messages left behind
+    // by removed built-in bots or previously deleted personas.
+    conn.execute(
+        "DELETE FROM team_triggers WHERE persona_id NOT IN (SELECT id FROM team_personas)",
+        [],
+    )
+    .map_err(|e| format!("cleanup orphaned team triggers: {e}"))?;
+    conn.execute(
+        "DELETE FROM team_action_cards
+         WHERE message_id IN (
+             SELECT id FROM team_messages
+             WHERE persona_id IS NOT NULL
+               AND persona_id NOT IN (SELECT id FROM team_personas)
+         )",
+        [],
+    )
+    .map_err(|e| format!("cleanup orphaned team action cards: {e}"))?;
+    conn.execute(
+        "DELETE FROM team_messages
+         WHERE persona_id IS NOT NULL
+           AND persona_id NOT IN (SELECT id FROM team_personas)",
+        [],
+    )
+    .map_err(|e| format!("cleanup orphaned team messages: {e}"))?;
     Ok(())
 }
 
@@ -771,6 +795,16 @@ pub fn delete_persona(db: &Database, id: &str) -> Result<(), DeletePersonaError>
     db.with_conn(|conn| {
         conn.execute("DELETE FROM team_triggers WHERE persona_id = ?1", params![id])
             .map_err(|e| e.to_string())?;
+        conn.execute(
+            "DELETE FROM team_action_cards WHERE message_id IN (SELECT id FROM team_messages WHERE persona_id = ?1)",
+            params![id],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "DELETE FROM team_messages WHERE persona_id = ?1",
+            params![id],
+        )
+        .map_err(|e| e.to_string())?;
         conn.execute("DELETE FROM team_personas WHERE id = ?1", params![id])
             .map_err(|e| e.to_string())?;
         Ok(())
@@ -1742,7 +1776,30 @@ mod tests {
             INSERT INTO team_messages (id, author_kind, persona_id, text, created_at)
             VALUES
                 ('team-msg-1', 'persona', 'pm', 'Seeded message', '2026-01-01T00:00:00Z'),
+                ('pm-real-msg', 'persona', 'pm', 'Real check from removed builtin', '2026-01-01T01:00:00Z'),
+                ('orphan-msg', 'persona', 'deleted-bot', 'Leftover from deleted bot', '2026-01-01T02:00:00Z'),
+                ('legacy-custom-msg', 'persona', 'legacy-custom', 'Custom bot message', '2026-01-01T03:00:00Z'),
                 ('custom-msg-1', 'user', NULL, 'User message', '2026-01-02T00:00:00Z');
+            CREATE TABLE team_action_cards (
+                id TEXT PRIMARY KEY,
+                message_id TEXT NOT NULL UNIQUE REFERENCES team_messages(id) ON DELETE CASCADE,
+                kind TEXT NOT NULL,
+                ref_code TEXT NOT NULL,
+                title TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                tags_json TEXT NOT NULL DEFAULT '[]',
+                suggested_prompt TEXT NOT NULL DEFAULT '',
+                context_item_json TEXT,
+                status TEXT NOT NULL DEFAULT 'pending',
+                started_chat_id TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            INSERT INTO team_action_cards (id, message_id, kind, ref_code, title, summary, status, created_at, updated_at)
+            VALUES
+                ('card-pm', 'pm-real-msg', 'linear', 'ENG-1', 'PM card', 'Summary', 'pending', '2026-01-01T01:00:00Z', '2026-01-01T01:00:00Z'),
+                ('card-orphan', 'orphan-msg', 'linear', 'ENG-2', 'Orphan card', 'Summary', 'pending', '2026-01-01T02:00:00Z', '2026-01-01T02:00:00Z'),
+                ('card-custom', 'legacy-custom-msg', 'linear', 'ENG-3', 'Custom card', 'Summary', 'pending', '2026-01-01T03:00:00Z', '2026-01-01T03:00:00Z');
             ",
         )
         .unwrap();
@@ -1753,19 +1810,96 @@ mod tests {
         assert!(get_persona_on_conn(&conn, "pm").unwrap().is_none());
         assert!(get_persona_on_conn(&conn, "eng").unwrap().is_none());
         assert!(get_persona_on_conn(&conn, "qa").unwrap().is_none());
-        // User-created custom persona and user message are preserved
+        // User-created custom persona, its message/card, and user messages are preserved
         assert_eq!(
             get_persona_on_conn(&conn, "legacy-custom").unwrap().unwrap().avatar,
             None
         );
         let msg_ids: Vec<String> = conn
-            .prepare("SELECT id FROM team_messages")
+            .prepare("SELECT id FROM team_messages ORDER BY created_at ASC")
             .unwrap()
             .query_map([], |r| r.get(0))
             .unwrap()
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
-        assert_eq!(msg_ids, vec!["custom-msg-1".to_string()]);
+        assert_eq!(
+            msg_ids,
+            vec!["legacy-custom-msg".to_string(), "custom-msg-1".to_string()]
+        );
+        let card_ids: Vec<String> = conn
+            .prepare("SELECT id FROM team_action_cards ORDER BY created_at ASC")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(card_ids, vec!["card-custom".to_string()]);
+    }
+
+    #[test]
+    fn test_delete_persona_removes_messages_and_action_cards() {
+        let db = Database::open_in_memory().unwrap();
+        let doomed = create_persona(
+            &db,
+            CreatePersonaReq {
+                name: "Doomed Bot".into(),
+                role: "Ops".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let keeper = create_persona(
+            &db,
+            CreatePersonaReq {
+                name: "Keeper Bot".into(),
+                role: "QA".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let doomed_msg = create_message(
+            &db,
+            "persona",
+            Some(&doomed.id),
+            "Suggestion from doomed bot",
+            Some(NewActionCard {
+                kind: "linear".into(),
+                ref_code: "OPS-1".into(),
+                title: "Doomed card".into(),
+                summary: "Should be removed".into(),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        let keeper_msg = create_message(
+            &db,
+            "persona",
+            Some(&keeper.id),
+            "Suggestion from keeper bot",
+            Some(NewActionCard {
+                kind: "linear".into(),
+                ref_code: "QA-1".into(),
+                title: "Keeper card".into(),
+                summary: "Should remain".into(),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        let user_msg = create_message(&db, "user", None, "Hello bots", None).unwrap();
+
+        delete_persona(&db, &doomed.id).unwrap();
+
+        let remaining_msgs = list_messages(&db).unwrap();
+        let remaining_ids: Vec<&str> = remaining_msgs.iter().map(|m| m.id.as_str()).collect();
+        assert!(!remaining_ids.contains(&doomed_msg.id.as_str()));
+        assert!(remaining_ids.contains(&keeper_msg.id.as_str()));
+        assert!(remaining_ids.contains(&user_msg.id.as_str()));
+
+        let doomed_card_id = doomed_msg.action_card.unwrap().id;
+        let keeper_card_id = keeper_msg.action_card.unwrap().id;
+        assert!(get_card(&db, &doomed_card_id).unwrap().is_none());
+        assert!(get_card(&db, &keeper_card_id).unwrap().is_some());
     }
 
     #[test]

@@ -164,16 +164,28 @@ class TeamStore {
     );
   }
 
+  private personaIdSet = $derived(new Set(this.rawPersonas.map((p) => p.id)));
+
   get pendingCount(): number {
     let count = 0;
     for (const msg of this.messages) {
-      if (msg.actionCard?.status === 'pending') count += 1;
+      if (
+        msg.actionCard?.status === 'pending' &&
+        msg.personaId != null &&
+        this.personaIdSet.has(msg.personaId)
+      ) {
+        count += 1;
+      }
     }
     return count;
   }
 
   get filteredMessages(): TeamMessage[] {
-    if (this.selectedPersona === 'all') return this.messages;
+    if (this.selectedPersona === 'all') {
+      return this.messages.filter(
+        (m) => m.authorKind === 'user' || (m.personaId != null && this.personaIdSet.has(m.personaId))
+      );
+    }
     return this.messages.filter(
       (m) => m.authorKind === 'user' || m.personaId === this.selectedPersona
     );
@@ -192,7 +204,14 @@ class TeamStore {
     const seen = this.lastSeenAt;
     let count = 0;
     for (const msg of this.messages) {
-      if (msg.authorKind === 'persona' && msg.createdAt > seen) count += 1;
+      if (
+        msg.authorKind === 'persona' &&
+        msg.personaId != null &&
+        this.personaIdSet.has(msg.personaId) &&
+        msg.createdAt > seen
+      ) {
+        count += 1;
+      }
     }
     return count;
   }
@@ -676,6 +695,8 @@ class TeamStore {
 
   private removePersona(id: string) {
     this.rawPersonas = this.rawPersonas.filter((p) => p.id !== id);
+    this.messages = this.messages.filter((m) => m.personaId !== id);
+    this.recentTriggers = this.recentTriggers.filter((t) => t.personaId !== id);
     this.runningPersonaIds = this.runningPersonaIds.filter((x) => x !== id);
     if (this.selectedPersona === id) this.selectedPersona = 'all';
   }
