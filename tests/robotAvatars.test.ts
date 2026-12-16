@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { inflateSync } from 'node:zlib';
 import {
   AVATAR_COLOR_THEMES,
   ROBOT_AVATARS,
@@ -116,5 +117,168 @@ describe('AVATAR_COLOR_THEMES & swarm member avatars', () => {
     const standalone = resolveSwarmMemberAvatar('swarm-1', 'lane-b');
     expect(isRobotAvatarId(standalone.avatar)).toBe(true);
     expect(standalone.accent).toMatch(/^#[0-9a-f]{6}$/i);
+  });
+});
+
+interface DecodedPng {
+  width: number;
+  height: number;
+  colorType: number;
+  bitDepth: number;
+  px: Uint8Array;
+}
+
+function decodePng(file: string): DecodedPng {
+  const buf = readFileSync(file);
+  expect(buf.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))).toBe(true);
+  let pos = 8;
+  let width = 0;
+  let height = 0;
+  let colorType = 0;
+  let bitDepth = 0;
+  const idat: Buffer[] = [];
+  while (pos < buf.length) {
+    const len = buf.readUInt32BE(pos);
+    const type = buf.toString('ascii', pos + 4, pos + 8);
+    const data = buf.subarray(pos + 8, pos + 8 + len);
+    if (type === 'IHDR') {
+      width = data.readUInt32BE(0);
+      height = data.readUInt32BE(4);
+      bitDepth = data[8];
+      colorType = data[9];
+    }
+    if (type === 'IDAT') idat.push(data);
+    pos += 12 + len;
+  }
+  const bpp = 4;
+  const stride = width * bpp;
+  const raw = inflateSync(Buffer.concat(idat));
+  const px = new Uint8Array(width * height * bpp);
+  for (let y = 0; y < height; y++) {
+    const filter = raw[y * (stride + 1)];
+    for (let i = 0; i < stride; i++) {
+      const cur = raw[y * (stride + 1) + 1 + i];
+      const a = i >= bpp ? px[y * stride + i - bpp] : 0;
+      const b = y > 0 ? px[(y - 1) * stride + i] : 0;
+      const c = i >= bpp && y > 0 ? px[(y - 1) * stride + i - bpp] : 0;
+      let pred = 0;
+      if (filter === 1) pred = a;
+      else if (filter === 2) pred = b;
+      else if (filter === 3) pred = (a + b) >> 1;
+      else if (filter === 4) {
+        const p = a + b - c;
+        const pa = Math.abs(p - a);
+        const pb = Math.abs(p - b);
+        const pc = Math.abs(p - c);
+        pred = pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+      }
+      px[y * stride + i] = (cur + pred) & 0xff;
+    }
+  }
+  return { width, height, colorType, bitDepth, px };
+}
+
+const GRID = 16;
+const CELL = 16;
+const INKS: Record<string, string> = {
+  '00000000': '.',
+  d49a24ff: 'B',
+  a8721cff: 'M',
+  ead292ff: 'H',
+  '151619ff': 'V'
+};
+
+function rgbaHex(px: Uint8Array, i: number): string {
+  return Array.from(px.subarray(i, i + 4), (v) => v.toString(16).padStart(2, '0')).join('');
+}
+
+/** Collapses a 256×256 sprite to its 16×16 logical grid, failing on any non-uniform cell. */
+function logicalGrid(png: DecodedPng): string[][] {
+  const grid: string[][] = [];
+  for (let r = 0; r < GRID; r++) {
+    const row: string[] = [];
+    for (let c = 0; c < GRID; c++) {
+      const first = rgbaHex(png.px, ((r * CELL) * png.width + c * CELL) * 4);
+      for (let y = 0; y < CELL; y++) {
+        for (let x = 0; x < CELL; x++) {
+          const at = rgbaHex(png.px, ((r * CELL + y) * png.width + c * CELL + x) * 4);
+          if (at !== first) throw new Error(`cell (${r},${c}) is not uniform: ${first} vs ${at}`);
+        }
+      }
+      row.push(first);
+    }
+    grid.push(row);
+  }
+  return grid;
+}
+
+describe('robot avatar PNG assets', () => {
+  const sprites = ROBOT_AVATARS.map((a) => {
+    const png = decodePng(resolve(import.meta.dir, '..', 'public', 'avatars', `${a.id}.png`));
+    return { id: a.id, png, grid: logicalGrid(png) };
+  });
+
+  test('are 256×256 8-bit RGBA PNGs on an exact 16×16 logical grid', () => {
+    for (const { png, grid } of sprites) {
+      expect(png.width).toBe(256);
+      expect(png.height).toBe(256);
+      expect(png.colorType).toBe(6);
+      expect(png.bitDepth).toBe(8);
+      expect(grid).toHaveLength(GRID);
+    }
+  });
+
+  test('use only the transparent + 4-ink palette (no dead #45220d brown)', () => {
+    for (const { id, grid } of sprites) {
+      for (const cell of grid.flat()) {
+        expect(cell.startsWith('45220d')).toBe(false);
+        if (!(cell in INKS)) throw new Error(`${id}: unexpected colour #${cell}`);
+      }
+    }
+  });
+
+  test('keep the outer ring and rounded-mask corners fully transparent', () => {
+    for (const { id, grid } of sprites) {
+      for (let i = 0; i < GRID; i++) {
+        for (const [r, c] of [[0, i], [GRID - 1, i], [i, 0], [i, GRID - 1]]) {
+          if (grid[r][c] !== '00000000') throw new Error(`${id}: opaque ring cell (${r},${c})`);
+        }
+      }
+      for (const [r, c] of [[1, 1], [1, 14], [14, 1], [14, 14]]) {
+        if (grid[r][c] !== '00000000') throw new Error(`${id}: opaque corner cell (${r},${c})`);
+      }
+      expect(grid.flat().filter((cell) => cell !== '00000000').length).toBeGreaterThan(40);
+    }
+  });
+
+  test('are perfectly mirror-symmetric across the vertical midline', () => {
+    for (const { id, grid } of sprites) {
+      grid.forEach((row, r) => {
+        for (let c = 0; c < GRID / 2; c++) {
+          if (row[c] !== row[GRID - 1 - c]) throw new Error(`${id}: row ${r} col ${c} breaks symmetry`);
+        }
+      });
+    }
+  });
+
+  test('never place VOID on the silhouette edge where it vanishes into the plate', () => {
+    for (const { id, grid } of sprites) {
+      for (let r = 1; r < GRID - 1; r++) {
+        for (let c = 1; c < GRID - 1; c++) {
+          if (INKS[grid[r][c]] !== 'V') continue;
+          for (const [nr, nc] of [[r - 1, c], [r + 1, c], [r, c - 1], [r, c + 1]]) {
+            if (grid[nr][nc] === '00000000') throw new Error(`${id}: VOID at (${r},${c}) touches exterior`);
+          }
+        }
+      }
+    }
+  });
+
+  test('every sprite has a BASE body and VOID face cavities', () => {
+    for (const { id, grid } of sprites) {
+      const inks = new Set(grid.flat().map((cell) => INKS[cell]));
+      if (!inks.has('V')) throw new Error(`${id}: no VOID cavities (eyes/mouth)`);
+      if (!inks.has('B')) throw new Error(`${id}: no BASE body`);
+    }
   });
 });
