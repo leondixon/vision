@@ -25,6 +25,11 @@ export const SECTIONS: SectionMeta[] = [
   },
   { id: 'agents', label: 'Agents', description: 'ACP and CLI coding agents configured in agents.json.' },
   {
+    id: 'mcp',
+    label: 'MCP Servers',
+    description: 'Configure MCP servers once and pass them to Claude, Antigravity, Swarm workers, and custom ACP agents.'
+  },
+  {
     id: 'providers',
     label: 'Models & Providers',
     description: 'Models are discovered from your local Antigravity and Claude CLIs.'
@@ -121,6 +126,27 @@ export const BASE_ENTRIES: SettingEntry[] = [
     label: 'Add custom ACP agent',
     description: 'Register any ACP-compatible agent by command and arguments.',
     keywords: 'new create acp agent command arguments transport default model'
+  },
+  {
+    id: 'mcp-list',
+    section: 'mcp',
+    label: 'Configured MCP servers',
+    description: 'Enabled servers are automatically passed to ACP sessions (Chats, Teams, and Swarm workers).',
+    keywords: 'mcp model context protocol tools servers stdio http sse enable disable toggle'
+  },
+  {
+    id: 'mcp-add',
+    section: 'mcp',
+    label: 'Add MCP server',
+    description: 'Add a stdio, HTTP, or SSE server—or paste a standard mcpServers JSON block.',
+    keywords: 'mcp add create import json command url headers env stdio http sse'
+  },
+  {
+    id: 'mcp-discover',
+    section: 'mcp',
+    label: 'Import from local configs',
+    description: 'Scan ~/.claude.json and ~/.gemini/config/mcp_config.json to bring in existing MCP servers.',
+    keywords: 'mcp discover import claude antigravity local config scan'
   },
   {
     id: 'provider-antigravity',

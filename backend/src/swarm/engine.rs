@@ -1,4 +1,7 @@
 use crate::acp_manager::SessionTokenStore;
+use crate::agent_registry::AgentRegistry;
+use crate::db::Database;
+use crate::mcp_registry::McpRegistry;
 use crate::swarm::backends::{self, RunningProcesses, TurnRequest};
 use crate::swarm::mentions::{should_wake_member, validate_channel_name, validate_member_name};
 use crate::swarm::store::SwarmStore;
@@ -24,6 +27,9 @@ pub struct SwarmInstance {
     pub local_events: broadcast::Sender<SwarmEvent>,
     pub hub: EventHub,
     pub session_tokens: SessionTokenStore,
+    pub db: Option<Database>,
+    pub agents: Option<AgentRegistry>,
+    pub mcp: Option<McpRegistry>,
     pub clankers_api_url: String,
     pub board_notify: Arc<Notify>,
     pub procs: RunningProcesses,
@@ -35,6 +41,7 @@ pub struct SwarmInstance {
 }
 
 impl SwarmInstance {
+    #[allow(clippy::too_many_arguments)]
     pub fn open_or_create(
         swarm_id: String,
         title: String,
@@ -44,6 +51,9 @@ impl SwarmInstance {
         clankers_api_url: String,
         hub: EventHub,
         session_tokens: SessionTokenStore,
+        db: Option<Database>,
+        agents: Option<AgentRegistry>,
+        mcp: Option<McpRegistry>,
         stall_secs: u64,
         mark_stopped_on_open: bool,
     ) -> Result<Arc<Self>, String> {
@@ -71,6 +81,9 @@ impl SwarmInstance {
             local_events,
             hub,
             session_tokens,
+            db,
+            agents,
+            mcp,
             clankers_api_url,
             board_notify: Arc::new(Notify::new()),
             procs: RunningProcesses::default(),
@@ -856,12 +869,20 @@ impl SwarmInstance {
                 });
             });
 
+            let settings = self
+                .db
+                .as_ref()
+                .and_then(|d| d.get_settings().ok())
+                .unwrap_or_default();
             let res = backends::run_turn(
                 req,
                 self.procs.clone(),
                 cancel_rx,
                 on_activity,
                 on_quota,
+                self.agents.clone(),
+                self.mcp.clone(),
+                settings,
             )
             .await;
 

@@ -281,6 +281,47 @@ export interface UpsertAgentRequest {
   enabled?: boolean;
 }
 
+export type McpTransport = 'stdio' | 'http' | 'sse';
+
+export interface McpServerConfig {
+  id: string;
+  name: string;
+  description: string;
+  transport: McpTransport;
+  command: string;
+  args: string[];
+  env: Record<string, string>;
+  url: string;
+  headers: Record<string, string>;
+  enabled: boolean;
+}
+
+export interface UpsertMcpServerRequest {
+  id: string;
+  name?: string;
+  description?: string;
+  transport?: McpTransport;
+  command?: string;
+  args?: string[];
+  env?: Record<string, string>;
+  url?: string;
+  headers?: Record<string, string>;
+  enabled?: boolean;
+}
+
+export interface DiscoveredMcpServer {
+  source: string;
+  source_label: string;
+  config: McpServerConfig;
+  already_configured: boolean;
+}
+
+export interface ImportMcpServersResponse {
+  count: number;
+  imported: McpServerConfig[];
+  servers: McpServerConfig[];
+}
+
 export interface AgentComponentUpdate {
   name: string;
   installed_version: string | null;

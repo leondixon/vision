@@ -12,6 +12,7 @@ mod git_diff;
 mod integrations;
 mod llm;
 mod markdown_files;
+mod mcp_registry;
 mod models;
 mod routes;
 mod skills;

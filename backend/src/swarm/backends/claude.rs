@@ -21,6 +21,7 @@ pub fn normalize_claude_model_and_effort(
     (trimmed.to_string(), explicit_effort.map(|s| s.to_string()))
 }
 
+#[allow(dead_code)]
 pub async fn run_claude_turn(
     req: TurnRequest,
     procs: RunningProcesses,

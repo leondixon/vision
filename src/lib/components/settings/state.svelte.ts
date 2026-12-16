@@ -1,7 +1,7 @@
 import { store } from '../../stores/app.svelte';
 import { teamStore } from '../../stores/team.svelte';
 import type { TeamBrainConfig, TeamBrainMode, TeamConnectionTestResult } from '../../teamTypes';
-import type { AgentStatusView } from '../../types';
+import type { AgentStatusView, McpServerConfig, McpTransport } from '../../types';
 import { LOCAL_MACHINE } from './model';
 
 // Draft state lives in the modal (not the section components) so it survives switching sections
@@ -223,6 +223,213 @@ export class BrainState {
       this.error = err?.message || 'Failed to save Cloud Brain settings';
     } finally {
       this.saving = false;
+    }
+  }
+}
+
+function parseKeyValueLines(raw: string, separator: '=' | ':'): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const line of raw.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const idx = trimmed.indexOf(separator);
+    if (idx <= 0) continue;
+    const key = trimmed.slice(0, idx).trim();
+    const val = trimmed.slice(idx + 1).trim();
+    if (key) out[key] = val;
+  }
+  return out;
+}
+
+function formatKeyValueLines(map: Record<string, string>, separator: '=' | ': '): string {
+  return Object.entries(map)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([k, v]) => `${k}${separator}${v}`)
+    .join('\n');
+}
+
+export class McpFormState {
+  mode = $state<'form' | 'json'>('form');
+  editingId = $state<string | null>(null);
+  id = $state('');
+  name = $state('');
+  description = $state('');
+  transport = $state<McpTransport>('stdio');
+  command = $state('');
+  args = $state('');
+  envText = $state('');
+  url = $state('');
+  headersText = $state('');
+  jsonText = $state('');
+  saving = $state(false);
+  importingId = $state<string | null>(null);
+  deletingId = $state<string | null>(null);
+  error = $state<string | null>(null);
+
+  dirty = $derived(
+    this.mode === 'json'
+      ? Boolean(this.jsonText.trim())
+      : Boolean(
+          this.editingId ||
+            this.id.trim() ||
+            this.name.trim() ||
+            this.description.trim() ||
+            this.command.trim() ||
+            this.args.trim() ||
+            this.envText.trim() ||
+            this.url.trim() ||
+            this.headersText.trim()
+        )
+  );
+
+  reset() {
+    this.editingId = null;
+    this.id = '';
+    this.name = '';
+    this.description = '';
+    this.transport = 'stdio';
+    this.command = '';
+    this.args = '';
+    this.envText = '';
+    this.url = '';
+    this.headersText = '';
+    this.jsonText = '';
+    this.error = null;
+  }
+
+  startEdit(server: McpServerConfig) {
+    this.mode = 'form';
+    this.editingId = server.id;
+    this.id = server.id;
+    this.name = server.name;
+    this.description = server.description;
+    this.transport = server.transport;
+    this.command = server.command;
+    this.args = server.args.join(' ');
+    this.envText = formatKeyValueLines(server.env ?? {}, '=');
+    this.url = server.url;
+    this.headersText = formatKeyValueLines(server.headers ?? {}, ': ');
+    this.error = null;
+  }
+
+  async submit() {
+    if (this.saving) return;
+    this.error = null;
+
+    if (this.mode === 'json') {
+      const raw = this.jsonText.trim();
+      if (!raw) {
+        this.error = 'Paste an mcpServers JSON object first.';
+        return;
+      }
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(raw);
+      } catch (e: any) {
+        this.error = `Invalid JSON: ${e?.message || 'parse error'}`;
+        return;
+      }
+      this.saving = true;
+      try {
+        const res = await store.importMcpServers(parsed);
+        store.showToast(
+          `Imported ${res.count} MCP ${res.count === 1 ? 'server' : 'servers'}`,
+          { variant: 'success' }
+        );
+        this.jsonText = '';
+      } catch (err: any) {
+        this.error = err?.message || 'Failed to import MCP JSON';
+      } finally {
+        this.saving = false;
+      }
+      return;
+    }
+
+    const id = this.id.trim();
+    if (!id) {
+      this.error = 'Server ID is required.';
+      return;
+    }
+    if (this.transport === 'stdio' && !this.command.trim()) {
+      this.error = 'Command is required for stdio MCP servers.';
+      return;
+    }
+    if ((this.transport === 'http' || this.transport === 'sse') && !this.url.trim()) {
+      this.error = 'URL is required for HTTP/SSE MCP servers.';
+      return;
+    }
+
+    const existing = this.editingId ? store.mcpServers.find((s) => s.id === this.editingId) : null;
+    this.saving = true;
+    try {
+      const saved = await store.upsertMcpServer({
+        id,
+        name: this.name.trim() || id,
+        description: this.description.trim(),
+        transport: this.transport,
+        command: this.transport === 'stdio' ? this.command.trim() : '',
+        args:
+          this.transport === 'stdio'
+            ? this.args.trim().split(/\s+/).filter(Boolean)
+            : [],
+        env: this.transport === 'stdio' ? parseKeyValueLines(this.envText, '=') : {},
+        url: this.transport === 'stdio' ? '' : this.url.trim(),
+        headers: this.transport === 'stdio' ? {} : parseKeyValueLines(this.headersText, ':'),
+        enabled: existing ? existing.enabled : true
+      });
+      store.showToast(
+        this.editingId ? `Updated MCP server ${saved.name}` : `Added MCP server ${saved.name}`,
+        { variant: 'success' }
+      );
+      this.reset();
+    } catch (err: any) {
+      this.error = err?.message || 'Failed to save MCP server';
+    } finally {
+      this.saving = false;
+    }
+  }
+
+  async importDiscovered(server: McpServerConfig): Promise<boolean> {
+    if (this.importingId) return false;
+    this.importingId = server.id;
+    try {
+      await store.upsertMcpServer({
+        id: server.id,
+        name: server.name,
+        description: server.description,
+        transport: server.transport,
+        command: server.command,
+        args: server.args,
+        env: server.env,
+        url: server.url,
+        headers: server.headers,
+        enabled: true
+      });
+      store.showToast(`Imported MCP server ${server.name}`, { variant: 'success' });
+      return true;
+    } catch (e: any) {
+      store.showToast(e?.message || 'Failed to import MCP server', { variant: 'error' });
+      return false;
+    } finally {
+      this.importingId = null;
+    }
+  }
+
+  async remove(server: McpServerConfig): Promise<boolean> {
+    if (this.deletingId) return false;
+    this.deletingId = server.id;
+    try {
+      await store.deleteMcpServer(server.id);
+      if (this.editingId === server.id) {
+        this.reset();
+      }
+      store.showToast(`Removed MCP server ${server.name}`, { variant: 'success' });
+      return true;
+    } catch (e: any) {
+      store.showToast(e?.message || 'Failed to delete MCP server', { variant: 'error' });
+      return false;
+    } finally {
+      this.deletingId = null;
     }
   }
 }

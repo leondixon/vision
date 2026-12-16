@@ -12,11 +12,18 @@ export class SettingsSearch {
   query = $state('');
 
   entries = $derived(
-    BASE_ENTRIES.map((e) =>
-      e.id === 'agents-list'
-        ? { ...e, keywords: `${e.keywords} ${store.agents.map((a) => `${a.id} ${a.name}`).join(' ')}` }
-        : e
-    )
+    BASE_ENTRIES.map((e) => {
+      if (e.id === 'agents-list') {
+        return { ...e, keywords: `${e.keywords} ${store.agents.map((a) => `${a.id} ${a.name}`).join(' ')}` };
+      }
+      if (e.id === 'mcp-list') {
+        return {
+          ...e,
+          keywords: `${e.keywords} ${store.mcpServers.map((s) => `${s.id} ${s.name} ${s.transport}`).join(' ')}`
+        };
+      }
+      return e;
+    })
   );
 
   entryById = $derived(new Map(this.entries.map((e) => [e.id, e])));

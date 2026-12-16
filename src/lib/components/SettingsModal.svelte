@@ -11,22 +11,30 @@
   import BrainSettingsSection from './settings/BrainSettingsSection.svelte';
   import GeneralSettingsSection from './settings/GeneralSettingsSection.svelte';
   import IntegrationsSettingsSection from './settings/IntegrationsSettingsSection.svelte';
+  import McpSettingsSection from './settings/McpSettingsSection.svelte';
   import type { SectionId } from './settings/model';
   import ProvidersSettingsSection from './settings/ProvidersSettingsSection.svelte';
   import { SettingsSearch } from './settings/search.svelte';
   import SettingsNav from './settings/SettingsNav.svelte';
-  import { AgentFormState, BrainState, CredentialsState } from './settings/state.svelte';
+  import { AgentFormState, BrainState, CredentialsState, McpFormState } from './settings/state.svelte';
 
   const search = new SettingsSearch();
   const agentForm = new AgentFormState();
+  const mcpForm = new McpFormState();
   const credentials = new CredentialsState();
   const brain = new BrainState();
 
   let searchInputEl = $state<HTMLInputElement | null>(null);
   let contentEl = $state<HTMLDivElement | null>(null);
 
-  const dirty = $derived(agentForm.dirty || credentials.dirty || brain.dirty);
-  const submitting = $derived(agentForm.saving || credentials.saving || agentForm.deletingId !== null);
+  const dirty = $derived(agentForm.dirty || mcpForm.dirty || credentials.dirty || brain.dirty);
+  const submitting = $derived(
+    agentForm.saving ||
+      mcpForm.saving ||
+      credentials.saving ||
+      agentForm.deletingId !== null ||
+      mcpForm.deletingId !== null
+  );
 
   // SearchInput only clears on Escape while focused; this keeps Escape-clears-search working from anywhere
   // in the modal, ahead of the Modal's own close layer.
@@ -102,6 +110,8 @@
           <ApprovalsSettingsSection {search} {onOpen} />
         {:else if section.id === 'agents'}
           <AgentsSettingsSection {search} {onOpen} form={agentForm} />
+        {:else if section.id === 'mcp'}
+          <McpSettingsSection {search} {onOpen} form={mcpForm} />
         {:else if section.id === 'providers'}
           <ProvidersSettingsSection {search} {onOpen} />
         {:else if section.id === 'integrations'}

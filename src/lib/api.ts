@@ -13,6 +13,10 @@ import type {
   ChatMessage,
   ContextWindowUsage,
   CreateDocCommentInput,
+  DiscoveredMcpServer,
+  ImportMcpServersResponse,
+  McpServerConfig,
+  UpsertMcpServerRequest,
   DocComment,
   ExternalIntegrationsStatus,
   FileViewerContent,
@@ -438,6 +442,26 @@ export const api = {
     req<{ deleted: boolean }>(`/api/agents/${encodeURIComponent(id)}`, {
       method: 'DELETE'
     }),
+
+  // MCP Servers Registry
+  listMcpServers: () => req<McpServerConfig[]>('/api/mcp'),
+  createMcpServer: (body: UpsertMcpServerRequest) =>
+    req<McpServerConfig>('/api/mcp', { method: 'POST', body: JSON.stringify(body) }),
+  updateMcpServer: (id: string, body: Partial<UpsertMcpServerRequest>) =>
+    req<McpServerConfig>(`/api/mcp/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body)
+    }),
+  deleteMcpServer: (id: string) =>
+    req<{ deleted: boolean }>(`/api/mcp/${encodeURIComponent(id)}`, {
+      method: 'DELETE'
+    }),
+  importMcpServers: (payload: unknown) =>
+    req<ImportMcpServersResponse>('/api/mcp/import', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    }),
+  discoverMcpServers: () => req<DiscoveredMcpServer[]>('/api/mcp/discover'),
 
   // Permissions (ACP request_permission)
   listPermissions: () => req<PermissionRequestEvent[]>('/api/permissions'),

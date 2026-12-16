@@ -7,6 +7,7 @@ use serde_json::Value;
 use std::process::Command;
 use tokio::sync::oneshot;
 
+#[allow(dead_code)]
 pub async fn run_agy_turn(
     req: TurnRequest,
     procs: RunningProcesses,

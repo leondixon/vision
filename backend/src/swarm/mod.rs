@@ -7,6 +7,9 @@ pub mod types;
 pub mod workspace;
 
 use crate::acp_manager::SessionTokenStore;
+use crate::agent_registry::AgentRegistry;
+use crate::db::Database;
+use crate::mcp_registry::McpRegistry;
 use crate::swarm::engine::SwarmInstance;
 use crate::swarm::types::{CreateSwarmRequest, SwarmEvent, SwarmMeta};
 use crate::swarm::workspace::detect_repo_root;
@@ -21,11 +24,40 @@ pub struct SwarmManager {
     clankers_api_url: String,
     hub: EventHub,
     session_tokens: SessionTokenStore,
+    db: Option<Database>,
+    agents: Option<AgentRegistry>,
+    mcp: Option<McpRegistry>,
     instances: Arc<RwLock<HashMap<String, Arc<SwarmInstance>>>>,
 }
 
 impl SwarmManager {
     pub fn new(
+        data_dir: PathBuf,
+        port: u16,
+        hub: EventHub,
+        session_tokens: SessionTokenStore,
+        db: Database,
+        agents: AgentRegistry,
+        mcp: McpRegistry,
+    ) -> Self {
+        let swarms_dir = data_dir.join("swarms");
+        let clankers_api_url = format!("http://127.0.0.1:{}", port);
+        let mgr = Self {
+            swarms_dir,
+            clankers_api_url,
+            hub,
+            session_tokens,
+            db: Some(db),
+            agents: Some(agents),
+            mcp: Some(mcp),
+            instances: Arc::new(RwLock::new(HashMap::new())),
+        };
+        mgr.load_existing();
+        mgr
+    }
+
+    #[cfg(test)]
+    pub fn new_for_test(
         data_dir: PathBuf,
         port: u16,
         hub: EventHub,
@@ -38,6 +70,9 @@ impl SwarmManager {
             clankers_api_url,
             hub,
             session_tokens,
+            db: None,
+            agents: None,
+            mcp: None,
             instances: Arc::new(RwLock::new(HashMap::new())),
         };
         mgr.load_existing();
@@ -67,6 +102,9 @@ impl SwarmManager {
                 self.clankers_api_url.clone(),
                 self.hub.clone(),
                 self.session_tokens.clone(),
+                self.db.clone(),
+                self.agents.clone(),
+                self.mcp.clone(),
                 0,
                 true,
             ) {
@@ -85,6 +123,9 @@ impl SwarmManager {
                         self.clankers_api_url.clone(),
                         self.hub.clone(),
                         self.session_tokens.clone(),
+                        self.db.clone(),
+                        self.agents.clone(),
+                        self.mcp.clone(),
                         0,
                         true,
                     ) {
@@ -122,6 +163,9 @@ impl SwarmManager {
             self.clankers_api_url.clone(),
             self.hub.clone(),
             self.session_tokens.clone(),
+            self.db.clone(),
+            self.agents.clone(),
+            self.mcp.clone(),
             req.stall_secs,
             false,
         )?;
@@ -235,7 +279,7 @@ mod tests {
     fn lists_and_stops_swarms_scoped_by_chat_id() {
         let tmp = std::env::temp_dir().join(format!("clankers-swarm-scope-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&tmp).unwrap();
-        let mgr = SwarmManager::new(tmp.clone(), 47821, EventHub::new(), SessionTokenStore::new());
+        let mgr = SwarmManager::new_for_test(tmp.clone(), 47821, EventHub::new(), SessionTokenStore::new());
 
         let s1 = mgr
             .create_swarm(CreateSwarmRequest {
@@ -281,7 +325,7 @@ mod tests {
         std::fs::create_dir_all(&tmp).unwrap();
         let hub = EventHub::new();
         let mut rx = hub.subscribe();
-        let mgr = SwarmManager::new(tmp.clone(), 47821, hub, SessionTokenStore::new());
+        let mgr = SwarmManager::new_for_test(tmp.clone(), 47821, hub, SessionTokenStore::new());
 
         let meta = mgr
             .create_swarm(CreateSwarmRequest {
@@ -318,7 +362,7 @@ mod tests {
         std::fs::create_dir_all(&tmp).unwrap();
         let hub = EventHub::new();
         let mut rx = hub.subscribe();
-        let mgr = SwarmManager::new(tmp.clone(), 47821, hub, SessionTokenStore::new());
+        let mgr = SwarmManager::new_for_test(tmp.clone(), 47821, hub, SessionTokenStore::new());
 
         let meta = mgr
             .create_swarm(CreateSwarmRequest {

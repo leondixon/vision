@@ -11,6 +11,7 @@ use crate::external_integrations::{
 use crate::git_diff;
 use crate::integrations;
 use crate::markdown_files::{self, ReadMarkdownError};
+use crate::mcp_registry::{McpRegistry, UpsertMcpServerReq};
 use crate::models::*;
 use crate::swarm::engine::SwarmInstance;
 use crate::swarm::SwarmManager;
@@ -60,6 +61,7 @@ pub struct AppState {
     pub db: Database,
     pub active_streams: Arc<Mutex<HashMap<String, ActiveStreamEntry>>>,
     pub agents: AgentRegistry,
+    pub mcp: McpRegistry,
     pub agent_updates: AgentUpdateService,
     pub acp_manager: AcpSessionManager,
     pub events: EventHub,
@@ -88,9 +90,11 @@ impl AppState {
     ) -> Self {
         let events = EventHub::new();
         let session_tokens = SessionTokenStore::new();
+        let mcp = McpRegistry::open(&data_dir).expect("Failed to initialize McpRegistry");
         let acp_manager = AcpSessionManager::new(
             db.clone(),
             agents.clone(),
+            mcp.clone(),
             session_tokens.clone(),
             events.clone(),
             port,
@@ -102,6 +106,9 @@ impl AppState {
             port,
             events.clone(),
             session_tokens.clone(),
+            db.clone(),
+            agents.clone(),
+            mcp.clone(),
         );
         let team = crate::team::runner::TeamRunner::with_data_dir(&data_dir);
         let terminals = TerminalManager::new(events.clone());
@@ -111,6 +118,7 @@ impl AppState {
             db,
             active_streams: Arc::new(Mutex::new(HashMap::new())),
             agents,
+            mcp,
             agent_updates,
             acp_manager,
             events,
@@ -140,6 +148,14 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/agents/{id}",
             patch(update_agent).delete(delete_agent),
+        )
+        // MCP Servers
+        .route("/api/mcp", get(list_mcp_servers).post(create_mcp_server))
+        .route("/api/mcp/import", post(import_mcp_servers))
+        .route("/api/mcp/discover", get(discover_mcp_servers))
+        .route(
+            "/api/mcp/{id}",
+            patch(update_mcp_server).delete(delete_mcp_server),
         )
         // Permissions & Approvals
         .route("/api/permissions", get(list_permissions))
@@ -458,6 +474,94 @@ async fn delete_agent(State(state): State<AppState>, Path(id): Path<String>) -> 
         Ok(false) => err_resp(StatusCode::NOT_FOUND, "Agent not found".into()),
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
     }
+}
+
+// ============================================================================
+// MCP Servers
+// ============================================================================
+
+async fn list_mcp_servers(State(state): State<AppState>) -> Response {
+    Json(state.mcp.list()).into_response()
+}
+
+async fn create_mcp_server(
+    State(state): State<AppState>,
+    Json(req): Json<UpsertMcpServerReq>,
+) -> Response {
+    match state.mcp.upsert(req) {
+        Ok(cfg) => (StatusCode::CREATED, Json(cfg)).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct PatchMcpServerReq {
+    name: Option<String>,
+    description: Option<String>,
+    transport: Option<String>,
+    command: Option<String>,
+    args: Option<Vec<String>>,
+    env: Option<HashMap<String, String>>,
+    url: Option<String>,
+    headers: Option<HashMap<String, String>>,
+    enabled: Option<bool>,
+}
+
+async fn update_mcp_server(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(patch): Json<PatchMcpServerReq>,
+) -> Response {
+    let Some(existing) = state.mcp.get(&id) else {
+        return err_resp(StatusCode::NOT_FOUND, format!("MCP server '{id}' not found"));
+    };
+    let merged = UpsertMcpServerReq {
+        id: existing.id,
+        name: patch.name.unwrap_or(existing.name),
+        description: patch.description.unwrap_or(existing.description),
+        transport: patch.transport.unwrap_or(existing.transport),
+        command: patch.command.unwrap_or(existing.command),
+        args: patch.args.unwrap_or(existing.args),
+        env: patch.env.unwrap_or(existing.env),
+        url: patch.url.unwrap_or(existing.url),
+        headers: patch.headers.unwrap_or(existing.headers),
+        enabled: patch.enabled.unwrap_or(existing.enabled),
+    };
+    match state.mcp.upsert(merged) {
+        Ok(cfg) => Json(cfg).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn delete_mcp_server(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match state.mcp.delete(&id) {
+        Ok(true) => Json(json!({ "deleted": true })).into_response(),
+        Ok(false) => err_resp(StatusCode::NOT_FOUND, "MCP server not found".into()),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn import_mcp_servers(
+    State(state): State<AppState>,
+    Json(payload): Json<Value>,
+) -> Response {
+    match state.mcp.import_json(&payload) {
+        Ok(imported) => (
+            StatusCode::CREATED,
+            Json(json!({
+                "count": imported.len(),
+                "imported": imported,
+                "servers": state.mcp.list(),
+            })),
+        )
+            .into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn discover_mcp_servers(State(state): State<AppState>) -> Response {
+    let discovered = state.mcp.discover_local();
+    Json(discovered).into_response()
 }
 
 // ============================================================================
@@ -3623,7 +3727,7 @@ mod clank_narration_router_tests {
             uuid::Uuid::new_v4()
         ));
         std::fs::create_dir_all(&tmp).unwrap();
-        let mgr = SwarmManager::new(tmp.clone(), 47821, EventHub::new(), SessionTokenStore::new());
+        let mgr = SwarmManager::new_for_test(tmp.clone(), 47821, EventHub::new(), SessionTokenStore::new());
 
         let mut router = ClankNarrationRouter::default();
         let mut chat = String::new();
@@ -3707,7 +3811,7 @@ mod clank_narration_router_tests {
             uuid::Uuid::new_v4()
         ));
         std::fs::create_dir_all(&tmp).unwrap();
-        let mgr = SwarmManager::new(tmp.clone(), 47821, EventHub::new(), SessionTokenStore::new());
+        let mgr = SwarmManager::new_for_test(tmp.clone(), 47821, EventHub::new(), SessionTokenStore::new());
         mgr.create_swarm(CreateSwarmRequest {
             title: "Question test".into(),
             id: Some("clank-q1".into()),

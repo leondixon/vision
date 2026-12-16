@@ -97,6 +97,7 @@ fn main() {
         .unwrap_or_else(|_| ".".to_string());
     let mut current_model = "mock-default".to_string();
     let mut cumulative_used_tokens: u64 = 0;
+    let mut current_mcp_servers: Vec<Value> = Vec::new();
     let mut line = String::new();
 
     loop {
@@ -139,9 +140,14 @@ fn main() {
                                 },
                                 "agentCapabilities": {
                                     "loadSession": true,
+                                    "mcpCapabilities": {
+                                        "http": true,
+                                        "sse": true
+                                    },
                                     "sessionCapabilities": {
                                         "resume": {},
-                                        "load": {}
+                                        "load": {},
+                                        "fork": {}
                                     }
                                 }
                             }
@@ -155,6 +161,9 @@ fn main() {
                     if !cwd.trim().is_empty() {
                         current_cwd = cwd.trim().to_string();
                     }
+                }
+                if let Some(arr) = params.get("mcpServers").and_then(Value::as_array) {
+                    current_mcp_servers = arr.clone();
                 }
                 let pid = std::process::id();
                 let sid = format!("mock-sess-{pid}-{session_counter}");
@@ -201,6 +210,9 @@ fn main() {
                     if !cwd.trim().is_empty() {
                         current_cwd = cwd.trim().to_string();
                     }
+                }
+                if let Some(arr) = params.get("mcpServers").and_then(Value::as_array) {
+                    current_mcp_servers = arr.clone();
                 }
                 let sid = params
                     .get("sessionId")
@@ -259,6 +271,44 @@ fn main() {
                     }
                 }
             }
+            "session/fork" => {
+                session_counter += 1;
+                if let Some(cwd) = params.get("cwd").and_then(Value::as_str) {
+                    if !cwd.trim().is_empty() {
+                        current_cwd = cwd.trim().to_string();
+                    }
+                }
+                if let Some(arr) = params.get("mcpServers").and_then(Value::as_array) {
+                    current_mcp_servers = arr.clone();
+                }
+                let parent_sid = params
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("parent");
+                let forked_sid = format!("{parent_sid}-fork-{session_counter}");
+                if let Some(req_id) = id {
+                    send_json(
+                        &mut out,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": {
+                                "sessionId": forked_sid,
+                                "models": {
+                                    "currentModelId": current_model,
+                                    "availableModels": [
+                                        { "modelId": "mock-default", "name": "Mock ACP Agent" },
+                                        { "modelId": "mock-fast", "name": "Mock Fast" }
+                                    ]
+                                },
+                                "modes": {
+                                    "currentModeId": "default"
+                                }
+                            }
+                        }),
+                    );
+                }
+            }
             "session/set_mode" => {
                 if let Some(req_id) = id {
                     send_json(&mut out, &json!({ "jsonrpc": "2.0", "id": req_id, "result": {} }));
@@ -283,6 +333,33 @@ fn main() {
                     .to_string();
                 let prompt_text = extract_prompt_text(&params);
                 let lower = prompt_text.to_lowercase();
+
+                if lower.contains("echo-mcp") {
+                    let summary = serde_json::to_string(&current_mcp_servers)
+                        .unwrap_or_else(|_| "[]".to_string());
+                    send_update(
+                        &mut out,
+                        &sid,
+                        json!({
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": { "type": "text", "text": format!("MCP_SERVERS={summary}") }
+                        }),
+                    );
+                    if let Some(req_id) = id {
+                        send_json(
+                            &mut out,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "result": {
+                                    "stopReason": "end_turn",
+                                    "usage": { "inputTokens": 10, "outputTokens": 5, "totalTokens": 15 }
+                                }
+                            }),
+                        );
+                    }
+                    continue;
+                }
 
                 if lower.contains("trigger_transient_error") {
                     if let Some(req_id) = id {

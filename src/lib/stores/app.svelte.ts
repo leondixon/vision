@@ -149,6 +149,7 @@ import type {
   ContextWindowUsage,
   CreateDocCommentInput,
   DiffTurnFilter,
+  DiscoveredMcpServer,
   DocComment,
   ExternalIntegrationsStatus,
   FileViewerContent,
@@ -163,6 +164,8 @@ import type {
   IntegrationsStatusResponse,
   LinearIssue,
   MarkdownFileContent,
+  McpServerConfig,
+  UpsertMcpServerRequest,
   PermissionOption,
   PermissionOptionTier,
   PermissionRequestEvent,
@@ -295,8 +298,11 @@ class AppStore {
   claudeUsageError = $state<string | null>(null);
   externalStatus = $state<ExternalIntegrationsStatus | null>(null);
 
-  // ACP Agents, streaming artifacts, permissions, approvals, context & diffs
+  // ACP Agents, MCP servers, streaming artifacts, permissions, approvals, context & diffs
   agents = $state<AgentStatusView[]>([]);
+  mcpServers = $state<McpServerConfig[]>([]);
+  discoveredMcpServers = $state<DiscoveredMcpServer[]>([]);
+  mcpDiscoverLoading = $state(false);
   agentUpdates = $state<AgentUpdatesStatusResponse | null>(null);
   updatingAgents = $state(false);
   private agentUpdatesPollTimer: ReturnType<typeof setInterval> | null = null;
@@ -1358,8 +1364,9 @@ class AppStore {
         }
         this.ready = true;
 
-        // Load agents, pending permissions/approvals, integrations & models in background
+        // Load agents, MCP servers, pending permissions/approvals, integrations & models in background
         void this.refreshAgents();
+        void this.refreshMcpServers();
         void this.refreshAgentUpdates(false);
         this.startAgentUpdatesPolling();
         void this.refreshPermissions();
@@ -3267,6 +3274,55 @@ class AppStore {
       this.pendingAgentId = this.agents[0]?.id || 'agy';
     }
     this.showToast('Agent deleted');
+  }
+
+  // MCP Servers Registry
+  async refreshMcpServers() {
+    try {
+      this.mcpServers = await api.listMcpServers();
+    } catch {
+      // ignore background error
+    }
+  }
+
+  async discoverMcpServers() {
+    this.mcpDiscoverLoading = true;
+    try {
+      this.discoveredMcpServers = await api.discoverMcpServers();
+    } catch {
+      this.discoveredMcpServers = [];
+    } finally {
+      this.mcpDiscoverLoading = false;
+    }
+  }
+
+  async upsertMcpServer(req: UpsertMcpServerRequest): Promise<McpServerConfig> {
+    const exists = this.mcpServers.some((s) => s.id === req.id);
+    const saved = exists
+      ? await api.updateMcpServer(req.id, req)
+      : await api.createMcpServer(req);
+    await this.refreshMcpServers();
+    if (this.discoveredMcpServers.length > 0) {
+      void this.discoverMcpServers();
+    }
+    return saved;
+  }
+
+  async deleteMcpServer(id: string) {
+    await api.deleteMcpServer(id);
+    this.mcpServers = this.mcpServers.filter((s) => s.id !== id);
+    if (this.discoveredMcpServers.length > 0) {
+      void this.discoverMcpServers();
+    }
+  }
+
+  async importMcpServers(payload: unknown) {
+    const res = await api.importMcpServers(payload);
+    this.mcpServers = res.servers;
+    if (this.discoveredMcpServers.length > 0) {
+      void this.discoverMcpServers();
+    }
+    return res;
   }
 
   // Permissions (ACP request_permission)

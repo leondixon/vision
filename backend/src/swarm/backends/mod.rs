@@ -1,9 +1,12 @@
+pub mod acp;
 pub mod agy;
 pub mod claude;
 pub mod cursor;
 pub mod mock;
 
-use crate::agent_registry;
+use crate::agent_registry::{self, AgentRegistry};
+use crate::mcp_registry::McpRegistry;
+use crate::models::AppSettings;
 use crate::swarm::types::{
     BackendKind, MemberActivity, ModelFamily, ModelInfo, ModelsResponse, QuotaPoolStatus,
     TokenUsage,
@@ -96,12 +99,24 @@ pub async fn run_turn(
     cancel_rx: oneshot::Receiver<()>,
     on_activity: ActivityCallback,
     on_quota: QuotaCallback,
+    agents: Option<AgentRegistry>,
+    mcp: Option<McpRegistry>,
+    settings: AppSettings,
 ) -> TurnResult {
     match req.backend {
-        BackendKind::Claude => {
-            claude::run_claude_turn(req, procs, cancel_rx, on_activity, on_quota).await
+        BackendKind::Claude | BackendKind::Agy => {
+            acp::run_acp_turn(
+                req,
+                procs,
+                cancel_rx,
+                on_activity,
+                on_quota,
+                agents,
+                mcp,
+                settings,
+            )
+            .await
         }
-        BackendKind::Agy => agy::run_agy_turn(req, procs, cancel_rx, on_activity, on_quota).await,
         BackendKind::Cursor => {
             cursor::run_cursor_turn(req, procs, cancel_rx, on_activity, on_quota).await
         }

@@ -2240,6 +2240,7 @@ async fn test_acp_session_persists_and_resumes_across_manager_restart() {
     let restarted_mgr = crate::acp_manager::AcpSessionManager::new(
         state.db.clone(),
         state.agents.clone(),
+        state.mcp.clone(),
         crate::acp_manager::SessionTokenStore::new(),
         crate::ws::EventHub::new(),
         state.port,
@@ -2305,6 +2306,7 @@ async fn test_acp_session_persists_and_resumes_across_manager_restart() {
     let restarted_mgr2 = crate::acp_manager::AcpSessionManager::new(
         state.db.clone(),
         state.agents.clone(),
+        state.mcp.clone(),
         crate::acp_manager::SessionTokenStore::new(),
         crate::ws::EventHub::new(),
         state.port,
@@ -4030,6 +4032,154 @@ async fn test_chat_manual_rename_locks_title_and_divergence_dismissal_http_e2e()
     assert_eq!(dismiss_resp.status(), 200);
     let dismissed: Value = dismiss_resp.json().await.unwrap();
     assert!(dismissed["topic_divergence"].is_null());
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn test_mcp_crud_and_acp_passthrough_reloads_on_change_e2e() {
+    let (addr, state, server_handle) = spawn_test_server("").await;
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    // 1. Add stdio MCP server via POST /api/mcp
+    let create_resp = client
+        .post(format!("{base}/api/mcp"))
+        .json(&json!({
+            "id": "fs-tools",
+            "name": "Filesystem Tools",
+            "transport": "stdio",
+            "command": "/bin/echo",
+            "args": ["ok"],
+            "env": { "MODE": "ro" },
+            "enabled": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), 201);
+
+    // 2. Import an HTTP MCP server via POST /api/mcp/import
+    let imp_resp = client
+        .post(format!("{base}/api/mcp/import"))
+        .json(&json!({
+            "mcpServers": {
+                "remote-docs": {
+                    "type": "http",
+                    "url": "https://docs.example.com/mcp",
+                    "headers": { "X-Key": "abc" }
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(imp_resp.status(), 201);
+    let imp_body: Value = imp_resp.json().await.unwrap();
+    assert_eq!(imp_body["count"], 1);
+
+    // 3. List via GET /api/mcp
+    let list: Vec<Value> = client
+        .get(format!("{base}/api/mcp"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list.len(), 2);
+
+    // 4. Run ACP turn 1 -> mock ACP echoes received mcpServers
+    let chat = state.db.create_chat(CreateChatReq::default()).unwrap();
+    let settings = state.db.get_settings().unwrap_or_default();
+    let (tx1, mut rx1) = mpsc::channel::<AcpStreamEvent>(64);
+    let (_cancel_tx1, cancel_rx1) = oneshot::channel::<()>();
+    state
+        .acp_manager
+        .stream_turn(
+            AcpTurnRequest {
+                chat_id: chat.id.clone(),
+                agent_id: "mock".into(),
+                model: Some("mock-default".into()),
+                project: None,
+                workspace_override: None,
+                branch: None,
+                history: vec![mock_user_message("m1", &chat.id, "echo-mcp")],
+                context_block: String::new(),
+                settings: settings.clone(),
+                attachments_dir: state.db.attachments_dir.clone(),
+            },
+            tx1,
+            cancel_rx1,
+        )
+        .await
+        .expect("turn 1 should succeed");
+    let mut out1 = String::new();
+    while let Some(ev) = rx1.recv().await {
+        if let AcpStreamEvent::Delta(t) = ev {
+            out1.push_str(&t);
+        }
+    }
+    assert!(out1.contains("fs-tools"), "turn 1 missing fs-tools: {out1}");
+    assert!(
+        out1.contains("remote-docs"),
+        "turn 1 missing remote-docs: {out1}"
+    );
+
+    // 5. Disable remote-docs via PATCH /api/mcp/remote-docs -> next turn recycles live session
+    //    and resumes with updated mcpServers list!
+    let patch_resp = client
+        .patch(format!("{base}/api/mcp/remote-docs"))
+        .json(&json!({ "enabled": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(patch_resp.status(), 200);
+
+    let (tx2, mut rx2) = mpsc::channel::<AcpStreamEvent>(64);
+    let (_cancel_tx2, cancel_rx2) = oneshot::channel::<()>();
+    state
+        .acp_manager
+        .stream_turn(
+            AcpTurnRequest {
+                chat_id: chat.id.clone(),
+                agent_id: "mock".into(),
+                model: Some("mock-default".into()),
+                project: None,
+                workspace_override: None,
+                branch: None,
+                history: vec![
+                    mock_user_message("m1", &chat.id, "echo-mcp"),
+                    mock_user_message("m2", &chat.id, "echo-mcp"),
+                ],
+                context_block: String::new(),
+                settings,
+                attachments_dir: state.db.attachments_dir.clone(),
+            },
+            tx2,
+            cancel_rx2,
+        )
+        .await
+        .expect("turn 2 should succeed");
+    let mut out2 = String::new();
+    while let Some(ev) = rx2.recv().await {
+        if let AcpStreamEvent::Delta(t) = ev {
+            out2.push_str(&t);
+        }
+    }
+    assert!(out2.contains("fs-tools"), "turn 2 missing fs-tools: {out2}");
+    assert!(
+        !out2.contains("remote-docs"),
+        "turn 2 should omit disabled remote-docs after live reload: {out2}"
+    );
+
+    // 6. Delete via DELETE /api/mcp/fs-tools
+    let del_resp = client
+        .delete(format!("{base}/api/mcp/fs-tools"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), 200);
 
     server_handle.abort();
 }

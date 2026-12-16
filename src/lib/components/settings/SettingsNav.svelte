@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Bot, Cloud, Cpu, Plug, ShieldCheck, SlidersHorizontal } from 'lucide-svelte';
+  import { Bot, Cloud, Cpu, Plug, Server, ShieldCheck, SlidersHorizontal } from 'lucide-svelte';
   import { store } from '../../stores/app.svelte';
   import Badge from '../ui/Badge.svelte';
   import { SECTIONS, type SectionId } from './model';
@@ -49,6 +49,7 @@
         {#if section.id === 'general'}<SlidersHorizontal size={14} />
         {:else if section.id === 'approvals'}<ShieldCheck size={14} />
         {:else if section.id === 'agents'}<Bot size={14} />
+        {:else if section.id === 'mcp'}<Server size={14} />
         {:else if section.id === 'providers'}<Cpu size={14} />
         {:else if section.id === 'integrations'}<Plug size={14} />
         {:else}<Cloud size={14} />{/if}
@@ -59,6 +60,10 @@
       {:else if !search.searching && section.id === 'approvals' && store.savedApprovals.length > 0}
         <Badge size="xs" pill variant="outline">
           {store.savedApprovals.length}<span class="sr-only"> saved</span>
+        </Badge>
+      {:else if !search.searching && section.id === 'mcp' && store.mcpServers.length > 0}
+        <Badge size="xs" pill variant="outline">
+          {store.mcpServers.filter((s) => s.enabled).length}<span class="sr-only"> enabled</span>
         </Badge>
       {/if}
     </button>

@@ -3,6 +3,7 @@ use crate::db::{Database, PersistedAcpSession};
 use crate::git_diff;
 use crate::integrations;
 use crate::llm;
+use crate::mcp_registry::{AcpMcpCapabilities, McpRegistry};
 use crate::models::{
     normalize_acp_permission_mode, normalize_antigravity_permission_mode,
     normalize_claude_permission_mode, AgentConfig, AntigravityUsageResponse, AppSettings,
@@ -185,6 +186,7 @@ struct LiveAcpSession {
     current_permission_mode: String,
     skip_permissions: bool,
     last_context_size: Option<u64>,
+    mcp_version: u64,
     token: String,
     last_used: Instant,
 }
@@ -262,6 +264,7 @@ type CommandProbeLocksMap = Arc<Mutex<HashMap<(String, String), Arc<Mutex<()>>>>
 pub struct AcpSessionManager {
     db: Database,
     registry: AgentRegistry,
+    mcp: McpRegistry,
     session_tokens: SessionTokenStore,
     events: EventHub,
     port: u16,
@@ -275,6 +278,7 @@ impl AcpSessionManager {
     pub fn new(
         db: Database,
         registry: AgentRegistry,
+        mcp: McpRegistry,
         session_tokens: SessionTokenStore,
         events: EventHub,
         port: u16,
@@ -282,6 +286,7 @@ impl AcpSessionManager {
         Self {
             db,
             registry,
+            mcp,
             session_tokens,
             events,
             port,
@@ -940,6 +945,7 @@ impl AcpSessionManager {
             resolve_effective_permission_mode(&agent_cfg, &req.settings);
 
         // Acquire or spawn live ACP session
+        let current_mcp_version = self.mcp.version();
         let session_arc = {
             let existing = self.sessions.lock().await.get(&key).cloned();
             let mut reuse = None;
@@ -949,7 +955,8 @@ impl AcpSessionManager {
                     let alive = guard.is_alive();
                     let flag_matches =
                         agent_cfg.id != "agy" || guard.skip_permissions == is_bypass;
-                    if alive && flag_matches {
+                    let mcp_matches = guard.mcp_version == current_mcp_version;
+                    if alive && flag_matches && mcp_matches {
                         true
                     } else {
                         let _ = guard.child.kill().await;
@@ -1616,6 +1623,7 @@ impl AcpSessionManager {
             current_permission_mode: effective_mode.clone(),
             skip_permissions: is_bypass,
             last_context_size: None,
+            mcp_version: self.mcp.version(),
             token: token_info.token,
             last_used: Instant::now(),
         };
@@ -1657,6 +1665,8 @@ impl AcpSessionManager {
 
         // 2. Try to resume or load a persisted ACP session so backend restarts/refreshes
         //    preserve conversation state and LLM prompt cache.
+        let mcp_caps = AcpMcpCapabilities::from_initialize_response(&init_resp);
+        let mcp_servers = self.mcp.to_acp_mcp_servers(&mcp_caps);
         let caps = init_resp.pointer("/result/agentCapabilities");
         let supports_resume = caps
             .and_then(|c| {
@@ -1697,7 +1707,7 @@ impl AcpSessionManager {
                         "params": {
                             "sessionId": saved.session_id,
                             "cwd": cwd_str,
-                            "mcpServers": []
+                            "mcpServers": mcp_servers
                         }
                     }))
                     .await
@@ -1730,7 +1740,7 @@ impl AcpSessionManager {
                         "params": {
                             "sessionId": saved.session_id,
                             "cwd": cwd_str,
-                            "mcpServers": []
+                            "mcpServers": mcp_servers
                         }
                     }))
                     .await
@@ -1794,7 +1804,7 @@ impl AcpSessionManager {
                     "method": "session/new",
                     "params": {
                         "cwd": cwd_str,
-                        "mcpServers": []
+                        "mcpServers": mcp_servers
                     }
                 }))
                 .await?;
