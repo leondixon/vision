@@ -445,7 +445,12 @@ export interface BrowserScreenshot {
 export interface ExternalIntegrationsStatus {
   linear: { configured: boolean };
   slack: { configured: boolean };
-  browser: { playwright_available: boolean };
+  browser: {
+    playwright_available: boolean;
+    installing?: boolean;
+    binary_path?: string;
+    last_error?: string;
+  };
 }
 
 export interface LinearComment {

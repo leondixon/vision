@@ -93,7 +93,12 @@ function buildBackendEnv() {
   const extraPaths = [
     '/opt/homebrew/bin',
     '/usr/local/bin',
+    path.join(home, '.local', 'share', 'vite-plus', 'bin'),
+    path.join(home, '.bun', 'bin'),
+    path.join(home, '.volta', 'bin'),
     path.join(home, '.local', 'bin'),
+    path.join(home, '.asdf', 'shims'),
+    path.join(home, '.mise', 'shims'),
     path.join(home, '.antigravity', 'bin'),
     path.join(home, '.gemini', 'antigravity', 'bin')
   ];

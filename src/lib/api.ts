@@ -543,6 +543,10 @@ export const api = {
     const suffix = chatId ? `?chat_id=${encodeURIComponent(chatId)}` : '';
     return req<BrowserScreenshot[]>(`/api/integrations/browser/screenshots${suffix}`);
   },
+  installPlaywright: () =>
+    req<ExternalIntegrationsStatus>('/api/integrations/browser/install', {
+      method: 'POST'
+    }),
 
   // Interactive PTY Terminals
   listTerminals: (chatId?: string | null) => {

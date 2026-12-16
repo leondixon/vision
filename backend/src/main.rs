@@ -120,7 +120,8 @@ fn is_agent_session_allowed_route(info: &SessionTokenInfo, method: &Method, path
         || path == "/api/integrations/slack"
         || path.starts_with("/api/integrations/slack/")
         || path == "/api/integrations/browser"
-        || path.starts_with("/api/integrations/browser/")
+        || (path.starts_with("/api/integrations/browser/")
+            && path != "/api/integrations/browser/install")
         || path == "/api/swarms"
         || path.starts_with("/api/swarms/")
     {
@@ -537,6 +538,7 @@ mod auth_tests {
             (Method::POST, "/api/permissions/p1/respond"),
             (Method::GET, "/api/approvals"),
             (Method::POST, "/api/approvals/123/respond"),
+            (Method::POST, "/api/integrations/browser/install"),
             (Method::POST, "/api/agents"),
             (Method::PATCH, "/api/agents/agy"),
             (Method::DELETE, "/api/agents/agy"),

@@ -90,7 +90,7 @@ impl AppState {
             events.clone(),
             port,
         );
-        let external = ExternalIntegrations::new();
+        let external = ExternalIntegrations::with_data_dir(data_dir.clone());
         let approval_gate = ApprovalGate::new();
         let swarms = SwarmManager::new(
             data_dir.clone(),
@@ -239,6 +239,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/integrations/browser/capture",
             post(capture_browser_screenshot),
+        )
+        .route(
+            "/api/integrations/browser/install",
+            post(install_browser_playwright),
         )
         .route(
             "/api/integrations/browser/screenshots",
@@ -2827,6 +2831,15 @@ async fn list_browser_screenshots(
 ) -> Response {
     match state.db.list_screenshots(q.chat_id.as_deref()) {
         Ok(shots) => Json(shots).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn install_browser_playwright(State(state): State<AppState>) -> Response {
+    let settings = state.db.get_settings().unwrap_or_default();
+    match state.external.install_playwright(&settings).await {
+        Ok(status) => Json(status).into_response(),
+        Err(e) if e.contains("already in progress") => err_resp(StatusCode::CONFLICT, e),
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }

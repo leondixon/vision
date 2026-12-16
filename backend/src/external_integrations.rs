@@ -5,12 +5,18 @@ use crate::ws::{EventHub, ServerEvent};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::env;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::process::Command;
 use uuid::Uuid;
+
+const PLAYWRIGHT_READY_MARKER: &str = ".chromium-ready";
 
 // Valid 1x1 PNG (transparent/indigo pixel) for offline browser capture fallback
 const MINIMAL_PNG_BYTES: &[u8] = &[
@@ -119,6 +125,11 @@ pub struct ExternalServiceStatus {
 #[derive(Debug, Clone, Serialize)]
 pub struct BrowserServiceStatus {
     pub playwright_available: bool,
+    pub installing: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub binary_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -135,16 +146,126 @@ fn env_non_empty(name: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
-fn find_playwright_binary() -> Option<PathBuf> {
-    if let Ok(path_var) = env::var("PATH") {
+fn augmented_path_dirs() -> Vec<PathBuf> {
+    let mut dirs_out: Vec<PathBuf> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+
+    let mut push_unique = |p: PathBuf| {
+        if !p.as_os_str().is_empty() && seen.insert(p.clone()) {
+            dirs_out.push(p);
+        }
+    };
+
+    if let Some(path_var) = env::var_os("PATH") {
         for dir in env::split_paths(&path_var) {
-            let cand = dir.join("playwright");
-            if cand.is_file() {
-                return Some(cand);
+            push_unique(dir);
+        }
+    }
+
+    for sys_dir in ["/opt/homebrew/bin", "/usr/local/bin"] {
+        push_unique(PathBuf::from(sys_dir));
+    }
+
+    if let Some(home) = dirs::home_dir() {
+        for rel in [
+            ".local/share/vite-plus/bin",
+            ".bun/bin",
+            ".volta/bin",
+            ".local/bin",
+            ".asdf/shims",
+            ".mise/shims",
+            ".local/share/mise/shims",
+            ".cargo/bin",
+        ] {
+            push_unique(home.join(rel));
+        }
+
+        // Support nvm-managed Node versions if present.
+        let nvm_dir = home.join(".nvm/versions/node");
+        if let Ok(entries) = std::fs::read_dir(&nvm_dir) {
+            let mut versions: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path().join("bin"))
+                .filter(|p| p.is_dir())
+                .collect();
+            versions.sort();
+            if let Some(latest) = versions.pop() {
+                push_unique(latest);
             }
         }
     }
+
+    dirs_out
+}
+
+fn augmented_path_os() -> OsString {
+    let dirs = augmented_path_dirs();
+    env::join_paths(dirs).unwrap_or_else(|_| env::var_os("PATH").unwrap_or_default())
+}
+
+fn find_executable_in_augmented_path(name: &str) -> Option<PathBuf> {
+    for dir in augmented_path_dirs() {
+        let cand = dir.join(name);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
     None
+}
+
+fn managed_playwright_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("playwright")
+}
+
+fn managed_playwright_binary(data_dir: &Path) -> PathBuf {
+    managed_playwright_dir(data_dir)
+        .join("node_modules")
+        .join(".bin")
+        .join("playwright")
+}
+
+fn find_playwright_binary(data_dir: Option<&Path>) -> Option<PathBuf> {
+    if let Some(dir) = data_dir {
+        let managed_dir = managed_playwright_dir(dir);
+        let managed_bin = managed_playwright_binary(dir);
+        if managed_bin.is_file() && managed_dir.join(PLAYWRIGHT_READY_MARKER).is_file() {
+            return Some(managed_bin);
+        }
+    }
+    if let Some(bin) = find_executable_in_augmented_path("playwright") {
+        return Some(bin);
+    }
+    if let Ok(cwd) = env::current_dir() {
+        let local_bin = cwd.join("node_modules").join(".bin").join("playwright");
+        if local_bin.is_file() {
+            return Some(local_bin);
+        }
+    }
+    None
+}
+
+struct AtomicFlagReset(Arc<AtomicBool>);
+impl Drop for AtomicFlagReset {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+fn summarize_command_error(label: &str, out: &std::process::Output) -> String {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let detail = stderr
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .or_else(|| stdout.lines().rev().find(|l| !l.trim().is_empty()))
+        .map(str::trim)
+        .unwrap_or("");
+    if detail.is_empty() {
+        format!("{label} failed (exit status {})", out.status)
+    } else {
+        format!("{label} failed: {detail}")
+    }
 }
 
 #[derive(Clone)]
@@ -152,6 +273,9 @@ pub struct ExternalIntegrations {
     http: reqwest::Client,
     linear_graphql_url: String,
     slack_api_base: String,
+    data_dir: Option<PathBuf>,
+    playwright_installing: Arc<AtomicBool>,
+    playwright_last_error: Arc<Mutex<Option<String>>>,
 }
 
 impl Default for ExternalIntegrations {
@@ -163,6 +287,12 @@ impl Default for ExternalIntegrations {
 impl ExternalIntegrations {
     pub fn new() -> Self {
         Self::with_base_urls("https://api.linear.app/graphql", "https://slack.com/api")
+    }
+
+    pub fn with_data_dir(data_dir: PathBuf) -> Self {
+        let mut s = Self::new();
+        s.data_dir = Some(data_dir);
+        s
     }
 
     pub fn with_base_urls(
@@ -177,7 +307,14 @@ impl ExternalIntegrations {
             http,
             linear_graphql_url: linear_graphql_url.into(),
             slack_api_base: slack_api_base.into().trim_end_matches('/').to_string(),
+            data_dir: None,
+            playwright_installing: Arc::new(AtomicBool::new(false)),
+            playwright_last_error: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub fn find_playwright_binary(&self) -> Option<PathBuf> {
+        find_playwright_binary(self.data_dir.as_deref())
     }
 
     pub fn linear_api_key(settings: &AppSettings) -> Option<String> {
@@ -199,6 +336,13 @@ impl ExternalIntegrations {
     pub fn status(&self, settings: &AppSettings) -> ExternalIntegrationsStatus {
         let linear_key = Self::linear_api_key(settings).is_some();
         let slack_key = Self::slack_bot_token(settings).is_some();
+        let pw_bin = self.find_playwright_binary();
+        let installing = self.playwright_installing.load(Ordering::SeqCst);
+        let last_error = self
+            .playwright_last_error
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
         ExternalIntegrationsStatus {
             linear: ExternalServiceStatus {
                 configured: linear_key,
@@ -207,9 +351,132 @@ impl ExternalIntegrations {
                 configured: slack_key,
             },
             browser: BrowserServiceStatus {
-                playwright_available: find_playwright_binary().is_some(),
+                playwright_available: pw_bin.is_some(),
+                installing,
+                binary_path: pw_bin.map(|p| p.to_string_lossy().to_string()),
+                last_error,
             },
         }
+    }
+
+    pub async fn install_playwright(
+        &self,
+        settings: &AppSettings,
+    ) -> Result<ExternalIntegrationsStatus, String> {
+        if self
+            .playwright_installing
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err("Playwright installation is already in progress.".to_string());
+        }
+        let _guard = AtomicFlagReset(self.playwright_installing.clone());
+        if let Ok(mut err) = self.playwright_last_error.lock() {
+            *err = None;
+        }
+
+        let result = self.install_playwright_inner().await;
+        if let Err(ref e) = result {
+            if let Ok(mut err) = self.playwright_last_error.lock() {
+                *err = Some(e.clone());
+            }
+            return Err(e.clone());
+        }
+
+        drop(_guard);
+        Ok(self.status(settings))
+    }
+
+    async fn install_playwright_inner(&self) -> Result<(), String> {
+        let base_data_dir = self
+            .data_dir
+            .clone()
+            .or_else(|| dirs::data_dir().map(|d| d.join("Clankers")))
+            .ok_or_else(|| "Could not determine application data directory.".to_string())?;
+        let pw_dir = managed_playwright_dir(&base_data_dir);
+        tokio::fs::create_dir_all(&pw_dir)
+            .await
+            .map_err(|e| format!("Failed to create Playwright directory: {e}"))?;
+
+        let pkg_json = pw_dir.join("package.json");
+        if !pkg_json.is_file() {
+            tokio::fs::write(
+                &pkg_json,
+                "{\"name\":\"clankers-playwright\",\"private\":true}\n",
+            )
+            .await
+            .map_err(|e| format!("Failed to write package.json: {e}"))?;
+        }
+
+        let marker = pw_dir.join(PLAYWRIGHT_READY_MARKER);
+        let _ = tokio::fs::remove_file(&marker).await;
+
+        let aug_path = augmented_path_os();
+        let npm_bin = find_executable_in_augmented_path("npm");
+        let bun_bin = find_executable_in_augmented_path("bun");
+
+        let (pkg_mgr, pkg_args): (PathBuf, Vec<&str>) = if let Some(npm) = npm_bin {
+            (
+                npm,
+                vec!["install", "--no-audit", "--no-fund", "playwright"],
+            )
+        } else if let Some(bun) = bun_bin {
+            (bun, vec!["add", "playwright"])
+        } else {
+            return Err(
+                "Could not find npm or bun on PATH. Install Node.js (or Bun) and try again."
+                    .to_string(),
+            );
+        };
+
+        let mut install_cmd = Command::new(&pkg_mgr);
+        install_cmd
+            .args(&pkg_args)
+            .current_dir(&pw_dir)
+            .env("PATH", &aug_path)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let pkg_out = tokio::time::timeout(Duration::from_secs(180), install_cmd.output())
+            .await
+            .map_err(|_| "Timed out installing playwright package after 180s.".to_string())?
+            .map_err(|e| format!("Failed to run {}: {e}", pkg_mgr.display()))?;
+        if !pkg_out.status.success() {
+            return Err(summarize_command_error("Playwright package install", &pkg_out));
+        }
+
+        let pw_bin = managed_playwright_binary(&base_data_dir);
+        if !pw_bin.is_file() {
+            return Err(format!(
+                "Playwright binary was not found at {} after install.",
+                pw_bin.display()
+            ));
+        }
+
+        let mut browser_cmd = Command::new(&pw_bin);
+        browser_cmd
+            .args(["install", "chromium"])
+            .current_dir(&pw_dir)
+            .env("PATH", &aug_path)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let browser_out = tokio::time::timeout(Duration::from_secs(300), browser_cmd.output())
+            .await
+            .map_err(|_| "Timed out downloading Chromium for Playwright after 300s.".to_string())?
+            .map_err(|e| format!("Failed to run playwright install chromium: {e}"))?;
+        if !browser_out.status.success() {
+            return Err(summarize_command_error(
+                "Playwright Chromium install",
+                &browser_out,
+            ));
+        }
+
+        tokio::fs::write(&marker, format!("{}\n", Utc::now().to_rfc3339()))
+            .await
+            .map_err(|e| format!("Failed to mark Playwright ready: {e}"))?;
+
+        Ok(())
     }
 
     // ========================================================================
@@ -700,18 +967,34 @@ impl ExternalIntegrations {
         }
 
         if !captured {
-            if let Some(pw) = find_playwright_binary() {
-                let mut cmd = Command::new(pw);
+            if let Some(pw) = self.find_playwright_binary() {
+                let mut cmd = Command::new(&pw);
                 cmd.args(["screenshot", &page_url])
                     .arg(&dest)
+                    .env("PATH", augmented_path_os())
                     .stdout(Stdio::null())
-                    .stderr(Stdio::null())
+                    .stderr(Stdio::piped())
                     .kill_on_drop(true);
-                if let Ok(Ok(status)) =
-                    tokio::time::timeout(Duration::from_secs(15), cmd.status()).await
-                {
-                    if status.success() && dest.is_file() {
+                match tokio::time::timeout(Duration::from_secs(30), cmd.output()).await {
+                    Ok(Ok(out)) if out.status.success() && dest.is_file() => {
                         captured = true;
+                    }
+                    Ok(Ok(out)) => {
+                        eprintln!(
+                            "[browser] playwright screenshot failed for {page_url}: {}",
+                            summarize_command_error("playwright screenshot", &out)
+                        );
+                    }
+                    Ok(Err(e)) => {
+                        eprintln!(
+                            "[browser] failed to spawn playwright ({}): {e}",
+                            pw.display()
+                        );
+                    }
+                    Err(_) => {
+                        eprintln!(
+                            "[browser] playwright screenshot timed out after 30s for {page_url}"
+                        );
                     }
                 }
             }
@@ -1433,5 +1716,43 @@ mod tests {
         assert!(fallback.contains("Inline Review Comments on `SPEC.md`"));
         assert!(fallback.contains("on `SPEC.md` in the workspace"));
         assert!(fallback.contains("Line 5: Clarify auth flow."));
+    }
+
+    #[test]
+    fn test_managed_playwright_detection_requires_chromium_marker() {
+        let tmp_data = std::env::temp_dir().join(format!("clankers-pw-test-{}", Uuid::new_v4()));
+        let bin_path = managed_playwright_binary(&tmp_data);
+        std::fs::create_dir_all(bin_path.parent().unwrap()).unwrap();
+        std::fs::write(&bin_path, "#!/bin/sh\necho playwright\n").unwrap();
+
+        let ext = ExternalIntegrations::with_data_dir(tmp_data.clone());
+        let settings = AppSettings::default();
+
+        // Without .chromium-ready marker, managed install is not considered ready
+        assert_ne!(
+            ext.find_playwright_binary().as_deref(),
+            Some(bin_path.as_path()),
+            "partial install without marker should not be selected"
+        );
+
+        // With .chromium-ready marker, managed install is preferred and reported ready
+        std::fs::write(
+            managed_playwright_dir(&tmp_data).join(PLAYWRIGHT_READY_MARKER),
+            "ready\n",
+        )
+        .unwrap();
+        assert_eq!(
+            ext.find_playwright_binary().as_deref(),
+            Some(bin_path.as_path())
+        );
+        let status = ext.status(&settings);
+        assert!(status.browser.playwright_available);
+        assert!(!status.browser.installing);
+        assert_eq!(
+            status.browser.binary_path.as_deref(),
+            Some(bin_path.to_string_lossy().as_ref())
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_data);
     }
 }

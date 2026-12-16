@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { KeyRound, Plug, RefreshCw } from 'lucide-svelte';
+  import { api } from '../../api';
   import { store } from '../../stores/app.svelte';
   import Button from '../ui/Button.svelte';
   import type { SectionId } from './model';
@@ -25,10 +26,14 @@
   const SLACK_ID = 'setting-slack-bot-token';
 
   let refreshing = $state(false);
+  let installingPlaywright = $state(false);
 
   const linearEntry = $derived(search.entry('linear-key'));
   const slackEntry = $derived(search.entry('slack-token'));
   const statusEntry = $derived(search.entry('integration-status'));
+  const playwrightInstalling = $derived(
+    installingPlaywright || Boolean(store.externalStatus?.browser.installing)
+  );
 
   onMount(() => {
     void store.refreshExternalStatus();
@@ -41,6 +46,22 @@
       store.showToast('Integration status refreshed', { variant: 'success' });
     } finally {
       refreshing = false;
+    }
+  }
+
+  async function installPlaywright() {
+    if (playwrightInstalling) return;
+    installingPlaywright = true;
+    try {
+      const nextStatus = await api.installPlaywright();
+      store.externalStatus = nextStatus;
+      store.showToast('Playwright installed and ready', { variant: 'success' });
+    } catch (err) {
+      await store.refreshExternalStatus();
+      const msg = err instanceof Error ? err.message : 'Failed to install Playwright';
+      store.showToast(msg, { variant: 'error' });
+    } finally {
+      installingPlaywright = false;
     }
   }
 </script>
@@ -153,7 +174,15 @@
           {#if store.externalStatus?.browser.playwright_available}
             <StatusBadge tone="ok" label="Playwright ready" />
           {:else}
-            <StatusBadge tone="neutral" label="Fallback mode · Install Playwright" />
+            <StatusBadge tone="neutral" label="Fallback mode" />
+            <Button
+              variant="secondary"
+              size="sm"
+              loading={playwrightInstalling}
+              onclick={() => void installPlaywright()}
+            >
+              <span>{playwrightInstalling ? 'Installing…' : 'Install Playwright'}</span>
+            </Button>
           {/if}
         </SettingRow>
       </div>
