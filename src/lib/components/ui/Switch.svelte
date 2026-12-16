@@ -54,13 +54,11 @@
     width: var(--switch-w);
     height: var(--switch-h);
     padding: 0;
-    border: 1px solid var(--border-medium);
+    border: none;
     border-radius: 999px;
     background: var(--bg-surface-active);
     cursor: pointer;
-    transition:
-      background-color var(--dur-fast) ease,
-      border-color var(--dur-fast) ease;
+    transition: background-color var(--dur-fast) ease;
   }
 
   .ui-switch-sm {
@@ -76,8 +74,8 @@
 
   .ui-switch-thumb {
     position: absolute;
-    top: 2px;
-    left: 2px;
+    top: 3px;
+    left: 3px;
     width: var(--thumb);
     height: var(--thumb);
     border-radius: 50%;
@@ -89,11 +87,10 @@
 
   .ui-switch[aria-checked='true'] {
     background: var(--accent-color);
-    border-color: var(--accent-color);
   }
 
   .ui-switch[aria-checked='true'] .ui-switch-thumb {
-    /* Track width minus both 1px borders, both 2px insets, and the thumb itself. */
+    /* Track width minus both 3px insets and the thumb itself. */
     transform: translateX(calc(var(--switch-w) - var(--thumb) - 6px));
     background: var(--text-on-accent);
   }

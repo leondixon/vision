@@ -826,7 +826,6 @@
     padding: 6px 8px;
     border-radius: 8px;
     background: var(--warning-soft);
-    border: 1px solid var(--warning-border);
     color: var(--text-primary);
     font-size: 12px;
     line-height: 1.35;

@@ -102,21 +102,13 @@
     max-width: 100%;
     padding: 7px 6px 7px 12px;
     background: var(--bg-elevated);
-    border: 1px solid var(--border-medium);
+    border: none;
     border-radius: var(--radius-md);
     color: var(--text-strong);
     font-size: 13px;
     font-weight: 500;
     box-shadow: var(--shadow-toast);
     animation: toast-in var(--motion-base) var(--ease-out);
-  }
-
-  .toast-success {
-    border-color: var(--success-border);
-  }
-
-  .toast-error {
-    border-color: var(--danger-border);
   }
 
   .toast-icon {

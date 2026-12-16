@@ -819,7 +819,6 @@
     height: calc(100% - 6px);
     margin: 0 6px 6px 0;
     border-radius: 8px;
-    border: 1px solid var(--border-subtle);
     background: var(--bg-chat);
     display: flex;
     overflow: hidden;

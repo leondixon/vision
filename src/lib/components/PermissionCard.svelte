@@ -289,7 +289,6 @@
     padding: 12px 14px;
     border-radius: 12px;
     background: var(--bg-surface);
-    border: 1px solid var(--warning-border);
     display: flex;
     flex-direction: column;
     gap: 8px;
@@ -365,7 +364,6 @@
     padding: 1px 6px;
     border-radius: 999px;
     background: var(--bg-surface-hover);
-    border: 1px solid var(--border-subtle);
     color: var(--text-secondary);
   }
 
@@ -392,7 +390,6 @@
     padding: 8px 10px;
     border-radius: 8px;
     background: var(--bg-elevated);
-    border: 1px solid var(--border-subtle);
     font-family: var(--font-mono);
     font-size: 11.5px;
     line-height: 1.5;
@@ -430,7 +427,6 @@
 
   .perm-btn.perm-deny:hover:not(:disabled) {
     background: var(--danger-soft);
-    border-color: var(--danger-border);
     color: var(--danger);
   }
 
@@ -477,7 +473,7 @@
     font-size: 10px;
     padding: 0 5px;
     border-radius: 999px;
-    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface-hover);
     color: var(--text-muted);
   }
 

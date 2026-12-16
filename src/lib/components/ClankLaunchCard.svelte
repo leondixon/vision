@@ -101,20 +101,18 @@
     gap: 8px 11px;
     padding: 10px 12px;
     border-radius: 12px;
-    border: 1px solid var(--border-subtle);
+    border: none;
     background: var(--bg-elevated);
     color: var(--text-primary);
     text-align: left;
     cursor: pointer;
     transition:
       background var(--motion-fast, 120ms) var(--clank-ease),
-      border-color var(--motion-fast, 120ms) var(--clank-ease),
       box-shadow var(--motion-fast, 120ms) var(--clank-ease);
   }
 
   .clank-launch-card:hover {
     background: var(--bg-surface-hover);
-    border-color: var(--border-medium);
   }
 
   .clank-launch-card:focus-visible {
@@ -122,21 +120,8 @@
     outline-offset: 2px;
   }
 
-  .clank-launch-card.live {
-    border-color: color-mix(in srgb, var(--success) 32%, var(--border-subtle));
-  }
-
-  .clank-launch-card.live:hover {
-    border-color: color-mix(in srgb, var(--success) 52%, var(--border-subtle));
-  }
-
-  .clank-launch-card.attention {
-    border-color: var(--warning-border);
-  }
-
   .clank-launch-card.open {
-    border-color: color-mix(in srgb, var(--accent-color) 48%, var(--border-subtle));
-    background: color-mix(in srgb, var(--accent-color) 6%, var(--bg-elevated));
+    background: color-mix(in srgb, var(--accent-color) 8%, var(--bg-elevated));
   }
 
   .clank-icon {
@@ -210,7 +195,6 @@
     flex-shrink: 0;
     padding: 1px 7px;
     border-radius: 999px;
-    border: 1px solid var(--warning-border);
     background: var(--warning-soft);
     color: var(--warning);
     font-size: 11px;
@@ -250,19 +234,11 @@
     font-weight: 500;
     color: var(--text-strong);
     background: var(--bg-chat);
-    border: 1px solid var(--border-subtle);
-    transition:
-      background var(--motion-fast, 120ms) var(--clank-ease),
-      border-color var(--motion-fast, 120ms) var(--clank-ease);
-  }
-
-  .clank-launch-card:hover .clank-cta {
-    border-color: var(--border-medium);
+    transition: background var(--motion-fast, 120ms) var(--clank-ease);
   }
 
   .clank-launch-card.open .clank-cta {
     color: var(--accent-text);
-    border-color: color-mix(in srgb, var(--accent-color) 36%, var(--border-subtle));
     background: color-mix(in srgb, var(--accent-color) 10%, var(--bg-chat));
   }
 </style>

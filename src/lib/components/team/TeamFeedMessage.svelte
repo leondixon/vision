@@ -121,7 +121,6 @@
     padding: 8px 11px;
     border-radius: 10px;
     background: var(--user-bubble-bg);
-    border: 1px solid var(--user-bubble-border);
   }
 
   .user-meta {

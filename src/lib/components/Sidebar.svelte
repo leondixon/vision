@@ -1121,7 +1121,6 @@
     gap: 5px;
     padding: 1px 7px;
     border-radius: 999px;
-    border: 1px solid var(--warning-border);
     background: var(--warning-soft);
     color: var(--warning);
     font-size: 11px;
@@ -1130,7 +1129,6 @@
   }
 
   .sb-status-chip.online {
-    border-color: transparent;
     background: transparent;
     color: var(--text-muted);
   }

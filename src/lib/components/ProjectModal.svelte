@@ -290,7 +290,7 @@
     padding: 8px 10px;
     border-radius: var(--radius-md);
     background: var(--bg-surface);
-    border: 1px solid var(--border-medium);
+    border: none;
     color: var(--text-primary);
     font-size: 13.5px;
   }

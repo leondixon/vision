@@ -72,7 +72,7 @@
     gap: 10px;
     min-width: 0;
     padding: 10px 12px;
-    border: 1px solid var(--banner-border);
+    border: none;
     border-radius: var(--radius-md);
     background: var(--banner-soft);
     color: var(--text-primary);

@@ -201,7 +201,7 @@
     gap: 3px;
     padding: 2px 6px;
     border-radius: 6px;
-    border: 1px solid var(--border-subtle);
+    border: none;
     background: var(--bg-surface);
     color: var(--accent-text);
     font-size: 11px;

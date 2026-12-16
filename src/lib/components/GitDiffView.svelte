@@ -555,7 +555,6 @@
     gap: 4px;
     padding: 1px 7px;
     border-radius: 999px;
-    border: 1px solid var(--warning-border);
     background: var(--warning-soft);
     color: var(--warning);
     font-size: 10.5px;
@@ -606,7 +605,6 @@
   /* Low-priority files read as tertiary until the reviewer reaches for them. */
   .gh-file-card.quiet {
     opacity: 0.66;
-    border-style: dashed;
     transition: opacity 140ms ease;
   }
 
@@ -644,7 +642,6 @@
     justify-content: space-between;
     gap: 6px 10px;
     padding: 6px 8px;
-    border: 1px solid var(--border-subtle);
     border-radius: var(--radius-md);
     background: var(--bg-surface);
     box-shadow: 0 4px 10px -6px rgba(0, 0, 0, 0.45);
@@ -696,7 +693,7 @@
     height: 24px;
     padding: 0 6px;
     border-radius: var(--radius-sm);
-    border: 1px solid var(--border-medium);
+    border: none;
     background: var(--bg-elevated);
     color: var(--text-primary);
     font-size: 11px;
@@ -742,7 +739,6 @@
   .gh-file-card {
     /* Clears the sticky review toolbar when jumping to a file. */
     scroll-margin-top: calc(var(--gh-sticky-top, 0px) + 8px);
-    border: 1px solid var(--diff-border);
     border-radius: 8px;
     background: var(--diff-bg);
     /* clip (not hidden) keeps rounded corners without becoming the sticky header's scroll container. */
@@ -915,15 +911,15 @@
     gap: 4px;
     padding: 2px 6px;
     border-radius: 5px;
-    border: 1px solid var(--diff-border);
-    background: transparent;
+    border: none;
+    background: var(--bg-surface);
     color: var(--text-secondary);
     font-size: 11px;
     font-weight: 500;
     line-height: 1.2;
     cursor: pointer;
     user-select: none;
-    transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+    transition: background 120ms ease, color 120ms ease;
   }
 
   .gh-reviewed-toggle:hover {
@@ -933,7 +929,6 @@
 
   .gh-reviewed-toggle.checked {
     background: var(--accent-soft);
-    border-color: var(--accent-border);
     color: var(--text-strong);
   }
 
@@ -971,9 +966,8 @@
   }
 
   .gh-tool-btn[aria-pressed='true'] {
-    background: var(--bg-surface-hover);
+    background: var(--bg-surface-active);
     color: var(--text-strong);
-    box-shadow: 0 0 0 1px var(--border-medium) inset;
   }
 
   /* Narrow drawers: drop secondary chrome so the filename and diffstat keep their room. */

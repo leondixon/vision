@@ -166,7 +166,7 @@
     padding: 0 8px;
     border-radius: 7px;
     background: var(--bg-elevated);
-    border: 1px solid var(--border-medium);
+    border: none;
     color: var(--text-primary);
     font-size: 12px;
   }
@@ -194,14 +194,9 @@
     padding: 9px 10px;
     border-radius: 9px;
     background: var(--bg-elevated);
-    border: 1px solid var(--border-subtle);
     display: flex;
     flex-direction: column;
     gap: 6px;
-  }
-
-  .list-card.expanded {
-    border-color: var(--accent-border);
   }
 
   .card-top {

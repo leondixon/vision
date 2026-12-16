@@ -54,7 +54,7 @@
     width: 36px;
     height: 36px;
     margin-bottom: 4px;
-    border: 1px solid var(--border-subtle);
+    border: none;
     border-radius: var(--radius-md);
     background: var(--bg-surface);
     color: var(--text-muted);

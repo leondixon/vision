@@ -2073,7 +2073,7 @@
     height: 26px;
     padding: 0 26px 0 8px;
     border-radius: 7px;
-    border: 1px solid var(--border-subtle);
+    border: none;
     background-color: var(--bg-elevated);
     color: var(--text-primary);
     font: inherit;
@@ -2084,7 +2084,7 @@
   }
 
   .file-switch:hover {
-    border-color: var(--border-medium);
+    background-color: var(--bg-surface-hover);
   }
 
   .updated-pill {
@@ -2095,7 +2095,6 @@
     padding: 0 3px 0 8px;
     border-radius: 999px;
     background: var(--success-soft);
-    border: 1px solid var(--success-border);
     color: var(--success);
     font-size: 10.5px;
     font-weight: 600;
@@ -2141,7 +2140,7 @@
     gap: 5px;
     height: 26px;
     padding: 0 8px;
-    border: 1px solid var(--border-subtle);
+    border: none;
     border-radius: 7px;
     background: var(--bg-surface);
     color: var(--text-secondary);
@@ -2150,18 +2149,16 @@
     font-weight: 500;
     white-space: nowrap;
     cursor: pointer;
-    transition: background-color var(--dur-fast) ease, border-color var(--dur-fast) ease, color var(--dur-fast) ease;
+    transition: background-color var(--dur-fast) ease, color var(--dur-fast) ease;
   }
 
   .tool-btn:hover {
     color: var(--text-strong);
     background: var(--bg-surface-hover);
-    border-color: var(--border-medium);
   }
 
   .tool-btn.active {
     background: var(--bg-surface-active);
-    border-color: var(--border-medium);
     color: var(--text-strong);
   }
 
@@ -2179,7 +2176,6 @@
     overflow-y: auto;
     padding: 6px;
     border-radius: 10px;
-    border: 1px solid var(--border-medium);
     background: var(--bg-elevated);
     box-shadow: 0 12px 32px rgba(0, 0, 0, 0.32);
   }
@@ -2365,7 +2361,7 @@
     height: 22px;
     padding: 0 7px;
     border-radius: 6px;
-    border: 1px solid var(--border-medium);
+    border: none;
     background: var(--bg-elevated);
     color: var(--text-secondary);
     font: inherit;
@@ -2374,7 +2370,7 @@
     cursor: pointer;
     opacity: 0;
     transform: translateY(1px);
-    transition: opacity 120ms ease, transform 120ms ease, color 120ms ease, border-color 120ms ease;
+    transition: opacity 120ms ease, transform 120ms ease, color 120ms ease, background-color 120ms ease;
     box-shadow: 0 2px 8px rgba(0, 0, 0, 0.2);
   }
 
@@ -2387,7 +2383,7 @@
 
   .block-comment-btn:hover {
     color: var(--accent-text);
-    border-color: var(--accent-border);
+    background: var(--bg-surface-hover);
   }
 
   .block-comment-btn:focus-visible {
@@ -2435,7 +2431,6 @@
     padding: 0 8px;
     border-radius: 6px;
     background: var(--bg-elevated);
-    border: 1px solid var(--border-subtle);
     color: var(--text-secondary);
     font-size: 11px;
     font-weight: 500;
@@ -2468,7 +2463,7 @@
   }
 
   .truncated-banner.rounded {
-    border: 1px solid var(--border-subtle);
+    border: none;
     border-radius: 8px;
     margin-bottom: 10px;
   }
@@ -2486,7 +2481,6 @@
     font-family: var(--font-mono);
     font-size: 12px;
     line-height: 1.6;
-    border: 1px solid var(--border-subtle);
     border-radius: 10px;
     background: var(--bg-elevated);
     padding: 6px 0;
@@ -2667,7 +2661,6 @@
 
   .comment-card,
   .composer {
-    border: 1px solid var(--border-subtle);
     border-radius: 10px;
     background: var(--bg-elevated);
     padding: 10px 12px;
@@ -2805,7 +2798,6 @@
 
   .c-act.primary {
     color: var(--accent-text);
-    border-color: var(--accent-border);
     background: var(--accent-soft);
   }
 
@@ -2827,9 +2819,7 @@
   }
 
   .composer {
-    border-color: var(--accent-border);
-    border-left-color: var(--accent-color);
-    box-shadow: 0 0 0 3px var(--accent-soft);
+    background: var(--bg-elevated);
   }
 
   .composer textarea,
@@ -2839,7 +2829,7 @@
     resize: vertical;
     padding: 8px 10px;
     border-radius: 8px;
-    border: 1px solid var(--border-medium);
+    border: none;
     background: var(--bg-surface);
     color: var(--text-primary);
     font: inherit;
@@ -2850,9 +2840,8 @@
 
   .composer textarea:focus,
   .edit-box textarea:focus {
-    outline: none;
-    border-color: var(--accent-color);
-    box-shadow: 0 0 0 2px var(--accent-soft);
+    outline: 2px solid var(--focus-ring);
+    outline-offset: -2px;
   }
 
   .edit-box {
@@ -2922,7 +2911,7 @@
     height: 30px;
     padding: 0 11px;
     border-radius: 8px;
-    border: 1px solid var(--accent-border);
+    border: none;
     background: var(--bg-elevated);
     color: var(--accent-text);
     font: inherit;
@@ -3062,13 +3051,13 @@
     gap: 10px;
     padding: 10px 12px;
     border-radius: 10px;
-    border: 1px solid var(--border-subtle);
+    border: none;
     background: var(--bg-elevated);
     color: var(--text-primary);
     font: inherit;
     text-align: left;
     cursor: pointer;
-    transition: background-color 120ms ease, border-color 120ms ease, transform 120ms ease;
+    transition: background-color 120ms ease, transform 120ms ease;
   }
 
   .layout-grid .doc-card {
@@ -3081,7 +3070,6 @@
 
   .doc-card:hover {
     background: var(--bg-surface-hover);
-    border-color: var(--border-medium);
   }
 
   .layout-grid .doc-card:hover {
@@ -3100,7 +3088,6 @@
     align-items: center;
     justify-content: center;
     border-radius: 8px;
-    border: 1px solid var(--border-subtle);
     background: var(--bg-surface);
     color: var(--text-secondary);
   }
@@ -3193,7 +3180,6 @@
     height: 11px;
     border-radius: 2px;
     background: var(--border-subtle);
-    border: 1px solid var(--border-medium);
   }
 
   .thumb-cell.head {
@@ -3219,7 +3205,6 @@
     letter-spacing: 0.02em;
     color: var(--text-secondary);
     background: var(--bg-elevated);
-    border: 1px solid var(--border-subtle);
   }
 
   .source-badge {
@@ -3227,7 +3212,6 @@
     border-radius: 999px;
     font-size: 10px;
     font-weight: 600;
-    border: 1px solid var(--border-subtle);
     color: var(--text-secondary);
     background: var(--bg-surface-hover);
   }
@@ -3235,19 +3219,16 @@
   .source-badge.source-generated {
     color: var(--success);
     background: var(--success-soft);
-    border-color: var(--success-border);
   }
 
   .source-badge.source-modified {
     color: var(--warning);
     background: var(--warning-soft);
-    border-color: var(--warning-border);
   }
 
   .source-badge.missing-badge {
     color: var(--danger);
     background: var(--danger-soft);
-    border-color: var(--danger-border);
   }
 
   .count-badge {
@@ -3356,7 +3337,6 @@
     gap: 10px;
     padding: 10px 12px;
     border-radius: 10px;
-    border: 1px solid var(--border-subtle);
     background: var(--bg-elevated);
   }
 

@@ -196,7 +196,7 @@
     padding: 10px 12px;
     overflow-y: auto;
     overscroll-behavior: contain;
-    border: 1px solid var(--border-medium);
+    border: none;
     border-radius: var(--radius-lg);
     background: var(--bg-elevated);
     box-shadow: var(--shadow-pop);

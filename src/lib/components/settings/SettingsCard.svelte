@@ -35,7 +35,6 @@
     padding: 12px 14px;
     border-radius: 10px;
     background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
     display: flex;
     flex-direction: column;
     gap: 10px;

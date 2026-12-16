@@ -316,7 +316,7 @@
     max-height: min(85vh, 100%);
     overflow: hidden;
     background: var(--bg-elevated);
-    border: 1px solid var(--border-medium);
+    border: none;
     border-radius: var(--radius-lg);
     box-shadow: var(--shadow-modal);
     color: var(--text-primary);

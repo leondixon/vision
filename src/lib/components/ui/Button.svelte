@@ -121,19 +121,16 @@
 
   .ui-btn-secondary {
     background: var(--bg-surface);
-    border-color: var(--border-subtle);
     color: var(--text-primary);
   }
 
   .ui-btn-secondary:hover:not(:disabled, [aria-disabled='true']) {
     background: var(--bg-surface-hover);
-    border-color: var(--border-medium);
     color: var(--text-strong);
   }
 
   .ui-btn-secondary.active {
     background: var(--bg-surface-active);
-    border-color: var(--border-medium);
     color: var(--text-strong);
   }
 

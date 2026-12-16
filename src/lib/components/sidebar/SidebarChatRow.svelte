@@ -374,7 +374,7 @@
     margin: 2px 4px;
     border-radius: 6px;
     background: var(--bg-surface);
-    border: 1px solid var(--accent-border);
+    border: none;
     color: var(--text-primary);
     font-size: 13px;
   }

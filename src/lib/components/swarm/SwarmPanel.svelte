@@ -659,7 +659,7 @@
     padding: 0 8px;
     border-radius: 7px;
     background: var(--bg-elevated);
-    border: 1px solid var(--border-medium);
+    border: none;
     color: var(--text-primary);
     font-size: 12px;
     font-weight: 500;
@@ -754,7 +754,6 @@
 
   .health-chip.st-attention.hot {
     color: var(--swarm-st-attention);
-    border-color: var(--danger-border);
     background: var(--danger-soft);
     font-weight: 600;
   }
@@ -787,7 +786,6 @@
     font-weight: 500;
     color: var(--text-secondary);
     background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
     font-variant-numeric: tabular-nums;
   }
 
@@ -823,7 +821,6 @@
     font-size: 11.5px;
     line-height: 1.4;
     background: var(--warning-soft);
-    border: 1px solid var(--warning-border);
     color: var(--text-primary);
   }
 
@@ -967,7 +964,6 @@
     padding: 8px 10px;
     border-radius: 8px;
     background: var(--bg-elevated);
-    border: 1px solid var(--border-subtle);
     font-size: 12px;
     color: var(--text-primary);
     line-height: 1.45;

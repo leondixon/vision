@@ -20,7 +20,7 @@
     padding: 6px 10px;
     border-radius: 7px;
     background: var(--bg-surface);
-    border: 1px solid var(--border-medium);
+    border: none;
     color: var(--text-primary);
     font-size: 12.5px;
   }

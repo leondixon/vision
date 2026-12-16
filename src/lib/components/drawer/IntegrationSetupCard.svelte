@@ -69,7 +69,6 @@
     padding: 12px;
     border-radius: 10px;
     background: var(--bg-elevated);
-    border: 1px solid var(--border-medium);
     display: flex;
     flex-direction: column;
     gap: 10px;
@@ -121,7 +120,7 @@
     height: 32px;
     padding: 0 9px;
     border-radius: 7px;
-    border: 1px solid var(--border-medium);
+    border: none;
     background: var(--bg-surface);
     color: var(--text-primary);
     font-family: var(--font-mono);
@@ -130,8 +129,7 @@
   }
 
   .setup-input:focus {
-    outline: none;
-    border-color: var(--focus-ring);
-    box-shadow: 0 0 0 1px var(--focus-ring);
+    outline: 2px solid var(--focus-ring);
+    outline-offset: -2px;
   }
 </style>

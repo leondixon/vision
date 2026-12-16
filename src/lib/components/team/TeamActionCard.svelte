@@ -278,15 +278,10 @@
     margin-top: 2px;
     padding: 10px 11px;
     border-radius: 9px;
-    border: 1px solid var(--border-medium);
-    background: var(--bg-chat);
+    background: var(--bg-surface);
     display: flex;
     flex-direction: column;
     gap: 6px;
-  }
-
-  .action-card.done {
-    border-color: var(--success-border);
   }
 
   .action-card.dismissed {
@@ -294,9 +289,8 @@
     align-items: center;
     justify-content: space-between;
     padding: 7px 10px;
-    border-style: dashed;
-    border-color: var(--border-subtle);
-    background: transparent;
+    background: var(--bg-surface);
+    opacity: 0.72;
   }
 
   .dismissed-label {
@@ -330,8 +324,7 @@
     height: 21px;
     padding: 0 7px;
     border-radius: 6px;
-    border: 1px solid var(--border-subtle);
-    background: var(--bg-surface);
+    background: var(--bg-surface-hover);
     color: var(--text-secondary);
     font-size: 11px;
     font-weight: 500;
@@ -415,8 +408,7 @@
 
   .card-prompt {
     border-radius: 7px;
-    background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface-hover);
   }
 
   .card-prompt summary {

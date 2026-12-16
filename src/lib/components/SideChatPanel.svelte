@@ -791,7 +791,6 @@
     gap: 6px;
     padding: 8px 10px;
     border-radius: 9px;
-    border: 1px solid var(--border-subtle);
     background: var(--bg-surface);
   }
 
@@ -860,7 +859,7 @@
     height: 26px;
     padding: 0 9px;
     border-radius: 7px;
-    border: 1px solid var(--accent-border);
+    border: none;
     background: var(--accent-soft);
     color: var(--accent-text);
     font-size: 11.5px;
@@ -908,7 +907,6 @@
     padding: 8px 10px;
     border-radius: 9px;
     background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
     flex-shrink: 0;
   }
 
@@ -954,7 +952,7 @@
     min-width: 26px;
     padding: 0 8px;
     border-radius: 999px;
-    border: 1px solid var(--border-medium);
+    border: none;
     background: var(--bg-surface);
     color: var(--text-strong);
     font-size: 11px;
@@ -1013,8 +1011,8 @@
     height: 26px;
     padding: 0 8px;
     border-radius: 6px;
-    border: 1px solid var(--border-medium);
-    background: transparent;
+    border: none;
+    background: var(--bg-surface-hover);
     color: var(--text-secondary);
     font-size: 11.5px;
     font-weight: 500;
@@ -1027,16 +1025,16 @@
   }
 
   .sc-confirm-btn.danger {
-    border-color: var(--danger);
+    background: var(--danger-soft);
     color: var(--danger);
   }
 
   .sc-confirm-btn.danger:hover {
-    background: color-mix(in srgb, var(--danger) 14%, transparent);
+    background: color-mix(in srgb, var(--danger) 20%, transparent);
   }
 
   .sc-list-item.confirming {
-    border-color: color-mix(in srgb, var(--danger) 50%, transparent);
+    background: var(--danger-soft);
   }
 
   .sc-input[readonly] {
@@ -1096,7 +1094,7 @@
 
   .sc-user-bubble {
     background: var(--user-bubble-bg);
-    border: 1px solid var(--user-bubble-border);
+    border: none;
     color: var(--text-strong);
     padding: 7px 11px;
     border-radius: 12px;
@@ -1123,7 +1121,7 @@
     height: 22px;
     padding: 0 8px;
     border-radius: 6px;
-    border: 1px solid var(--border-subtle);
+    border: none;
     background: var(--bg-surface);
     color: var(--text-secondary);
     font-size: 11px;
@@ -1132,17 +1130,15 @@
     align-items: center;
     gap: 4px;
     cursor: pointer;
-    transition: background-color var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)), color var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)), border-color var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
+    transition: background-color var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)), color var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
   }
 
   .sc-use-outcome-btn:hover {
     background: var(--accent-soft);
-    border-color: var(--accent-border);
     color: var(--accent-text);
   }
 
   .sc-use-outcome-btn.subtle {
-    border-color: transparent;
     background: transparent;
   }
 
@@ -1170,7 +1166,6 @@
     padding: 9px 10px;
     border-radius: 10px;
     background: var(--bg-elevated);
-    border: 1px solid var(--accent-border);
     display: flex;
     flex-direction: column;
     gap: 8px;
@@ -1189,7 +1184,7 @@
   .sc-outcome-textarea {
     width: 100%;
     resize: none;
-    border: 1px solid var(--border-subtle);
+    border: none;
     border-radius: 7px;
     background: var(--bg-surface);
     color: var(--text-strong);
@@ -1201,7 +1196,7 @@
   }
 
   .sc-outcome-textarea:focus {
-    border-color: var(--accent-color);
+    background: var(--bg-surface-hover);
   }
 
   .sc-outcome-editor-actions {
@@ -1214,8 +1209,8 @@
     height: 26px;
     padding: 0 10px;
     border-radius: 7px;
-    border: 1px solid var(--border-subtle);
-    background: transparent;
+    border: none;
+    background: var(--bg-surface);
     color: var(--text-secondary);
     font-size: 12px;
     cursor: pointer;
@@ -1245,7 +1240,7 @@
     margin: 0 12px 12px;
     padding: 7px 8px 7px 11px;
     border-radius: 11px;
-    border: 1px solid var(--border-medium);
+    border: none;
     background: var(--bg-surface);
     display: flex;
     align-items: flex-end;
@@ -1254,7 +1249,7 @@
   }
 
   .sc-composer:focus-within {
-    border-color: var(--accent-color);
+    background: var(--bg-surface-hover);
   }
 
   .sc-input {

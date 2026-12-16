@@ -76,7 +76,7 @@
     padding: 10px 12px;
     border-radius: 10px;
     background: var(--bg-surface);
-    border: 1px solid var(--border-medium);
+    border: none;
     color: var(--text-primary);
     font-family: inherit;
     font-size: 14px;

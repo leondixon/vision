@@ -99,7 +99,7 @@
     gap: 8px 12px;
     min-width: 0;
     padding: 8px 10px;
-    border: 1px solid var(--confirm-border);
+    border: none;
     border-radius: var(--radius-md);
     background: var(--confirm-soft);
     color: var(--text-primary);

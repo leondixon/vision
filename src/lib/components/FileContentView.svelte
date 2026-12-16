@@ -1046,18 +1046,17 @@
     gap: 4px;
     padding: 2px 7px;
     border-radius: 5px;
-    border: 1px solid var(--border-subtle);
+    border: none;
     background: var(--bg-surface);
     color: var(--text-secondary);
     font-size: 11px;
     cursor: pointer;
-    transition: color 0.12s ease, background 0.12s ease, border-color 0.12s ease;
+    transition: color 0.12s ease, background 0.12s ease;
   }
 
   .frame-action-btn:hover {
     color: var(--text-primary);
     background: var(--bg-hover);
-    border-color: var(--border-default);
   }
 
   .sandbox-frame,
@@ -1122,7 +1121,6 @@
     gap: 12px;
     padding: 24px 20px;
     border-radius: 12px;
-    border: 1px solid var(--border-subtle);
     background: var(--bg-elevated, var(--bg-surface));
     text-align: center;
   }
@@ -1218,7 +1216,7 @@
     height: 26px;
     padding: 0 8px 0 26px;
     border-radius: 6px;
-    border: 1px solid var(--border-subtle);
+    border: none;
     background: var(--bg-input, var(--bg-surface));
     color: var(--text-primary);
     font-size: 12px;
@@ -1394,14 +1392,13 @@
   }
 
   .jsonl-card {
-    border: 1px solid var(--border-subtle);
     border-radius: 8px;
     background: var(--bg-elevated, var(--bg-surface));
     overflow: hidden;
   }
 
   .jsonl-card.invalid {
-    border-color: var(--danger, #ef4444);
+    background: var(--danger-soft);
   }
 
   .jsonl-head {
@@ -1458,7 +1455,7 @@
     height: 28px;
     padding: 0 10px;
     border-radius: 6px;
-    border: 1px solid var(--border-subtle);
+    border: none;
     background: var(--bg-input, var(--bg-surface));
     color: var(--text-primary);
     font-size: 12.5px;

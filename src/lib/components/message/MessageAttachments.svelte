@@ -96,7 +96,7 @@
 
   .att-image-btn {
     padding: 0;
-    border: 1px solid var(--border-subtle);
+    border: none;
     border-radius: 10px;
     overflow: hidden;
     background: var(--bg-surface);
@@ -121,7 +121,6 @@
     padding: 6px 10px;
     border-radius: 8px;
     background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
     color: var(--text-primary);
     font-size: 12px;
     text-decoration: none;

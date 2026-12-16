@@ -231,8 +231,8 @@
     field-sizing: content;
     padding: 6px 9px;
     border-radius: 8px;
-    border: 1px solid var(--border-subtle);
-    background: var(--bg-chat);
+    border: none;
+    background: var(--bg-composer);
     color: var(--text-primary);
     font-family: var(--font-sans);
     font-size: 12.5px;
@@ -245,7 +245,6 @@
 
   .team-composer textarea:focus {
     outline: none;
-    border-color: var(--accent-border);
   }
 
   .team-composer textarea:focus-visible {

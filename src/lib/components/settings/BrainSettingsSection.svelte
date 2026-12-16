@@ -196,10 +196,9 @@
     gap: 9px;
     padding: 10px 11px;
     border-radius: 9px;
-    border: 1px solid var(--border-medium);
     background: var(--bg-elevated);
     cursor: pointer;
-    transition: border-color 120ms ease, background-color 120ms ease;
+    transition: background-color 120ms ease;
   }
 
   .brain-mode:hover {
@@ -207,7 +206,6 @@
   }
 
   .brain-mode.selected {
-    border-color: var(--accent-color);
     background: var(--accent-soft);
   }
 

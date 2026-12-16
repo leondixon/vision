@@ -593,7 +593,6 @@
     padding: 6px;
     border-radius: 9px;
     background: var(--bg-elevated);
-    border: 1px solid var(--border-medium);
     box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
   }
 
@@ -674,7 +673,6 @@
     gap: 6px;
     margin: 0;
     padding: 5px 9px;
-    border: 1px solid var(--warning-border);
     border-radius: 7px;
     background: var(--warning-soft);
     font-size: 11.5px;

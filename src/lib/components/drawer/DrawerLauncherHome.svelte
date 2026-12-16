@@ -225,9 +225,8 @@
     justify-content: center;
     flex-shrink: 0;
     background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
     color: var(--text-secondary);
-    transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+    transition: background-color 120ms ease, color 120ms ease;
   }
 
   .launcher-item:hover:not(:disabled) .launcher-icon,
@@ -255,20 +254,16 @@
     width: 100%;
     padding: 10px;
     border-radius: 11px;
-    border: 1px solid var(--border-subtle);
+    border: none;
     background: var(--bg-elevated);
     color: var(--text-primary);
     cursor: pointer;
     text-align: left;
-    transition: background-color 120ms ease, border-color 120ms ease;
+    transition: background-color 120ms ease;
   }
 
   .launcher-card:hover {
     background: var(--bg-surface-hover);
-  }
-
-  .launcher-card.live {
-    border-color: var(--success-border);
   }
 
   .launcher-card :global(.card-chev) {

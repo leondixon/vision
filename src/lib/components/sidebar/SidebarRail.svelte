@@ -389,7 +389,7 @@
     padding: 4px 8px;
     border-radius: var(--radius-sm, 6px);
     background: var(--bg-elevated);
-    border: 1px solid var(--border-medium);
+    border: none;
     box-shadow: var(--shadow-pop);
     color: var(--text-strong);
     font-size: 12px;

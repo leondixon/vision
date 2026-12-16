@@ -1479,7 +1479,6 @@
     flex-shrink: 0;
     height: 22px;
     border-radius: 999px;
-    border: 1px solid var(--accent-border);
     background: var(--accent-soft);
   }
 
@@ -1519,15 +1518,15 @@
     height: 22px;
     padding: 0 8px;
     border-radius: 999px;
-    border: 1px solid var(--border-subtle);
-    background: transparent;
+    border: none;
+    background: var(--bg-surface);
     color: var(--text-secondary);
     font-size: 11.5px;
     font-weight: 500;
     white-space: nowrap;
     flex-shrink: 0;
     cursor: pointer;
-    transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+    transition: background-color 120ms ease, color 120ms ease;
   }
 
   .chan-pill:hover {
@@ -1537,7 +1536,6 @@
 
   .chan-pill.active {
     background: var(--accent-soft);
-    border-color: var(--accent-border);
     color: var(--accent-text);
   }
 
@@ -1586,7 +1584,6 @@
 
   .filter-pill.active {
     background: var(--bg-surface-active);
-    border-color: var(--border-medium);
     color: var(--text-strong);
   }
 
@@ -1622,7 +1619,7 @@
     height: 24px;
     padding: 0 8px 0 25px;
     border-radius: 7px;
-    border: 1px solid var(--border-subtle);
+    border: none;
     background: var(--bg-chat);
     color: var(--text-primary);
     font-size: 12px;
@@ -1635,8 +1632,8 @@
   }
 
   .search-input:focus-visible {
-    border-color: var(--focus-ring);
-    box-shadow: 0 0 0 1px var(--focus-ring);
+    outline: 2px solid var(--focus-ring);
+    outline-offset: -2px;
   }
 
   /* ---- Feed ---- */
@@ -1670,8 +1667,8 @@
     align-self: center;
     padding: 4px 12px;
     border-radius: 999px;
-    border: 1px solid var(--border-subtle);
-    background: transparent;
+    border: none;
+    background: var(--bg-surface);
     color: var(--text-secondary);
     font-size: 11.5px;
     cursor: pointer;
@@ -1729,9 +1726,8 @@
     position: relative;
     padding: 8px 10px 9px;
     border-radius: 9px;
-    border: 1px solid var(--border-subtle);
     background: var(--glass-card-bg);
-    transition: background-color 200ms ease, border-color 200ms ease, box-shadow 200ms ease;
+    transition: background-color 200ms ease, box-shadow 200ms ease;
     scroll-margin: 12px;
     outline: none;
   }
@@ -1741,14 +1737,11 @@
   }
 
   .msg.from-coordinator {
-    border-color: var(--accent-border);
     background: color-mix(in srgb, var(--accent-soft) 45%, transparent);
   }
 
-  /* Human-sent posts: neutral surface + dashed edge so they never read as the AI coordinator. */
+  /* Human-sent posts: neutral elevated surface so they never read as the AI coordinator. */
   .msg.from-ui {
-    border-style: dashed;
-    border-color: var(--border-medium);
     background: var(--bg-surface-active);
   }
 
@@ -1767,7 +1760,7 @@
   }
 
   .who-badge.ai {
-    border: 1px solid var(--accent-border);
+    background: var(--accent-soft);
     color: var(--accent-text);
   }
 
@@ -1791,7 +1784,8 @@
   }
 
   .msg:focus-visible {
-    border-color: var(--focus-ring);
+    outline: 2px solid var(--focus-ring);
+    outline-offset: -2px;
   }
 
   .msg.flash {
@@ -1802,18 +1796,15 @@
     0%,
     35% {
       background: var(--accent-soft);
-      border-color: var(--focus-ring);
-      box-shadow: 0 0 0 2px var(--accent-border);
     }
     100% {
-      box-shadow: none;
+      background: var(--glass-card-bg);
     }
   }
 
   @media (prefers-reduced-motion: reduce) {
     .msg.flash {
       animation: none;
-      border-color: var(--focus-ring);
       background: var(--accent-soft);
     }
   }
@@ -1899,13 +1890,11 @@
   .status-chip.done {
     background: var(--success-soft);
     color: var(--success);
-    border: 1px solid var(--success-border);
   }
 
   .status-chip.stall {
     background: var(--warning-soft);
     color: var(--warning);
-    border: 1px solid var(--warning-border);
   }
 
   .hdr-end {
@@ -1921,7 +1910,7 @@
     gap: 3px;
     height: 18px;
     padding: 0 6px;
-    border: 1px solid var(--border-subtle);
+    border: none;
     border-radius: 5px;
     background: var(--bg-surface);
     color: var(--text-secondary);
@@ -2127,7 +2116,6 @@
     gap: 8px;
     padding: 6px 8px;
     border-radius: 7px;
-    border: 1px solid var(--border-subtle);
     background: var(--bg-chat);
     min-width: 0;
   }
@@ -2138,7 +2126,7 @@
     flex-shrink: 0;
     padding: 0;
     border-radius: 6px;
-    border: 1px solid var(--border-subtle);
+    border: none;
     background: var(--bg-surface);
     color: var(--text-muted);
     display: inline-flex;
@@ -2157,7 +2145,7 @@
   }
 
   .shot-thumb:hover {
-    border-color: var(--accent-border);
+    opacity: 0.9;
   }
 
   .shot-text {
@@ -2190,8 +2178,8 @@
     flex-shrink: 0;
     padding: 3px 8px;
     border-radius: 6px;
-    border: 1px solid var(--border-subtle);
-    background: transparent;
+    border: none;
+    background: var(--bg-surface);
     color: var(--text-secondary);
     font-size: 11px;
     cursor: pointer;
@@ -2212,7 +2200,7 @@
     gap: 5px;
     padding: 5px 11px;
     border-radius: 999px;
-    border: 1px solid var(--accent-border);
+    border: none;
     background: var(--glass-pill-bg);
     backdrop-filter: blur(8px);
     color: var(--accent-text);
@@ -2274,7 +2262,6 @@
     max-height: 220px;
     overflow-y: auto;
     border-radius: 9px;
-    border: 1px solid var(--border-medium);
     background: var(--bg-elevated);
     box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
   }
@@ -2319,7 +2306,6 @@
     padding: 0 2px 0 7px;
     margin-bottom: 1px;
     border-radius: 999px;
-    border: 1px solid var(--border-subtle);
     background: var(--bg-surface);
     color: var(--text-secondary);
     font-size: 11px;
@@ -2346,7 +2332,7 @@
     max-width: min(92vw, 1100px);
     max-height: 90vh;
     padding: 0;
-    border: 1px solid var(--border-medium);
+    border: none;
     border-radius: 12px;
     background: var(--bg-elevated);
     color: var(--text-primary);
@@ -2393,14 +2379,13 @@
     gap: 6px;
     padding: 6px 6px 6px 6px;
     border-radius: 10px;
-    border: 1px solid var(--border-medium);
+    border: none;
     background: var(--bg-composer);
-    transition: border-color 120ms ease, box-shadow 120ms ease;
+    transition: background-color 120ms ease;
   }
 
   .composer-box:focus-within {
-    border-color: var(--focus-ring);
-    box-shadow: 0 0 0 1px var(--focus-ring);
+    background: var(--bg-surface-hover);
   }
 
   .finished-note {
@@ -2410,7 +2395,6 @@
     margin: 0;
     padding: 7px 10px;
     border-radius: 8px;
-    border: 1px solid var(--border-subtle);
     background: var(--bg-surface-active);
     color: var(--text-secondary);
     font-size: 12px;
@@ -2475,7 +2459,6 @@
     font-size: 10px;
     padding: 0 4px;
     border-radius: 3px;
-    border: 1px solid var(--border-subtle);
     background: var(--sidebar-slot-bg);
   }
 

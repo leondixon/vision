@@ -130,7 +130,6 @@
   .trigger-form {
     padding: 12px;
     border-radius: 10px;
-    border: 1px solid var(--border-medium);
     background: var(--bg-surface);
     box-shadow: 0 6px 18px rgba(0, 0, 0, 0.12);
     display: flex;
@@ -168,7 +167,7 @@
     box-sizing: border-box;
     padding: 6px 9px;
     border-radius: 7px;
-    border: 1px solid var(--border-subtle);
+    border: none;
     background: var(--bg-chat);
     color: var(--text-primary);
     font-family: var(--font-sans);
@@ -185,7 +184,6 @@
   .trigger-field input:focus,
   .trigger-field textarea:focus {
     outline: none;
-    border-color: var(--accent-border);
   }
 
   .trigger-field input:focus-visible,

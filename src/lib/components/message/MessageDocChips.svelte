@@ -93,14 +93,14 @@
     height: 26px;
     padding: 0 10px 0 8px;
     border-radius: 8px;
-    border: 1px solid var(--border-subtle);
+    border: none;
     background: var(--bg-elevated);
     color: var(--text-secondary);
     font: inherit;
     font-size: 12px;
     font-weight: 500;
     cursor: pointer;
-    transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+    transition: background-color 120ms ease, color 120ms ease;
   }
 
   .msg-doc-chip.generated {
@@ -114,7 +114,6 @@
 
   .msg-doc-chip:hover {
     background: var(--accent-soft);
-    border-color: var(--accent-border);
     color: var(--accent-text);
   }
 

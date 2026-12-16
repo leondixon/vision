@@ -318,7 +318,6 @@
     padding: 8px 10px;
     border-radius: var(--radius-md);
     background: var(--danger-soft);
-    border: 1px solid var(--danger-border);
     color: var(--danger);
     font-size: 12.5px;
   }
@@ -348,7 +347,7 @@
     padding: 7px 10px;
     border-radius: 8px;
     background: var(--bg-surface);
-    border: 1px solid var(--border-medium);
+    border: none;
     color: var(--text-primary);
     font-size: 13px;
     font-family: inherit;
@@ -356,7 +355,6 @@
   }
 
   .diff-preview {
-    border: 1px solid var(--border-subtle);
     border-radius: 10px;
     background: var(--bg-surface);
     padding: 8px 10px;

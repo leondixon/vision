@@ -18,9 +18,9 @@
     align-items: center;
     justify-content: center;
     flex: none;
-    border: 1px solid var(--border-medium);
+    border: none;
     border-radius: 4px;
-    background: var(--bg-surface);
+    background: var(--bg-surface-active);
     color: var(--text-secondary);
     font-family: var(--font-sans);
     font-weight: 500;

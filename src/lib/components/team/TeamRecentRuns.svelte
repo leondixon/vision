@@ -68,7 +68,6 @@
 
 <style>
   .runs-section {
-    border: 1px solid var(--border-subtle);
     border-radius: 9px;
     background: var(--bg-surface);
   }

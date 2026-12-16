@@ -796,7 +796,7 @@
     align-items: center;
     padding: 1px 7px;
     border-radius: 999px;
-    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
     font-size: 10.5px;
     font-weight: 500;
     line-height: 1.5;
@@ -806,20 +806,19 @@
 
   .cg-pill.ai {
     color: var(--accent-text);
-    border-color: var(--accent-border);
     background: var(--accent-soft);
   }
 
   .cg-pill.risk-high,
   .cg-pill.rev-costly {
     color: var(--cg-warn);
-    border-color: var(--cg-warn-border);
+    background: var(--cg-warn-soft);
   }
 
   .cg-pill.risk-very_high,
   .cg-pill.rev-one_way {
     color: var(--danger);
-    border-color: var(--cg-danger-border);
+    background: var(--danger-soft);
   }
 
   .cg-loc {
@@ -1120,21 +1119,20 @@
     gap: 6px;
     min-height: 28px;
     padding: 4px 8px;
-    border: 1px solid var(--border-subtle);
+    border: none;
     border-radius: 6px;
     background: var(--bg-surface);
     text-align: left;
     font-size: 12px;
-    transition: border-color 120ms ease, background 120ms ease;
+    transition: background 120ms ease;
   }
 
   .cg-pill-btn:hover {
     background: var(--bg-surface-hover);
-    border-color: var(--border-medium);
   }
 
   .cg-pill-btn.active {
-    border-color: var(--accent-border);
+    background: var(--accent-soft);
   }
 
   .cg-pill-btn:focus-visible {
@@ -1191,35 +1189,24 @@
   }
 
   .cg-card {
-    border: 1px solid var(--diff-border);
     border-radius: 8px;
     background: var(--diff-bg);
     overflow: hidden;
     scroll-margin-top: 12px;
-    transition: opacity 140ms ease, border-color 120ms ease;
-  }
-
-  .cg-card.focused {
-    border-color: var(--accent-border);
+    transition: opacity 140ms ease;
   }
 
   .cg-card.skim:not(:hover):not(:focus-within) {
     opacity: 0.86;
   }
 
-  /* Reviewed cards recede via surface/border, not opacity, so muted text keeps its contrast. */
+  /* Reviewed cards recede via surface, not opacity, so muted text keeps its contrast. */
   .cg-card.reviewed {
-    border-color: var(--border-subtle);
     background: var(--bg-surface);
   }
 
   .cg-card.reviewed .cg-card-head {
     background: transparent;
-  }
-
-  .cg-card.reviewed:hover,
-  .cg-card.reviewed:focus-within {
-    border-color: var(--diff-border);
   }
 
   .cg-card-head {
@@ -1327,13 +1314,13 @@
     align-items: center;
     gap: 4px;
     padding: 2px 6px;
-    border: 1px solid var(--diff-border);
     border-radius: 5px;
+    background: var(--bg-surface);
     font-size: 11px;
     color: var(--text-secondary);
     cursor: pointer;
     user-select: none;
-    transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+    transition: background 120ms ease, color 120ms ease;
   }
 
   .cg-reviewed:hover {
@@ -1343,7 +1330,6 @@
 
   .cg-reviewed.checked {
     background: var(--accent-soft);
-    border-color: var(--accent-border);
     color: var(--text-strong);
   }
 
@@ -1503,7 +1489,6 @@
 
   .cg-low-peek {
     margin: 2px 4px 6px;
-    border: 1px solid var(--diff-border);
     border-radius: 6px;
     overflow: hidden;
   }
@@ -1516,7 +1501,6 @@
     align-self: flex-start;
     max-width: 100%;
     padding: 3px 8px;
-    border: 1px solid var(--cg-warn-border);
     border-radius: 999px;
     background: var(--cg-warn-soft);
     font-size: 11px;
@@ -1623,8 +1607,8 @@
     min-width: 14px;
     margin: 0 1px;
     padding: 0 3px;
-    border: 1px solid var(--border-subtle);
     border-radius: 3px;
+    background: var(--bg-surface-active);
     font-family: var(--font-mono);
     font-size: 10px;
     line-height: 1.4;

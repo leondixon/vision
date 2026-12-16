@@ -368,7 +368,6 @@
     height: 21px;
     padding: 0 7px;
     border-radius: 6px;
-    border: 1px solid var(--border-subtle);
     background: var(--bg-surface);
     color: var(--text-secondary);
     font-size: 11px;
@@ -381,13 +380,11 @@
 
   .meta-chip[data-runtime='acp'] {
     color: var(--accent-text);
-    border-color: var(--accent-border);
     background: var(--accent-soft);
   }
 
   .meta-chip[data-runtime='cursor'] {
     color: var(--warning);
-    border-color: var(--warning-border);
     background: var(--warning-soft);
   }
 

@@ -117,7 +117,6 @@
 <style>
   .queue-tray {
     background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
     border-radius: 14px;
     padding: 8px 10px;
     display: flex;
@@ -173,7 +172,6 @@
     padding: 5px 8px;
     border-radius: 9px;
     background: var(--bg-composer);
-    border: 1px solid var(--border-subtle);
   }
 
   .queue-item-body {
@@ -204,7 +202,6 @@
     padding: 0 6px 0 3px;
     margin: 0 1px;
     border-radius: 999px;
-    border: 1px solid color-mix(in srgb, var(--skill-blue) 28%, var(--border-subtle));
     background: color-mix(in srgb, var(--bg-elevated) 85%, transparent);
     vertical-align: -2px;
   }

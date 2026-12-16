@@ -519,7 +519,6 @@
     padding: 12px;
     border-radius: 10px;
     background: var(--bg-elevated);
-    border: 1px solid var(--border-subtle);
     display: flex;
     flex-direction: column;
     gap: 10px;
@@ -722,12 +721,7 @@
   .thread {
     border-radius: 9px;
     background: var(--bg-elevated);
-    border: 1px solid var(--border-subtle);
     overflow: hidden;
-  }
-
-  .thread.st-in_progress {
-    border-color: var(--accent-border);
   }
 
   .thread-head {
@@ -902,7 +896,7 @@
     height: 19px;
     padding: 0 6px;
     border-radius: 999px;
-    border: 1px solid var(--border-subtle);
+    border: none;
     background: var(--bg-surface);
     color: var(--text-secondary);
     font-size: 10.5px;
@@ -917,8 +911,7 @@
     padding: 0 7px 0 3px;
     gap: 5px;
     overflow: hidden;
-    border-color: color-mix(in srgb, var(--member-accent, var(--border-subtle)) 32%, var(--border-subtle));
-    background: color-mix(in srgb, var(--member-accent, transparent) 7%, var(--bg-surface));
+    background: color-mix(in srgb, var(--member-accent, transparent) 10%, var(--bg-surface));
     color: var(--text-primary);
   }
 
@@ -935,7 +928,6 @@
   .member-chip:hover,
   .seq-chip:hover,
   .copy-btn:hover {
-    border-color: var(--accent-border);
     background: var(--accent-soft);
     color: var(--accent-text);
   }
@@ -960,7 +952,6 @@
     font-size: 8px;
     line-height: 1;
     background: var(--bg-elevated);
-    border: 1px solid var(--border-subtle);
     color: var(--text-muted);
   }
 
@@ -996,7 +987,6 @@
     flex-direction: column;
     border-radius: 9px;
     background: var(--bg-elevated);
-    border: 1px solid var(--border-subtle);
     overflow: hidden;
   }
 
@@ -1073,7 +1063,6 @@
     font-size: 10px;
     font-weight: 600;
     color: var(--fam);
-    border: 1px solid color-mix(in srgb, var(--fam) 45%, transparent);
     background: color-mix(in srgb, var(--fam) 12%, transparent);
   }
 
@@ -1143,7 +1132,6 @@
   .shot {
     border-radius: 9px;
     background: var(--bg-elevated);
-    border: 1px solid var(--border-subtle);
     overflow: hidden;
     display: flex;
     flex-direction: column;
@@ -1278,7 +1266,7 @@
     max-width: min(92vw, 1100px);
     max-height: 90vh;
     padding: 0;
-    border: 1px solid var(--border-medium);
+    border: none;
     border-radius: 12px;
     background: var(--bg-elevated);
     color: var(--text-primary);
@@ -1335,7 +1323,7 @@
     height: 26px;
     padding: 0 10px;
     border-radius: 6px;
-    border: 1px solid var(--border-medium);
+    border: none;
     background: var(--bg-surface);
     color: var(--text-primary);
     font-size: 11.5px;

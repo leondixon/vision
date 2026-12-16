@@ -239,7 +239,6 @@
 
   .approval-group {
     border-radius: 10px;
-    border: 1px solid var(--border-subtle);
     background: var(--bg-surface);
     overflow: hidden;
   }
@@ -276,7 +275,6 @@
 
   .approvals-session {
     border-radius: 10px;
-    border: 1px solid var(--border-subtle);
     background: var(--bg-surface);
   }
 
@@ -295,7 +293,6 @@
   .approval-group-hdr :global(.ui-btn.quiet-danger:hover:not(:disabled)),
   .rule-row :global(.ui-btn.quiet-danger:hover:not(:disabled)) {
     background: var(--danger-soft);
-    border-color: var(--danger-border);
     color: var(--danger);
   }
 

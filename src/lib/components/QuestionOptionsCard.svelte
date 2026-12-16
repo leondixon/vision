@@ -612,8 +612,7 @@
     font-size: 10.5px;
     padding: 0 4px;
     border-radius: 4px;
-    border: 1px solid var(--border-medium);
-    background: var(--bg-elevated, transparent);
+    background: var(--bg-surface-active);
     color: var(--text-secondary);
   }
 
@@ -622,7 +621,6 @@
     padding: 12px 14px 10px;
     border-radius: 14px;
     background: var(--bg-surface);
-    border: 1px solid var(--border-medium);
     box-shadow: 0 4px 16px rgba(0, 0, 0, 0.22);
     display: flex;
     flex-direction: column;
@@ -737,7 +735,6 @@
 
   .option-row-wrap.selected {
     background: var(--accent-soft);
-    border-color: var(--accent-border);
   }
 
   .option-row {
@@ -801,20 +798,19 @@
     height: 20px;
     border-radius: 5px;
     background: var(--bg-surface-hover);
-    border: 1px solid var(--border-subtle);
+    border: none;
     color: var(--text-secondary);
     font-size: 11.5px;
     font-weight: 500;
     font-variant-numeric: tabular-nums;
     flex-shrink: 0;
     margin-top: 1px;
-    transition: background var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)), border-color var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)), color var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
+    transition: background var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)), color var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
   }
 
   .option-num.selected,
   .option-num-btn.selected {
     background: var(--accent-color);
-    border-color: var(--accent-text);
     color: #ffffff;
   }
 
@@ -842,7 +838,6 @@
 
   .option-other-row.selected {
     background: var(--accent-soft);
-    border-color: var(--accent-border);
   }
 
   .other-input {

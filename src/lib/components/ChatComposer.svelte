@@ -4,6 +4,7 @@
   import BranchPickerMenu from './BranchPickerMenu.svelte';
   import ContextWindowPopover from './ContextWindowPopover.svelte';
   import ModelPickerMenu from './ModelPickerMenu.svelte';
+  import ClankLogoBackdrop from './composer/ClankLogoBackdrop.svelte';
   import ComposerPlusMenu from './composer/ComposerPlusMenu.svelte';
   import ContextAttachmentStrip from './composer/ContextAttachmentStrip.svelte';
   import LinearMentionMenu from './composer/LinearMentionMenu.svelte';
@@ -28,6 +29,8 @@
   import {
     applySlashSkillSelection,
     filterSlashSkills,
+    hasClankSkillSegment,
+    isClankSkillName,
     matchSlashTrigger
   } from '../slashSkills';
   import { insertInlineQuote } from '../sideChat';
@@ -178,6 +181,7 @@
     tokenizeComposerRichText(draft, store.skills, knownLinearPreviews)
   );
   const hasUsedSkills = $derived(draftSegments.some((seg) => Boolean(seg.skill)));
+  const hasClankSkill = $derived(hasClankSkillSegment(draftSegments));
   const hasRichHighlights = $derived(
     draftSegments.some((seg) => Boolean(seg.skill || seg.linear || seg.quote))
   );
@@ -894,8 +898,13 @@
   bind:this={shellEl}
   bind:offsetWidth={shellWidth}
   class="composer-shell"
-  class:has-skill={hasUsedSkills}
+  class:has-skill={hasUsedSkills && !hasClankSkill}
+  class:has-clank={hasClankSkill}
 >
+  {#if hasClankSkill}
+    <ClankLogoBackdrop />
+  {/if}
+
   <ContextAttachmentStrip
     chatId={targetChatId}
     contextItems={paneContextItems}
@@ -946,7 +955,10 @@
         bind:this={highlightBackdropEl}
         class="composer-highlight-backdrop"
         aria-hidden="true"
-      >{#each draftSegments as seg}{#if seg.skill}<mark class="composer-skill-mark">{seg.text}</mark>{:else if seg.linear}<mark class="composer-linear-mark">{seg.text}</mark>{:else if seg.quote}<mark class="composer-quote-mark">{seg.text}</mark>{:else}{seg.text}{/if}{/each}{'​'}</div>
+      >{#each draftSegments as seg}{#if seg.skill}<mark
+            class="composer-skill-mark"
+            class:is-clank={isClankSkillName(seg.skill.name)}
+          >{seg.text}</mark>{:else if seg.linear}<mark class="composer-linear-mark">{seg.text}</mark>{:else if seg.quote}<mark class="composer-quote-mark">{seg.text}</mark>{:else}{seg.text}{/if}{/each}{'​'}</div>
     {/if}
 
     <textarea
@@ -1103,7 +1115,6 @@
     margin: 0 10px;
     padding: 5px 6px 5px 10px;
     border-radius: 10px;
-    border: 1px solid var(--accent-border);
     background: var(--accent-soft);
     color: var(--text-secondary);
     font-size: 12px;
@@ -1144,24 +1155,25 @@
     position: relative;
     container: composer / inline-size;
     background: var(--bg-composer);
-    border: 1px solid var(--border-subtle);
+    border: none;
     border-radius: var(--radius-xl, 18px);
-    box-shadow: var(--shadow-composer, 0 1px 2px rgba(0, 0, 0, 0.04), 0 8px 24px rgba(0, 0, 0, 0.06));
+    box-shadow: var(--shadow-composer, none);
     padding: 14px 12px 10px 16px;
     display: flex;
     flex-direction: column;
     gap: 8px;
     transition:
-      border-color var(--dur-base, 180ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)),
+      background-color var(--dur-base, 180ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)),
       box-shadow var(--dur-base, 180ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
   }
 
-  .composer-shell:focus-within {
-    border-color: var(--border-medium);
+  .composer-shell.has-skill {
+    background: color-mix(in srgb, var(--skill-blue-bg) 35%, var(--bg-composer));
   }
 
-  .composer-shell.has-skill {
-    border-color: var(--skill-blue-border);
+  .composer-shell.has-clank {
+    background: var(--clank-composer-bg);
+    box-shadow: var(--clank-composer-glow);
   }
 
   .composer-input-wrap {
@@ -1206,6 +1218,10 @@
     color: var(--skill-blue);
   }
 
+  .composer-skill-mark.is-clank {
+    color: var(--clank-skill-text);
+  }
+
   .composer-linear-mark {
     background: transparent;
     color: var(--accent-text);
@@ -1239,6 +1255,10 @@
     background: rgba(59, 130, 246, 0.32);
   }
 
+  .composer-shell.has-clank .composer-input.has-skill-highlight::selection {
+    background: rgba(217, 155, 82, 0.34);
+  }
+
   .composer-input::placeholder {
     color: var(--text-muted);
     -webkit-text-fill-color: var(--text-muted);
@@ -1250,6 +1270,7 @@
 
   /* Always single-row: child pickers compact via @container composer and ellipsize before overflowing. */
   .composer-bar {
+    position: relative;
     display: flex;
     flex-wrap: nowrap;
     align-items: center;
@@ -1332,6 +1353,24 @@
     color: #fff;
   }
 
+  .composer-shell.has-clank .send-btn.ready {
+    background: var(--clank-send-bg);
+    color: var(--clank-send-ink);
+  }
+
+  .composer-shell.has-clank .send-btn.ready:hover:not(:disabled) {
+    background: var(--clank-send-hover);
+  }
+
+  .composer-shell.has-clank .send-btn:focus-visible {
+    outline-color: var(--roger-amber);
+  }
+
+  .composer-shell.has-clank .queue-badge {
+    background: var(--clank-send-bg);
+    color: var(--clank-send-ink);
+  }
+
   .send-btn:disabled {
     cursor: default;
     opacity: 0.7;
@@ -1373,6 +1412,7 @@
   }
 
   .composer-hint {
+    position: relative;
     margin: 0 2px;
     font-size: 11px;
     line-height: 1.3;

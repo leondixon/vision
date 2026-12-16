@@ -621,13 +621,13 @@
     height: 28px;
     padding: 0 9px;
     border-radius: 7px;
-    border: 1px solid var(--border-subtle);
+    border: none;
     background: var(--bg-base, var(--bg-elevated));
-    transition: border-color 0.12s ease;
+    transition: background-color 0.12s ease;
   }
 
   .address-form:focus-within {
-    border-color: var(--accent);
+    background: var(--bg-surface-hover);
   }
 
   .address-form :global(.address-icon) {
@@ -735,7 +735,6 @@
     height: 36px;
     border-radius: 9px;
     background: var(--bg-elevated, rgba(128, 128, 128, 0.1));
-    border: 1px solid var(--border-subtle);
     color: var(--text-secondary);
     display: inline-flex;
     align-items: center;
@@ -787,17 +786,16 @@
     gap: 10px;
     padding: 8px 10px;
     border-radius: 8px;
-    border: 1px solid var(--border-subtle);
+    border: none;
     background: var(--bg-elevated, transparent);
     color: var(--text-primary);
     text-align: left;
     cursor: pointer;
-    transition: border-color 0.12s ease, background 0.12s ease;
+    transition: background 0.12s ease;
   }
 
   .html-file-btn:hover {
     background: var(--bg-hover);
-    border-color: var(--border-default);
   }
 
   .html-file-btn :global(.html-file-icon) {
@@ -837,18 +835,17 @@
   .quick-chip {
     padding: 5px 10px;
     border-radius: 6px;
-    border: 1px solid var(--border-subtle);
-    background: transparent;
+    border: none;
+    background: var(--bg-elevated);
     color: var(--text-secondary);
     font-size: 11.5px;
     font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
     cursor: pointer;
-    transition: color 0.12s ease, background 0.12s ease, border-color 0.12s ease;
+    transition: color 0.12s ease, background 0.12s ease;
   }
 
   .quick-chip:hover {
     color: var(--text-primary);
     background: var(--bg-hover);
-    border-color: var(--border-default);
   }
 </style>

@@ -137,7 +137,7 @@
     flex-direction: column;
     gap: 1px;
     background: var(--bg-elevated);
-    border: 1px solid var(--border-medium);
+    border: none;
     border-radius: var(--radius-md);
     box-shadow: var(--shadow-pop);
     animation: ctx-in var(--motion-fast) var(--ease-out);

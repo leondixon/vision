@@ -244,7 +244,7 @@
     gap: 8px;
     padding: 14px 14px 10px;
     background: var(--qe-surface);
-    border: 1px solid var(--qe-hairline);
+    border: none;
     border-radius: 18px;
     box-shadow: var(--qe-shadow);
     -webkit-app-region: drag;
@@ -286,7 +286,6 @@
     border-radius: 5px;
     object-fit: cover;
     image-rendering: pixelated;
-    box-shadow: 0 0 0 1px color-mix(in srgb, var(--qe-rim) 35%, transparent);
     user-select: none;
     -webkit-user-drag: none;
   }
@@ -300,7 +299,7 @@
   }
 
   .target {
-    border: 1px solid transparent;
+    border: none;
     border-radius: 999px;
     background: transparent;
     color: var(--qe-muted);
@@ -313,7 +312,6 @@
 
   .target.selected {
     background: var(--qe-pill-selected);
-    border-color: var(--qe-pill-selected-border);
     color: var(--qe-text);
   }
 

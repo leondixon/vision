@@ -103,19 +103,21 @@
     gap: 6px;
     min-width: 0;
     padding: 0 6px 0 8px;
-    border: 1px solid var(--border-medium);
+    border: none;
     border-radius: var(--radius-md);
     background: var(--bg-surface);
     color: var(--text-muted);
-    transition: border-color var(--dur-fast) ease;
+    transition: background-color var(--dur-fast) ease;
   }
 
   .ui-search:hover {
-    border-color: var(--accent-border);
+    background: var(--bg-surface-hover);
   }
 
   .ui-search:focus-within {
-    border-color: var(--focus-ring);
+    background: var(--bg-surface-hover);
+    outline: 2px solid var(--focus-ring);
+    outline-offset: -2px;
   }
 
   .ui-search-sm {

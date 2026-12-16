@@ -98,7 +98,6 @@
     padding: 2px 8px;
     border-radius: 999px;
     background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;

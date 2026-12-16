@@ -1059,7 +1059,6 @@
 
   .pill.pool-chip.exhausted {
     color: var(--danger);
-    border-color: var(--danger-border);
   }
 
   .pool-pill {
@@ -1068,7 +1067,6 @@
     gap: 6px;
     padding: 3px 9px;
     border-radius: 999px;
-    border: 1px solid var(--border-subtle);
     background: var(--glass-card-bg);
     font-size: 11px;
     white-space: nowrap;
@@ -1086,7 +1084,6 @@
   }
 
   .pool-pill.exhausted {
-    border-color: var(--danger-border);
     background: var(--danger-soft);
   }
 
@@ -1156,8 +1153,8 @@
     height: 24px;
     padding: 0 8px;
     border-radius: 999px;
-    border: 1px solid var(--border-subtle);
-    background: transparent;
+    border: none;
+    background: var(--bg-surface);
     color: var(--text-secondary);
     font-family: inherit;
     font-size: 11px;
@@ -1171,13 +1168,11 @@
 
   .filter-chip.on {
     color: var(--text-primary);
-    border-color: var(--accent-border);
     background: var(--accent-soft);
   }
 
   .filter-chip.f-attention.on {
     color: var(--swarm-st-attention);
-    border-color: var(--danger-border);
     background: var(--danger-soft);
   }
 
@@ -1242,8 +1237,7 @@
   }
 
   .btn.ghost {
-    background: transparent;
-    border-color: var(--border-subtle);
+    background: var(--bg-surface);
     color: var(--text-secondary);
   }
 
@@ -1268,7 +1262,6 @@
   .btn.danger-text:hover:not(:disabled) {
     background: var(--danger-soft);
     color: var(--danger);
-    border-color: var(--danger-border);
   }
 
   .btn:disabled,
@@ -1313,14 +1306,12 @@
 
   .banner.error {
     background: var(--danger-soft);
-    border: 1px solid var(--danger-border);
     color: var(--danger);
   }
 
   .banner.warn {
     align-items: center;
     background: var(--warning-soft);
-    border: 1px solid var(--warning-border);
     color: var(--warning);
   }
 
@@ -1331,8 +1322,7 @@
     gap: 9px;
     padding: 11px;
     border-radius: 10px;
-    border: 1px solid var(--accent-border);
-    background: var(--glass-card-bg);
+    background: var(--bg-elevated);
   }
 
   .form-row.two {
@@ -1362,7 +1352,7 @@
     min-width: 0;
     padding: 5px 8px;
     border-radius: 7px;
-    border: 1px solid var(--border-subtle);
+    border: none;
     background: var(--bg-chat);
     color: var(--text-primary);
     font-family: inherit;
@@ -1386,12 +1376,12 @@
   .field select:focus,
   .field textarea:focus,
   .switch-row select:focus {
-    border-color: var(--accent-border);
-    box-shadow: 0 0 0 2px var(--accent-soft);
+    outline: 2px solid var(--focus-ring);
+    outline-offset: -2px;
   }
 
   .field input[aria-invalid='true'] {
-    border-color: var(--danger);
+    background: var(--danger-soft);
   }
 
   .hint {
@@ -1429,7 +1419,6 @@
   .row:hover,
   .row.open {
     background: var(--glass-card-bg);
-    border-color: var(--border-subtle);
   }
 
   .row.coordinator .row-name {
@@ -1441,8 +1430,7 @@
   }
 
   .row.highlight {
-    border-color: var(--accent-border);
-    box-shadow: 0 0 0 2px var(--accent-border);
+    background: var(--accent-soft);
     animation: ring-pulse 1.6s ease 1;
   }
 
@@ -1712,7 +1700,6 @@
     max-width: 100%;
     padding: 1px 7px;
     border-radius: 999px;
-    border: 1px solid var(--border-subtle);
     font-size: 10.5px;
     line-height: 16px;
     white-space: nowrap;
@@ -1725,19 +1712,16 @@
   .pill.fam-claude {
     color: #e8916f;
     background: rgba(217, 119, 87, 0.14);
-    border-color: rgba(217, 119, 87, 0.32);
   }
 
   .pill.fam-gemini {
     color: #7aa7ff;
     background: rgba(66, 133, 244, 0.14);
-    border-color: rgba(66, 133, 244, 0.32);
   }
 
   .pill.fam-grok {
     color: #c084fc;
     background: rgba(168, 85, 247, 0.14);
-    border-color: rgba(168, 85, 247, 0.32);
   }
 
   :global(:root[data-theme='light']) .pill.fam-claude {
@@ -1804,7 +1788,6 @@
     padding: 6px 8px;
     border-radius: 7px;
     background: var(--danger-soft);
-    border: 1px solid var(--danger-border);
   }
 
   .confirm-text {

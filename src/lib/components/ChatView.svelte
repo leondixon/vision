@@ -1259,7 +1259,6 @@
     padding: 2px 8px;
     border-radius: 999px;
     background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
     color: var(--text-secondary);
     font-size: 11px;
     white-space: nowrap;
@@ -1316,7 +1315,6 @@
     margin: 4px 0;
     padding: 10px 12px;
     border-radius: 10px;
-    border: 1px solid var(--danger-border);
     background: var(--danger-soft);
     color: var(--text-primary);
     font-size: 12.5px;
@@ -1442,7 +1440,6 @@
     image-rendering: pixelated;
     margin-bottom: -2px;
     box-shadow:
-      0 0 0 1px color-mix(in srgb, #d49a24 35%, transparent),
       0 0 18px -4px color-mix(in srgb, #d49a24 45%, transparent),
       0 6px 16px -8px rgba(0, 0, 0, 0.5);
     user-select: none;
@@ -1568,7 +1565,6 @@
   .shot-card {
     border-radius: 10px;
     background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
     overflow: hidden;
     display: flex;
     flex-direction: column;
@@ -1650,7 +1646,7 @@
     padding: 0 10px;
     border-radius: 999px;
     background: var(--bg-elevated);
-    border: 1px solid var(--border-medium);
+    border: none;
     color: var(--text-primary);
     font-size: 12px;
     font-weight: 500;
@@ -1659,8 +1655,7 @@
     z-index: 30;
     transition:
       background-color var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)),
-      color var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)),
-      border-color var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
+      color var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
   }
 
   .scroll-to-bottom-btn:focus-visible {
@@ -1671,7 +1666,6 @@
   .scroll-to-bottom-btn:hover {
     background: var(--bg-surface-hover);
     color: var(--text-strong);
-    border-color: var(--accent-border);
   }
 
   /* The soft token is translucent, so layer it over an opaque fill to keep text legible over messages. */
@@ -1679,7 +1673,6 @@
   .scroll-to-bottom-btn.needs-input:hover {
     background-color: var(--bg-elevated);
     background-image: linear-gradient(var(--warning-soft), var(--warning-soft));
-    border-color: var(--warning-border);
     color: var(--warning);
     font-weight: 600;
   }
@@ -1692,7 +1685,7 @@
     height: 26px;
     padding: 0 10px;
     border-radius: 999px;
-    border: 1px solid var(--accent-border);
+    border: none;
     background: var(--accent-soft);
     color: var(--accent-text);
     font-size: 12px;

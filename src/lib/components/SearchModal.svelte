@@ -790,14 +790,13 @@
     gap: 10px;
     padding: 8px 10px;
     margin-bottom: 8px;
-    border: 1px solid var(--border-medium);
+    border: none;
     border-radius: var(--radius-md);
     background: var(--bg-surface);
   }
 
   .search-input-row:focus-within {
-    border-color: var(--accent-border);
-    box-shadow: 0 0 0 2px var(--accent-soft);
+    background: var(--bg-surface-hover);
   }
 
   .search-input-row :global(.search-ico) {
@@ -903,7 +902,6 @@
     gap: 12px;
     padding: 10px 12px;
     margin-bottom: 6px;
-    border: 1px solid var(--danger-border);
     border-radius: var(--radius-md);
     background: var(--danger-soft);
     font-size: 12.5px;
@@ -977,8 +975,8 @@
     display: inline-block;
     min-width: 16px;
     padding: 0 4px;
-    border: 1px solid var(--border-medium);
     border-radius: 4px;
+    background: var(--bg-surface-active);
     font-family: var(--font-sans);
     font-size: 10.5px;
     line-height: 16px;

@@ -663,7 +663,6 @@
     border-radius: 10px;
     background: var(--accent-soft);
     color: var(--accent-text);
-    border: 1px solid var(--accent-border);
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -702,7 +701,7 @@
     height: 28px;
     padding: 0 10px;
     border-radius: 7px;
-    border: 1px solid var(--border-subtle);
+    border: none;
     background: var(--bg-surface);
     color: var(--text-secondary);
     font-size: 12px;
@@ -711,13 +710,12 @@
     align-items: center;
     gap: 5px;
     cursor: pointer;
-    transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+    transition: background-color 120ms ease, color 120ms ease;
   }
 
   .tool-btn:hover:not(:disabled) {
     background: var(--bg-surface-hover);
     color: var(--text-strong);
-    border-color: var(--border-color);
   }
 
   .tool-btn:disabled {
@@ -757,7 +755,6 @@
     padding: 9px 13px;
     border-radius: 12px;
     background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
   }
 
   .user-meta {
@@ -779,7 +776,6 @@
     border-radius: 8px;
     background: var(--accent-soft);
     color: var(--accent-text);
-    border: 1px solid var(--accent-border);
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -827,7 +823,6 @@
     margin-top: 4px;
     padding: 13px 14px;
     border-radius: 11px;
-    border: 1px solid var(--border-color);
     background: var(--bg-surface);
     display: flex;
     flex-direction: column;
@@ -835,7 +830,6 @@
   }
 
   .draft-card.created {
-    border-color: var(--success-border, rgba(63, 185, 80, 0.35));
     background: var(--bg-surface);
   }
 
@@ -877,7 +871,6 @@
     font-weight: 550;
     background: var(--bg-surface-hover);
     color: var(--text-secondary);
-    border: 1px solid var(--border-subtle);
   }
 
   .created-pill {
@@ -907,7 +900,6 @@
     height: 21px;
     padding: 0 7px;
     border-radius: 6px;
-    border: 1px solid var(--border-subtle);
     background: var(--bg-chat);
     color: var(--text-secondary);
     font-size: 11px;
@@ -916,13 +908,11 @@
 
   .meta-chip[data-runtime='acp'] {
     color: var(--accent-text);
-    border-color: var(--accent-border);
     background: var(--accent-soft);
   }
 
   .meta-chip[data-runtime='cursor'] {
     color: var(--warning);
-    border-color: var(--warning-border);
     background: var(--warning-soft);
   }
 
@@ -985,12 +975,10 @@
   .card-btn.secondary {
     background: var(--bg-chat);
     color: var(--text-primary);
-    border-color: var(--border-subtle);
   }
 
   .card-btn.secondary:hover:not(:disabled) {
     background: var(--bg-surface-hover);
-    border-color: var(--border-color);
   }
 
   .card-btn:disabled {
@@ -1013,39 +1001,35 @@
     gap: 5px;
     padding: 6px 11px;
     border-radius: 999px;
-    border: 1px solid var(--border-subtle);
+    border: none;
     background: var(--bg-surface);
     color: var(--text-secondary);
     font-size: 12px;
     font-weight: 500;
     cursor: pointer;
     text-align: left;
-    transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+    transition: background-color 120ms ease, color 120ms ease;
   }
 
   .suggestion-chip:hover {
     background: var(--bg-surface-hover);
     color: var(--text-strong);
-    border-color: var(--border-color);
   }
 
   .suggestion-chip.create-chip {
     background: var(--accent-soft);
     color: var(--accent-text);
-    border-color: var(--accent-border);
   }
 
   .suggestion-chip.create-chip:hover {
     background: var(--accent-color);
     color: #ffffff;
-    border-color: var(--accent-color);
   }
 
   .builder-error {
     margin: 0;
     padding: 8px 11px;
     border-radius: 8px;
-    border: 1px solid var(--danger-border);
     background: var(--danger-soft);
     color: var(--danger);
     font-size: 12px;
@@ -1124,12 +1108,11 @@
     gap: 8px;
     padding: 8px 10px 8px 14px;
     border-radius: 12px;
-    border: 1px solid var(--border-color);
     background: var(--bg-surface);
   }
 
   .builder-composer:focus-within {
-    border-color: var(--accent-color);
+    background: var(--bg-surface-hover);
   }
 
   .builder-composer textarea {

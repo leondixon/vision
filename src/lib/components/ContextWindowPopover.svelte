@@ -499,7 +499,6 @@
   .ctx-win-trigger:hover,
   .ctx-win-trigger.open {
     background: var(--bg-surface-hover);
-    border-color: var(--border-subtle);
     color: var(--text-strong);
   }
 
@@ -605,7 +604,6 @@
     padding: 9px 10px;
     border-radius: 10px;
     background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
   }
 
   .ctx-win-card-top {
@@ -700,7 +698,6 @@
     padding: 5px 8px;
     border-radius: 8px;
     background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
     font-size: 11.5px;
   }
 

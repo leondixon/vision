@@ -943,8 +943,8 @@
   .new-btn {
     height: 30px;
     border-radius: 8px;
-    border: 1px dashed var(--border-medium);
-    background: transparent;
+    border: none;
+    background: var(--bg-surface);
     color: var(--text-secondary);
     font-size: 12.5px;
     font-weight: 500;
@@ -957,7 +957,6 @@
 
   .new-btn:hover,
   .new-btn[aria-pressed='true'] {
-    border-color: var(--accent-border);
     color: var(--accent-text);
     background: var(--accent-soft);
   }
@@ -986,7 +985,6 @@
 
   .persona-item.active {
     background: var(--bg-selected);
-    border-color: var(--border-subtle);
   }
 
   .persona-item.off .avatar {
@@ -1085,8 +1083,8 @@
     width: 24px;
     height: 24px;
     border-radius: 6px;
-    border: 1px solid var(--border-subtle);
-    background: transparent;
+    border: none;
+    background: var(--bg-surface);
     color: var(--text-secondary);
     display: inline-flex;
     align-items: center;
@@ -1121,17 +1119,17 @@
     margin: 0;
     border-radius: 999px;
     background: var(--bg-surface-active);
-    border: 1px solid var(--border-medium);
+    border: none;
     cursor: pointer;
     flex-shrink: 0;
-    transition: background-color 120ms ease, border-color 120ms ease;
+    transition: background-color 120ms ease;
   }
 
   .switch::after {
     content: '';
     position: absolute;
-    top: 1px;
-    left: 1px;
+    top: 2px;
+    left: 2px;
     width: 11px;
     height: 11px;
     border-radius: 50%;
@@ -1141,7 +1139,6 @@
 
   .switch:checked {
     background: var(--accent-color);
-    border-color: var(--accent-color);
   }
 
   .switch:checked::after {
@@ -1193,7 +1190,6 @@
     flex-wrap: wrap;
     padding: 8px 10px;
     border-radius: 8px;
-    border: 1px solid var(--danger-border);
     background: var(--danger-soft);
   }
 
@@ -1240,7 +1236,7 @@
     padding: 7px 10px;
     border-radius: 8px;
     background: var(--bg-surface);
-    border: 1px solid var(--border-medium);
+    border: none;
     color: var(--text-primary);
     font-size: 13px;
     font-family: var(--font-sans);
@@ -1255,18 +1251,17 @@
   .field input:focus,
   .field select:focus,
   .field textarea:focus {
-    outline: none;
-    border-color: var(--accent-border);
-    box-shadow: 0 0 0 2px var(--accent-soft);
+    outline: 2px solid var(--focus-ring);
+    outline-offset: -2px;
   }
 
   .field [aria-invalid='true'] {
-    border-color: var(--danger);
+    background: var(--danger-soft);
   }
 
   .field [aria-invalid='true']:focus {
-    border-color: var(--danger);
-    box-shadow: 0 0 0 2px var(--danger-soft);
+    outline: 2px solid var(--danger);
+    outline-offset: -2px;
   }
 
   .field-error {
@@ -1324,12 +1319,11 @@
     gap: 2px;
     padding: 6px 3px 5px;
     border-radius: 9px;
-    border: 1px solid var(--border-subtle);
+    border: none;
     background: var(--bg-surface);
     color: var(--text-primary);
     cursor: pointer;
     transition:
-      border-color 120ms ease,
       background-color 120ms ease,
       transform 120ms ease;
   }
@@ -1340,9 +1334,7 @@
   }
 
   .avatar-option.selected {
-    border-color: var(--option-accent);
-    background: color-mix(in srgb, var(--option-accent) 14%, var(--bg-surface));
-    box-shadow: 0 0 0 1px var(--option-accent);
+    background: color-mix(in srgb, var(--option-accent) 22%, var(--bg-surface));
   }
 
   .avatar-option:focus-visible {
@@ -1421,12 +1413,12 @@
     gap: 8px;
     padding: 8px 10px;
     border-radius: 8px;
-    border: 1px solid var(--border-subtle);
+    border: none;
     background: var(--bg-surface);
     color: var(--text-primary);
     text-align: left;
     cursor: pointer;
-    transition: border-color 120ms ease, background-color 120ms ease;
+    transition: background-color 120ms ease;
   }
 
   .runtime-option:hover {
@@ -1434,7 +1426,6 @@
   }
 
   .runtime-option.selected {
-    border-color: var(--accent-border);
     background: var(--accent-soft);
   }
 
@@ -1476,7 +1467,6 @@
     gap: 8px;
     padding: 8px 10px;
     border-radius: 8px;
-    border: 1px solid var(--warning-border);
     background: var(--warning-soft);
     color: var(--warning);
     font-size: 12px;
@@ -1501,7 +1491,6 @@
     gap: 6px;
     padding: 0 9px;
     border-radius: 7px;
-    border: 1px dashed var(--border-medium);
     background: var(--bg-surface);
     color: var(--text-muted);
   }
@@ -1571,7 +1560,7 @@
 
   .btn-secondary {
     background: var(--bg-surface);
-    border: 1px solid var(--border-medium);
+    border: none;
     color: var(--text-primary);
   }
 
@@ -1580,8 +1569,8 @@
   }
 
   .btn-danger {
-    background: transparent;
-    border: 1px solid rgba(229, 72, 77, 0.4);
+    background: var(--danger-soft);
+    border: none;
     color: var(--danger);
   }
 

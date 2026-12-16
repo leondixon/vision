@@ -481,7 +481,6 @@
   .usage-trigger:hover,
   .usage-trigger.open {
     background: var(--bg-surface-hover);
-    border-color: var(--border-subtle);
   }
 
   .usage-trigger:focus-visible {
@@ -661,7 +660,6 @@
     gap: 8px;
     padding: 6px 8px;
     border-radius: var(--radius-sm);
-    border: 1px solid var(--danger-border);
     background: var(--danger-soft);
     font-size: 11.5px;
     color: var(--text-primary);

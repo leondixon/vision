@@ -86,7 +86,7 @@
 <style>
   .user-bubble {
     background: var(--user-bubble-bg);
-    border: 1px solid var(--user-bubble-border);
+    border: none;
     color: var(--text-primary);
     padding: 7px 12px;
     border-radius: 12px;
@@ -136,7 +136,6 @@
     margin-top: 1px;
     border-radius: 4px;
     background: var(--bg-surface-hover);
-    border: 1px solid var(--border-subtle);
     color: var(--text-muted);
     font-size: 10.5px;
     font-weight: 600;
@@ -185,7 +184,6 @@
     display: inline;
     padding: 1px 6px;
     border-radius: 5px;
-    border: 1px solid var(--border-subtle);
     background: var(--bg-surface-hover);
     color: var(--text-secondary);
     font-size: 12.5px;
@@ -208,7 +206,7 @@
     padding: 0 6px;
     margin: 0 1px;
     border-radius: 6px;
-    border: 1px solid var(--accent-border);
+    border: none;
     background: var(--accent-soft);
     color: var(--accent-text);
     font-family: var(--font-mono);
@@ -236,7 +234,6 @@
     padding: 1px 8px 1px 4px;
     margin: 0 2px;
     border-radius: 999px;
-    border: 1px solid color-mix(in srgb, var(--skill-blue) 28%, var(--border-subtle));
     background: color-mix(in srgb, var(--bg-elevated) 85%, transparent);
     vertical-align: -2px;
     line-height: 1.35;

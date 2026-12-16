@@ -228,7 +228,6 @@
     padding: 4px 8px;
     border-radius: 9px;
     background: var(--accent-soft);
-    border: 1px solid var(--accent-border);
     font-size: 12px;
     color: var(--text-primary);
     max-width: 260px;
@@ -308,7 +307,6 @@
     padding: 4px 8px;
     border-radius: 8px;
     background: var(--bg-surface-hover);
-    border: 1px solid var(--border-subtle);
     font-size: 12px;
     color: var(--text-primary);
     transition: opacity var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
@@ -319,7 +317,6 @@
   }
 
   .att-chip.failed {
-    border-color: color-mix(in srgb, var(--danger) 60%, transparent);
     background: color-mix(in srgb, var(--danger) 10%, transparent);
     color: var(--danger);
   }
@@ -349,8 +346,8 @@
     gap: 3px;
     padding: 1px 6px;
     border-radius: 6px;
-    border: 1px solid color-mix(in srgb, var(--danger) 45%, transparent);
-    background: transparent;
+    border: none;
+    background: var(--danger-soft);
     color: var(--danger);
     font-size: 11px;
     font-weight: 600;

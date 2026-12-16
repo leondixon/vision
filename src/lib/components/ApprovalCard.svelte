@@ -435,7 +435,6 @@
     padding: 12px 14px;
     border-radius: 12px;
     background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
     display: flex;
     flex-direction: column;
     gap: 10px;
@@ -485,7 +484,6 @@
     padding: 1px 7px;
     border-radius: 999px;
     background: var(--bg-surface-hover);
-    border: 1px solid var(--border-subtle);
     color: var(--text-secondary);
   }
 
@@ -495,7 +493,6 @@
     padding: 1px 6px;
     border-radius: 999px;
     background: var(--bg-surface-hover);
-    border: 1px solid var(--border-subtle);
     color: var(--text-secondary);
   }
 
@@ -557,7 +554,7 @@
     padding: 6px 9px;
     border-radius: 7px;
     background: var(--bg-elevated);
-    border: 1px solid var(--border-medium);
+    border: none;
     color: var(--text-primary);
     font-size: 12.5px;
     font-family: inherit;
@@ -579,7 +576,6 @@
     padding: 8px 10px;
     border-radius: 8px;
     background: var(--bg-elevated);
-    border: 1px solid var(--border-subtle);
     font-family: var(--font-mono);
     font-size: 11px;
     overflow-x: auto;
@@ -601,7 +597,6 @@
 
   .appr-reject-trigger:hover:not(:disabled) {
     background: var(--danger-soft);
-    border-color: var(--danger-border);
     color: var(--danger);
   }
 
@@ -626,7 +621,7 @@
   .appr-field.edited textarea,
   .appr-field.edited input,
   .appr-field.edited select {
-    border-color: var(--accent-border);
+    background: color-mix(in srgb, var(--accent-soft) 50%, var(--bg-elevated));
   }
 
   .edited-chip {
@@ -661,7 +656,7 @@
   }
 
   .appr-card.pending {
-    border-color: var(--warning-border);
+    background: var(--bg-surface);
   }
 
   /* Ring pulse runs on a composited ::after (transform + opacity) instead of repainting box-shadow. */

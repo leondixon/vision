@@ -1188,8 +1188,9 @@
   }
 
   .legend-btn {
-    border: 1px solid var(--border-subtle);
+    border: none;
     border-radius: 7px;
+    background: var(--bg-surface);
   }
 
   .legend-btn[aria-expanded='true'] {
@@ -1205,7 +1206,6 @@
     width: min(260px, calc(100vw - 32px));
     padding: 10px 12px;
     border-radius: 10px;
-    border: 1px solid var(--border-medium);
     background: var(--bg-elevated);
     box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);
   }
@@ -1295,7 +1295,6 @@
     overscroll-behavior: contain;
     cursor: grab;
     border-radius: 10px;
-    border: 1px solid var(--border-subtle);
     background:
       radial-gradient(circle, var(--border-subtle) 1px, transparent 1px) 0 0 / 16px 16px,
       var(--bg-elevated);
@@ -1495,7 +1494,6 @@
     padding: 10px 12px 12px;
     border-radius: 10px;
     background: var(--bg-elevated);
-    border: 1px solid var(--border-medium);
     box-shadow: 0 -8px 24px rgba(0, 0, 0, 0.22);
     display: flex;
     flex-direction: column;
@@ -1614,7 +1612,7 @@
     height: 19px;
     padding: 0 7px;
     border-radius: 999px;
-    border: 1px solid var(--border-subtle);
+    border: none;
     background: var(--bg-surface);
     color: var(--text-secondary);
     font-size: 10.5px;
@@ -1623,7 +1621,6 @@
   }
 
   .chip:hover {
-    border-color: var(--accent-border);
     background: var(--accent-soft);
     color: var(--accent-text);
   }
@@ -1650,7 +1647,6 @@
     font-size: 10.5px;
     font-weight: 600;
     color: var(--fam);
-    border: 1px solid color-mix(in srgb, var(--fam) 45%, transparent);
     background: color-mix(in srgb, var(--fam) 12%, transparent);
   }
 
@@ -1670,7 +1666,6 @@
     font-size: 11.5px;
     line-height: 1.4;
     background: rgba(229, 72, 77, 0.08);
-    border: 1px solid rgba(229, 72, 77, 0.35);
     color: var(--text-primary);
   }
 
@@ -1682,7 +1677,7 @@
     height: 28px;
     padding: 0 10px;
     border-radius: 7px;
-    border: 1px solid var(--accent-border);
+    border: none;
     background: var(--accent-soft);
     color: var(--accent-text);
     font-size: 11.5px;
@@ -1695,7 +1690,6 @@
   }
 
   .view-btn.secondary {
-    border-color: var(--border-subtle);
     background: var(--bg-surface);
     color: var(--text-primary);
   }

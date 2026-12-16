@@ -71,7 +71,6 @@
   .turn-files {
     margin-top: 6px;
     max-width: 420px;
-    border: 1px solid var(--border-subtle);
     border-radius: var(--radius-lg, 10px);
     background: var(--bg-surface);
     font-size: 12.5px;
@@ -118,7 +117,7 @@
     min-height: 24px;
     padding: 2px 10px;
     border-radius: 6px;
-    border: 1px solid var(--border-subtle);
+    border: none;
     background: var(--bg-elevated);
     color: var(--text-primary);
     font: inherit;

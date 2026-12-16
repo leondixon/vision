@@ -186,7 +186,6 @@
     justify-content: center;
     background: var(--accent-soft);
     color: var(--accent-text);
-    border: 1px solid var(--accent-border);
   }
 
   .ph-text {
@@ -224,8 +223,8 @@
     height: 28px;
     padding: 0 9px 0 8px;
     border-radius: 999px;
-    border: 1px solid var(--border-subtle);
-    background: var(--glass-card-bg);
+    border: none;
+    background: var(--bg-surface);
     color: var(--text-secondary);
     font-size: 11.5px;
     font-weight: 500;
@@ -233,7 +232,7 @@
     align-items: center;
     gap: 5px;
     cursor: pointer;
-    transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+    transition: background-color 120ms ease, color 120ms ease;
   }
 
   .conn-pill[data-tone='warn'] {
@@ -245,9 +244,8 @@
   }
 
   .conn-pill:hover {
-    background: var(--glass-card-hover);
+    background: var(--bg-surface-hover);
     color: var(--text-strong);
-    border-color: var(--border-medium);
   }
 
   .conn-pill:focus-visible {

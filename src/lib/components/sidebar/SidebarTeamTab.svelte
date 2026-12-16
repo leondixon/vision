@@ -387,7 +387,6 @@
   .team-avatar.all {
     background: var(--accent-soft);
     color: var(--accent-text);
-    border: 1px solid var(--accent-border);
     box-sizing: border-box;
   }
 
@@ -488,7 +487,6 @@
     letter-spacing: 0.02em;
     text-transform: uppercase;
     background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
     color: var(--text-muted);
     overflow: hidden;
     text-overflow: ellipsis;
@@ -497,13 +495,11 @@
 
   .team-runtime[data-runtime='acp'] {
     color: var(--accent-text);
-    border-color: var(--accent-border);
     background: var(--accent-soft);
   }
 
   .team-runtime[data-runtime='cursor'] {
     color: var(--warning);
-    border-color: var(--warning-border);
     background: var(--warning-soft);
   }
 
@@ -550,8 +546,8 @@
     height: 24px;
     padding: 0 9px 0 8px;
     border-radius: 999px;
-    border: 1px solid var(--border-subtle);
-    background: transparent;
+    border: none;
+    background: var(--bg-surface);
     color: var(--text-secondary);
     font-size: 11.5px;
     font-weight: 500;

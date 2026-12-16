@@ -165,7 +165,6 @@
 <style>
   .inline-term {
     margin-top: 8px;
-    border: 1px solid var(--border);
     border-radius: 10px;
     overflow: hidden;
     background: var(--bg-0);
@@ -265,7 +264,6 @@
   }
 
   .inline-term-btn.label {
-    border-color: var(--border);
     background: var(--bg-0);
   }
 

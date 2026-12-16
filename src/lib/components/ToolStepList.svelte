@@ -365,7 +365,6 @@
     margin: 0;
     padding: 4px;
     list-style: none;
-    border: 1px solid var(--border-subtle);
     border-radius: var(--radius-md, 8px);
     background: var(--bg-surface);
     display: flex;
@@ -466,7 +465,6 @@
     padding: 7px 8px;
     border-radius: 7px;
     background: var(--bg-chat);
-    border: 1px solid var(--border-subtle);
     font-family: var(--font-mono);
     font-size: 11px;
     max-width: 100%;

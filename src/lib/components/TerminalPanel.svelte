@@ -343,14 +343,13 @@
     font-weight: 500;
     color: var(--text-primary);
     background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
+    border: none;
     cursor: pointer;
-    transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+    transition: background-color 0.12s ease, color 0.12s ease;
   }
 
   .term-act-btn:hover {
     background: var(--bg-surface-hover);
-    border-color: var(--border-medium);
     color: var(--text-strong);
   }
 
@@ -379,7 +378,6 @@
     height: 40px;
     border-radius: 10px;
     background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
     color: var(--text-secondary);
   }
 

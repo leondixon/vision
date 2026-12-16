@@ -102,19 +102,16 @@
 
   .ui-icon-btn-surface {
     background: var(--bg-surface);
-    border-color: var(--border-subtle);
     color: var(--text-primary);
   }
 
   .ui-icon-btn-surface:hover:not(:disabled, [aria-disabled='true']) {
     background: var(--bg-surface-hover);
-    border-color: var(--border-medium);
     color: var(--text-strong);
   }
 
   .ui-icon-btn-surface.active {
     background: var(--bg-surface-active);
-    border-color: var(--border-medium);
     color: var(--text-strong);
   }
 
@@ -141,7 +138,6 @@
   .ui-icon-btn-danger:hover:not(:disabled, [aria-disabled='true']),
   .ui-icon-btn-danger.active {
     background: var(--danger-soft);
-    border-color: var(--danger-border);
     color: var(--danger);
   }
 

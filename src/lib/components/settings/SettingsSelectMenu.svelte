@@ -141,7 +141,7 @@
     height: 30px;
     padding: 0 8px 0 10px;
     border-radius: 7px;
-    border: 1px solid var(--border-medium);
+    border: none;
     background: var(--bg-surface);
     color: var(--text-primary);
     font-size: 12.5px;

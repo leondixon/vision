@@ -515,7 +515,6 @@
     padding: 5px 8px;
     border-radius: 999px;
     background: rgba(30, 30, 34, 0.92);
-    border: 1px solid rgba(255, 255, 255, 0.12);
     z-index: calc(var(--z-modal) + 10);
     -webkit-app-region: no-drag;
   }
@@ -610,7 +609,6 @@
     height: 42px;
     border-radius: 50%;
     background: rgba(32, 32, 36, 0.88);
-    border: 1px solid rgba(255, 255, 255, 0.12);
     color: #ffffff;
     display: flex;
     align-items: center;

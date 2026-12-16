@@ -127,7 +127,7 @@
     padding: 4px;
     border-radius: 10px;
     background: var(--bg-elevated);
-    border: 1px solid var(--border-medium);
+    border: none;
     box-shadow: 0 10px 28px rgba(0, 0, 0, 0.42);
     user-select: none;
     animation: sel-pop-in var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));

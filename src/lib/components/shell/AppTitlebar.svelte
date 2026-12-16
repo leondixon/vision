@@ -77,7 +77,6 @@
     border-radius: 5px;
     object-fit: cover;
     image-rendering: pixelated;
-    box-shadow: 0 0 0 1px var(--border-subtle);
   }
 
   .brand-name {

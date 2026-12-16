@@ -100,7 +100,6 @@
     padding: 2px 8px;
     border-radius: 999px;
     background: var(--accent-soft);
-    border: 1px solid var(--accent-border);
     color: var(--accent-text);
     font-size: 11px;
     font-weight: 500;

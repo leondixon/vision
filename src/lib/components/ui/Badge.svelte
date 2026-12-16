@@ -132,12 +132,7 @@
 
   .ui-badge-soft {
     background: var(--badge-soft);
-    border-color: var(--badge-border);
     color: var(--badge-fg);
-  }
-
-  .ui-badge-neutral.ui-badge-soft {
-    border-color: transparent;
   }
 
   .ui-badge-solid {
@@ -146,13 +141,12 @@
   }
 
   .ui-badge-outline {
-    background: transparent;
-    border-color: var(--badge-border);
+    background: var(--badge-soft);
     color: var(--badge-fg);
   }
 
-  .ui-badge-neutral.ui-badge-outline {
-    border-color: var(--border-medium);
+  .ui-badge-muted.ui-badge-outline {
+    background: var(--bg-selected);
   }
 
   .ui-badge-dot {
