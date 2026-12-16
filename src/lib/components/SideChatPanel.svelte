@@ -625,6 +625,7 @@
           bind:value={outcomeDraft}
           class="sc-outcome-textarea"
           rows={3}
+          spellcheck="true"
           placeholder={questionTarget
             ? 'Write or refine the answer to send back to the options card…'
             : 'Summarize the takeaway or decision to quote into the main chat…'}
@@ -668,6 +669,7 @@
         bind:value={draft}
         class="sc-input"
         rows={1}
+        spellcheck="true"
         placeholder={questionTarget ? 'Discuss or refine this answer…' : 'Discuss this highlight…'}
         aria-label="Message in side chat"
         aria-describedby={isStreaming ? streamingHintId : undefined}

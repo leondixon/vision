@@ -18,6 +18,7 @@ const os = require('os');
 const http = require('http');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
+const { attachContextMenu } = require('./contextMenu.cjs');
 
 const APP_NAME = 'Roger';
 const BACKEND_PORT = Number(process.env.CLANKERS_PORT || 47821);
@@ -511,8 +512,19 @@ function createWindow(target = null) {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
+      spellcheck: true,
       webviewTag: true
     }
+  });
+
+  attachContextMenu(win.webContents, {
+    Menu,
+    BrowserWindow,
+    app,
+    clipboard,
+    shell,
+    isDev: IS_DEV && !app.isPackaged,
+    isAllowedExternalUrl
   });
 
   if (saved.isMaximized && existingCount === 0) {
@@ -1020,14 +1032,35 @@ function createQuickEntryWindow() {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: true
+      sandbox: true,
+      spellcheck: true
     }
   });
   win.setAlwaysOnTop(true, 'floating');
   if (isMac) win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
 
+  let quickEntryContextMenuOpen = false;
+  attachContextMenu(win.webContents, {
+    Menu,
+    BrowserWindow,
+    app,
+    clipboard,
+    shell,
+    isDev: IS_DEV && !app.isPackaged,
+    isAllowedExternalUrl,
+    onWillShow: () => {
+      quickEntryContextMenuOpen = true;
+    },
+    onDidClose: () => {
+      quickEntryContextMenuOpen = false;
+    }
+  });
+
   // Focus has already moved elsewhere on blur, so just get out of the way without re-hiding the app.
-  win.on('blur', () => hideQuickEntry({ restoreFocus: false }));
+  win.on('blur', () => {
+    if (quickEntryContextMenuOpen) return;
+    hideQuickEntry({ restoreFocus: false });
+  });
   win.on('closed', () => {
     if (quickEntryWindow === win) quickEntryWindow = null;
   });
@@ -1352,6 +1385,15 @@ if (gotSingleInstanceLock) {
 
   app.on('web-contents-created', (_event, contents) => {
     if (contents.getType() !== 'webview') return;
+    attachContextMenu(contents, {
+      Menu,
+      BrowserWindow,
+      app,
+      clipboard,
+      shell,
+      isDev: IS_DEV && !app.isPackaged,
+      isAllowedExternalUrl
+    });
     contents.setWindowOpenHandler(({ url }) => {
       if (isAllowedExternalUrl(url)) {
         const host = contents.hostWebContents;

@@ -112,6 +112,7 @@
   <textarea
     id="team-composer-input"
     rows="1"
+    spellcheck="true"
     {placeholder}
     aria-describedby="team-composer-hint"
     bind:value={draft}

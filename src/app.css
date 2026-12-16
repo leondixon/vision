@@ -379,6 +379,12 @@ select {
   color: inherit;
 }
 
+input,
+textarea,
+[contenteditable='true'] {
+  user-select: text;
+}
+
 button {
   background: none;
   border: none;

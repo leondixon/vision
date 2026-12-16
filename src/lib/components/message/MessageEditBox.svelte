@@ -37,6 +37,7 @@
     class="edit-textarea"
     bind:value={draft}
     rows={3}
+    spellcheck="true"
     aria-label="Edit message"
     aria-describedby={hintId}
     onkeydown={(e) => {

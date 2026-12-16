@@ -718,6 +718,7 @@
       class:has-skill-highlight={hasUsedSkills}
       bind:value={draft}
       rows={1}
+      spellcheck="true"
       placeholder={effectivePlaceholder}
       role="combobox"
       aria-label="Chat message"

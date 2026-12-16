@@ -1344,6 +1344,7 @@
           bind:value={draft}
           class="composer-input"
           rows="1"
+          spellcheck="true"
           role="combobox"
           aria-label={`Post to #${targetChannel} as you (sent as @${ME})`}
           aria-autocomplete="list"
