@@ -9,6 +9,7 @@ mod db;
 mod e2e_tests;
 mod external_integrations;
 mod git_diff;
+mod grok_bot;
 mod integrations;
 mod llm;
 mod markdown_files;
@@ -88,6 +89,22 @@ fn is_single_path_segment(s: &str) -> bool {
     !s.is_empty() && !s.contains('/')
 }
 
+fn is_grok_bot_callback_route(method: &Method, path: &str) -> bool {
+    if *method != Method::POST {
+        return false;
+    }
+    let Some(seg) = path.strip_prefix("/api/integrations/grok-bot/callback/") else {
+        return false;
+    };
+    let lower = seg.to_ascii_lowercase();
+    is_single_path_segment(seg)
+        && seg != "."
+        && seg != ".."
+        && !seg.contains('\\')
+        && !lower.contains("%2f")
+        && !lower.contains("%5c")
+}
+
 fn is_agent_session_allowed_route(info: &SessionTokenInfo, method: &Method, path: &str) -> bool {
     // Automation scope: strictly limited to health, team state, and triggering/posting for own pid.
     if info.agent_id == "team-automation" {
@@ -144,8 +161,13 @@ fn is_agent_session_allowed_route(info: &SessionTokenInfo, method: &Method, path
                 | "/api/streams"
                 | "/api/search"
                 | "/api/team/state"
+                | "/api/integrations/grok-bot/bots"
+                | "/api/integrations/grok-bot/requests"
         ) {
             return true;
+        }
+        if let Some(rest) = path.strip_prefix("/api/integrations/grok-bot/requests/") {
+            return is_single_path_segment(rest);
         }
         if let Some(rest) = path.strip_prefix("/api/projects/") {
             if is_single_path_segment(rest) {
@@ -201,6 +223,11 @@ fn is_agent_session_allowed_route(info: &SessionTokenInfo, method: &Method, path
                 return is_single_path_segment(id);
             }
         }
+        if let Some(rest) = path.strip_prefix("/api/integrations/grok-bot/bots/") {
+            if let Some(id) = rest.strip_suffix("/ask") {
+                return is_single_path_segment(id);
+            }
+        }
     }
 
     false
@@ -248,7 +275,10 @@ async fn auth_middleware(
         }
     }
 
-    if path == "/api/health" || !path.starts_with("/api/") {
+    if path == "/api/health"
+        || !path.starts_with("/api/")
+        || is_grok_bot_callback_route(&method, &path)
+    {
         req.extensions_mut().insert(AuthContext::UiClient);
         return next.run(req).await;
     }
@@ -433,6 +463,7 @@ async fn main() {
     let state = AppState::new_with_data_dir(db, agents, data_dir, port);
     let _team_scheduler = crate::team::runner::spawn_scheduler(state.clone());
     let swarms_shutdown = state.swarms.clone();
+    let grok_bot_shutdown = state.grok_bot.clone();
     let app = build_app(state, auth_token);
 
     let addr = SocketAddr::from((bind_ip, port));
@@ -445,6 +476,7 @@ async fn main() {
         .with_graceful_shutdown(async move {
             shutdown_signal().await;
             swarms_shutdown.shutdown_all();
+            grok_bot_shutdown.shutdown_sync();
         })
         .await
         .expect("Server error");
@@ -684,5 +716,87 @@ mod auth_tests {
             false,
             &["*".to_string()]
         ));
+    }
+
+    #[test]
+    fn test_grok_bot_agent_session_allowlist() {
+        let agent = sample_token("chat-123", "claude");
+
+        for (method, path) in [
+            (Method::GET, "/api/integrations/grok-bot/bots"),
+            (Method::POST, "/api/integrations/grok-bot/bots/pm/ask"),
+            (
+                Method::POST,
+                "/api/integrations/grok-bot/bots/gb_12345678/ask",
+            ),
+            (Method::GET, "/api/integrations/grok-bot/requests"),
+            (Method::GET, "/api/integrations/grok-bot/requests/gbr_123"),
+        ] {
+            assert!(
+                is_agent_session_allowed_route(&agent, &method, path),
+                "expected agent {method} {path} ALLOWED"
+            );
+        }
+
+        for (method, path) in [
+            (Method::POST, "/api/integrations/grok-bot/bots"),
+            (Method::PATCH, "/api/integrations/grok-bot/bots/gb_1"),
+            (Method::DELETE, "/api/integrations/grok-bot/bots/gb_1"),
+            (Method::GET, "/api/integrations/grok-bot/config"),
+            (Method::PATCH, "/api/integrations/grok-bot/config"),
+            (Method::POST, "/api/integrations/grok-bot/tunnel/start"),
+            (Method::POST, "/api/integrations/grok-bot/tunnel/stop"),
+            (Method::POST, "/api/integrations/grok-bot/callback/gbr_1"),
+            (Method::GET, "/api/integrations/grok-bot/bots/pm/ask"),
+            (Method::POST, "/api/integrations/grok-bot/bots/a/b/ask"),
+            (Method::GET, "/api/integrations/grok-bot/requests/a/b"),
+        ] {
+            assert!(
+                !is_agent_session_allowed_route(&agent, &method, path),
+                "expected agent {method} {path} DENIED"
+            );
+        }
+
+        // team-automation tokens must be denied ALL grok-bot routes
+        let auto = sample_token("team-automation:pm", "team-automation");
+        for (method, path) in [
+            (Method::GET, "/api/integrations/grok-bot/bots"),
+            (Method::POST, "/api/integrations/grok-bot/bots/pm/ask"),
+            (Method::GET, "/api/integrations/grok-bot/requests"),
+            (Method::GET, "/api/integrations/grok-bot/requests/gbr_1"),
+            (Method::GET, "/api/integrations/grok-bot/config"),
+            (Method::POST, "/api/integrations/grok-bot/callback/gbr_1"),
+        ] {
+            assert!(
+                !is_agent_session_allowed_route(&auto, &method, path),
+                "expected team-automation {method} {path} DENIED"
+            );
+        }
+    }
+
+    #[test]
+    fn test_grok_bot_callback_route_exemption() {
+        assert!(is_grok_bot_callback_route(
+            &Method::POST,
+            "/api/integrations/grok-bot/callback/gbr_abc123"
+        ));
+        for (method, path) in [
+            (Method::GET, "/api/integrations/grok-bot/callback/gbr_abc"),
+            (Method::PATCH, "/api/integrations/grok-bot/callback/gbr_abc"),
+            (Method::DELETE, "/api/integrations/grok-bot/callback/gbr_abc"),
+            (Method::POST, "/api/integrations/grok-bot/callback/"),
+            (Method::POST, "/api/integrations/grok-bot/callback/a/b"),
+            (Method::POST, "/api/integrations/grok-bot/callback/.."),
+            (Method::POST, "/api/integrations/grok-bot/callback/."),
+            (Method::POST, "/api/integrations/grok-bot/callback/a%2fb"),
+            (Method::POST, "/api/integrations/grok-bot/callback/a%2Fb"),
+            (Method::POST, "/api/integrations/grok-bot/callback/a%5cb"),
+            (Method::POST, "/api/integrations/grok-bot/config"),
+        ] {
+            assert!(
+                !is_grok_bot_callback_route(&method, path),
+                "expected callback exemption FALSE for {method} {path}"
+            );
+        }
     }
 }

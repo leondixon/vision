@@ -94,6 +94,8 @@ pub enum ServerEvent {
         id: String,
         exit_code: Option<i32>,
     },
+    #[serde(rename = "grok_bot:request")]
+    GrokBotRequest(crate::grok_bot::GrokBotRequestRecord),
 }
 
 impl ServerEvent {

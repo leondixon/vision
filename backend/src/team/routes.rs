@@ -339,6 +339,35 @@ async fn trigger_persona(
     }
 }
 
+/// Internal helper for trusted backend integrations (e.g., Grok Bot callbacks)
+/// to trigger an enabled TeamPersona through the exact same DB / runner / WS path.
+/// Returns `Ok(Some(trigger_id))` if enqueued/deduped, or `Ok(None)` if the persona
+/// does not exist or is disabled.
+pub(crate) fn trigger_persona_internal(
+    state: &AppState,
+    persona_id: &str,
+    event: String,
+    source: String,
+    payload: Option<serde_json::Value>,
+    dedupe_key: Option<String>,
+) -> Result<Option<String>, String> {
+    let Some(persona) = team_db::get_persona(&state.db, persona_id)? else {
+        return Ok(None);
+    };
+    if !persona.enabled {
+        return Ok(None);
+    }
+    let resp = state.team.enqueue_trigger(
+        state.clone(),
+        persona,
+        event,
+        source,
+        payload,
+        dedupe_key,
+    )?;
+    Ok(Some(resp.trigger_id))
+}
+
 async fn list_persona_triggers(
     State(state): State<AppState>,
     Path(id): Path<String>,

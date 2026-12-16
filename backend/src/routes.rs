@@ -9,6 +9,7 @@ use crate::external_integrations::{
     BrowserCaptureReq, ExternalIntegrations, LinearCommentReq, LinearUpdateReq, SlackPostReq,
 };
 use crate::git_diff;
+use crate::grok_bot::GrokBotManager;
 use crate::integrations;
 use crate::markdown_files::{self, ReadMarkdownError};
 use crate::mcp_registry::{McpRegistry, UpsertMcpServerReq};
@@ -70,6 +71,7 @@ pub struct AppState {
     pub approval_gate: ApprovalGate,
     pub swarms: SwarmManager,
     pub team: crate::team::runner::TeamRunner,
+    pub grok_bot: GrokBotManager,
     pub terminals: TerminalManager,
     pub chat_title: ChatTitleCoordinator,
     pub port: u16,
@@ -111,6 +113,8 @@ impl AppState {
             mcp.clone(),
         );
         let team = crate::team::runner::TeamRunner::with_data_dir(&data_dir);
+        let grok_bot =
+            GrokBotManager::with_data_dir(&data_dir).expect("Failed to initialize GrokBotManager");
         let terminals = TerminalManager::new(events.clone());
         let agent_updates = AgentUpdateService::new();
         let chat_title = ChatTitleCoordinator::new();
@@ -127,6 +131,7 @@ impl AppState {
             approval_gate,
             swarms,
             team,
+            grok_bot,
             terminals,
             chat_title,
             port,
@@ -286,6 +291,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/terminals/{id}/resize", post(resize_terminal))
         .merge(crate::swarm::routes::swarm_router())
         .merge(crate::team::routes::team_router())
+        .merge(crate::grok_bot::grok_bot_router())
         .with_state(state)
 }
 
