@@ -98,11 +98,62 @@ fn validate_explicit_working_dir(working_dir: Option<&str>) -> Result<(), String
 // Claude Code Integration (headless `claude -p`, billed to the signed-in Claude subscription)
 // ============================================================================
 
-const CLAUDE_MODEL_ALIASES: [(&str, &str); 3] = [
-    ("sonnet", "Claude Sonnet (latest)"),
-    ("opus", "Claude Opus (latest)"),
-    ("haiku", "Claude Haiku (latest)"),
+const CLAUDE_MODEL_ALIASES: [(&str, &str); 4] = [
+    ("fable", "Claude Fable"),
+    ("opus", "Claude Opus"),
+    ("sonnet", "Claude Sonnet"),
+    ("haiku", "Claude Haiku"),
 ];
+
+const CLAUDE_DEFAULT_EFFORT_LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+pub fn split_claude_model_and_effort(raw: &str) -> (String, Option<String>) {
+    let trimmed = raw.trim();
+    let without_prefix = trimmed.strip_prefix("claude:").unwrap_or(trimmed).trim();
+    for suffix in ["-minimal", "-low", "-medium", "-high", "-xhigh", "-max"] {
+        if without_prefix.len() > suffix.len()
+            && without_prefix[without_prefix.len() - suffix.len()..]
+                .eq_ignore_ascii_case(suffix)
+        {
+            let base = without_prefix[..without_prefix.len() - suffix.len()].trim();
+            if !base.is_empty() {
+                let eff = suffix.trim_start_matches('-').to_string();
+                return (base.to_string(), Some(eff));
+            }
+        }
+    }
+    (without_prefix.to_string(), None)
+}
+
+fn format_effort_display_name(eff: &str) -> &'static str {
+    match eff.trim().to_ascii_lowercase().as_str() {
+        "minimal" | "min" => "Minimal",
+        "low" => "Low",
+        "medium" | "med" => "Medium",
+        "high" => "High",
+        "xhigh" | "extrahigh" => "Extra High",
+        "max" | "maximum" => "Maximum",
+        _ => "Medium",
+    }
+}
+
+fn normalize_claude_display_name(raw_name: &str, alias: &str) -> String {
+    let trimmed = raw_name.trim();
+    if trimmed.is_empty() {
+        return match alias {
+            "fable" => "Claude Fable".to_string(),
+            "opus" => "Claude Opus".to_string(),
+            "sonnet" => "Claude Sonnet".to_string(),
+            "haiku" => "Claude Haiku".to_string(),
+            other => other.to_string(),
+        };
+    }
+    if trimmed.to_ascii_lowercase().starts_with("claude ") {
+        trimmed.to_string()
+    } else {
+        format!("Claude {trimmed}")
+    }
+}
 
 // The CLI prefers these over the subscription OAuth login, which would silently bill API credit.
 const CLAUDE_API_BILLING_ENV_VARS: [&str; 2] = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"];
@@ -282,15 +333,32 @@ pub fn default_claude_permission_modes() -> Vec<ProviderPermissionModeOption> {
 
 pub fn list_claude_code_models(settings: &AppSettings) -> ProviderModelsGroup {
     let configured = settings.claude_model.trim();
-    let mut models: Vec<ProviderModelOption> = CLAUDE_MODEL_ALIASES
-        .iter()
-        .map(|(id, name)| ProviderModelOption {
-            id: id.to_string(),
-            name: name.to_string(),
-            provider: "claude_code".to_string(),
-            is_default: configured.eq_ignore_ascii_case(id),
-        })
-        .collect();
+    let (configured_base, configured_effort) = if configured.is_empty() {
+        (String::new(), None)
+    } else {
+        split_claude_model_and_effort(configured)
+    };
+    let target_default_base = if configured_base.is_empty() {
+        "sonnet"
+    } else {
+        configured_base.as_str()
+    };
+    let target_default_effort = configured_effort.as_deref().unwrap_or("medium");
+
+    let mut models: Vec<ProviderModelOption> = Vec::new();
+    for (alias, base_name) in CLAUDE_MODEL_ALIASES {
+        for eff in CLAUDE_DEFAULT_EFFORT_LEVELS {
+            let id = format!("{alias}-{eff}");
+            let is_default = target_default_base.eq_ignore_ascii_case(alias)
+                && target_default_effort.eq_ignore_ascii_case(eff);
+            models.push(ProviderModelOption {
+                id,
+                name: format!("{base_name} ({})", format_effort_display_name(eff)),
+                provider: "claude_code".to_string(),
+                is_default,
+            });
+        }
+    }
     if !configured.is_empty() && !models.iter().any(|m| m.is_default) {
         models.push(ProviderModelOption {
             id: configured.to_string(),
@@ -299,11 +367,16 @@ pub fn list_claude_code_models(settings: &AppSettings) -> ProviderModelsGroup {
             is_default: true,
         });
     }
+    let current_model_id = models
+        .iter()
+        .find(|m| m.is_default)
+        .map(|m| m.id.clone())
+        .or_else(|| (!configured.is_empty()).then(|| configured.to_string()));
     ProviderModelsGroup {
         provider: "claude_code".to_string(),
         available: resolve_claude_cli(settings).is_some(),
         source: "static".to_string(),
-        current_model_id: (!configured.is_empty()).then(|| configured.to_string()),
+        current_model_id,
         models,
         permission_modes: default_claude_permission_modes(),
         error: None,
@@ -320,11 +393,12 @@ pub fn is_frontier_claude_model(model: Option<&str>) -> bool {
     let Some(raw) = model else {
         return false;
     };
-    let normalized = raw.trim().to_ascii_lowercase();
+    let (base, _) = split_claude_model_and_effort(raw);
+    let normalized = base.trim().to_ascii_lowercase();
     if normalized.is_empty() {
         return false;
     }
-    normalized.contains("opus") || normalized == "fable"
+    normalized.contains("opus") || normalized.contains("fable")
 }
 
 const CLAUDE_AUTOCOMPACT_TOKENS: &str = "160000";
@@ -435,7 +509,15 @@ pub fn build_claude_code_args_with_resume(
         .map(|s| s.to_string()),
     );
 
-    if settings.claude_minimal_mode && is_frontier_claude_model(model) {
+    let (wire_model, parsed_effort) = match model.map(str::trim).filter(|m| !m.is_empty()) {
+        Some(m) => {
+            let (base, eff) = split_claude_model_and_effort(m);
+            (Some(base), eff)
+        }
+        None => (None, None),
+    };
+
+    if settings.claude_minimal_mode && is_frontier_claude_model(wire_model.as_deref()) {
         let trimmed = system_prompt.trim();
         let combined = if trimmed.is_empty() {
             CLAUDE_MINIMAL_SYSTEM_PROMPT.to_string()
@@ -449,15 +531,19 @@ pub fn build_claude_code_args_with_resume(
         args.push("--safe-mode".to_string());
         args.push("--strict-mcp-config".to_string());
         args.push("--effort".to_string());
-        args.push("high".to_string());
+        args.push(parsed_effort.clone().unwrap_or_else(|| "high".to_string()));
     } else {
         args.push("--exclude-dynamic-system-prompt-sections".to_string());
         if !system_prompt.trim().is_empty() {
             args.push("--append-system-prompt".to_string());
             args.push(system_prompt.to_string());
         }
+        if let Some(eff) = parsed_effort {
+            args.push("--effort".to_string());
+            args.push(eff);
+        }
     }
-    if let Some(m) = model.map(str::trim).filter(|m| !m.is_empty()) {
+    if let Some(m) = wire_model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
         args.push("--model".to_string());
         args.push(m.to_string());
     }
@@ -720,6 +806,13 @@ async fn run_claude_code_once(
         let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
             continue;
         };
+        if v.get("type").and_then(Value::as_str) == Some("rate_limit_event") {
+            if let Some(info) = v.get("rate_limit_info") {
+                if let Some(parsed_usage) = parse_claude_rate_limit_info(info) {
+                    record_claude_usage(parsed_usage).await;
+                }
+            }
+        }
         if let Some(sid) = extract_claude_session_id(&v) {
             captured_session_id = Some(sid);
         }
@@ -2690,6 +2783,333 @@ pub async fn list_antigravity_acp_models(settings: &AppSettings) -> ProviderMode
     }
 }
 
+fn resolve_claude_acp_command() -> Option<(PathBuf, Vec<String>)> {
+    let find_bin = |name: &str| -> Option<PathBuf> {
+        if let Some(p) = find_in_path(name) {
+            return Some(p);
+        }
+        let mut fallbacks = vec![
+            PathBuf::from("/opt/homebrew/bin").join(name),
+            PathBuf::from("/usr/local/bin").join(name),
+        ];
+        if let Some(home) = dirs::home_dir() {
+            fallbacks.push(home.join(".local/bin").join(name));
+            fallbacks.push(home.join(".bun/bin").join(name));
+        }
+        fallbacks.into_iter().find(|p| p.is_file())
+    };
+
+    if let Some(npx) = find_bin("npx") {
+        return Some((
+            npx,
+            vec![
+                "-y".to_string(),
+                "@agentclientprotocol/claude-agent-acp".to_string(),
+            ],
+        ));
+    }
+    if let Some(bunx) = find_bin("bunx") {
+        return Some((
+            bunx,
+            vec!["@agentclientprotocol/claude-agent-acp".to_string()],
+        ));
+    }
+    None
+}
+
+pub fn parse_claude_acp_models_from_session_result(
+    session_resp: &Value,
+    settings: &AppSettings,
+) -> Option<(
+    Option<String>,
+    Vec<ProviderModelOption>,
+    Vec<ProviderPermissionModeOption>,
+)> {
+    let config_options = session_resp
+        .pointer("/result/configOptions")
+        .and_then(Value::as_array)?;
+    let model_opt = config_options
+        .iter()
+        .find(|o| o.get("id").and_then(Value::as_str) == Some("model"))?;
+    let raw_options = model_opt.get("options").and_then(Value::as_array)?;
+
+    let session_effort_levels: Vec<String> = config_options
+        .iter()
+        .find(|o| o.get("id").and_then(Value::as_str) == Some("effort"))
+        .and_then(|o| o.get("options"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.get("value").and_then(Value::as_str))
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty() && s != "default")
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let session_current_model = model_opt
+        .get("currentValue")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && s != "default");
+
+    let configured = settings.claude_model.trim();
+    let (configured_base, configured_effort) = if configured.is_empty() {
+        (String::new(), None)
+    } else {
+        split_claude_model_and_effort(configured)
+    };
+    let target_default_base = if !configured_base.is_empty() {
+        configured_base.to_ascii_lowercase()
+    } else {
+        session_current_model.unwrap_or_else(|| "opus".to_string())
+    };
+    let target_default_effort = configured_effort
+        .as_deref()
+        .map(|s| s.to_ascii_lowercase());
+
+    let mut by_alias: HashMap<String, &Value> = HashMap::new();
+    for item in raw_options {
+        if let Some(val) = item.get("value").and_then(Value::as_str) {
+            let key = val.trim().to_ascii_lowercase();
+            if !key.is_empty() && key != "default" {
+                by_alias.entry(key).or_insert(item);
+            }
+        }
+    }
+
+    let mut models = Vec::new();
+    for (alias, fallback_name) in CLAUDE_MODEL_ALIASES {
+        let Some(item) = by_alias.get(alias).copied() else {
+            continue;
+        };
+        let raw_name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or(fallback_name);
+        let display_name = normalize_claude_display_name(raw_name, alias);
+
+        let mut efforts: Vec<String> = item
+            .pointer("/_meta/jetbrains/air/reasoningEfforts/values")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty() && s != "default")
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if efforts.is_empty() {
+            efforts = if !session_effort_levels.is_empty() {
+                session_effort_levels.clone()
+            } else {
+                CLAUDE_DEFAULT_EFFORT_LEVELS
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect()
+            };
+        }
+
+        let recommended = item
+            .pointer("/_meta/jetbrains/air/reasoningEfforts/recommended")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "medium".to_string());
+        let preferred_effort = target_default_effort
+            .as_deref()
+            .unwrap_or(recommended.as_str());
+
+        for eff in &efforts {
+            let id = format!("{alias}-{eff}");
+            let is_default = target_default_base.eq_ignore_ascii_case(alias)
+                && preferred_effort.eq_ignore_ascii_case(eff);
+            models.push(ProviderModelOption {
+                id,
+                name: format!("{display_name} ({})", format_effort_display_name(eff)),
+                provider: "claude_code".to_string(),
+                is_default,
+            });
+        }
+    }
+
+    if models.is_empty() {
+        return None;
+    }
+
+    if !models.iter().any(|m| m.is_default) {
+        let idx = models
+            .iter()
+            .position(|m| m.id.starts_with(&format!("{target_default_base}-")))
+            .unwrap_or(0);
+        if let Some(slot) = models.get_mut(idx) {
+            slot.is_default = true;
+        }
+    }
+
+    let current_model_id = models
+        .iter()
+        .find(|m| m.is_default)
+        .map(|m| m.id.clone());
+
+    let mut permission_modes = Vec::new();
+    if let Some(arr) = session_resp
+        .pointer("/result/modes/availableModes")
+        .and_then(Value::as_array)
+    {
+        let mut seen = HashSet::new();
+        for item in arr {
+            let Some(id) = item
+                .get("id")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            if !seen.insert(id.to_ascii_lowercase()) {
+                continue;
+            }
+            let name = item
+                .get("name")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| id.clone());
+            let description = item
+                .get("description")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            permission_modes.push(ProviderPermissionModeOption {
+                id,
+                name,
+                description,
+            });
+        }
+    }
+    if permission_modes.is_empty() {
+        permission_modes = default_claude_permission_modes();
+    }
+
+    Some((current_model_id, models, permission_modes))
+}
+
+pub async fn list_claude_acp_models(settings: &AppSettings) -> ProviderModelsGroup {
+    if resolve_claude_cli(settings).is_none() {
+        return list_claude_code_models(settings);
+    }
+    let Some((bin, args)) = resolve_claude_acp_command() else {
+        return list_claude_code_models(settings);
+    };
+
+    let cwd_str = env::current_dir()
+        .ok()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|| ".".to_string());
+
+    let mut cmd = Command::new(&bin);
+    cmd.args(&args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    for var in CLAUDE_API_BILLING_ENV_VARS {
+        cmd.env_remove(var);
+    }
+
+    let Ok(mut child) = cmd.spawn() else {
+        return list_claude_code_models(settings);
+    };
+    let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        let _ = child.kill().await;
+        return list_claude_code_models(settings);
+    };
+
+    let mut lines = BufReader::new(stdout).lines();
+
+    let init_ok = send_jsonrpc(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": 1,
+                "clientCapabilities": {
+                    "fs": { "readTextFile": false, "writeTextFile": false },
+                    "terminal": false,
+                    "_meta": {
+                        "jetbrains": {
+                            "air": {
+                                "reasoningEfforts": true,
+                                "recommendedConfigValue": true
+                            }
+                        }
+                    }
+                },
+                "clientInfo": { "name": "clankers", "version": "1.0.0" }
+            }
+        }),
+    )
+    .await;
+
+    if init_ok.is_err()
+        || !matches!(
+            read_acp_response(&mut lines, 1, Duration::from_secs(10)).await,
+            Ok(resp) if resp.get("error").is_none()
+        )
+    {
+        let _ = child.kill().await;
+        return list_claude_code_models(settings);
+    }
+
+    if send_jsonrpc(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/new",
+            "params": {
+                "cwd": cwd_str,
+                "mcpServers": []
+            }
+        }),
+    )
+    .await
+    .is_err()
+    {
+        let _ = child.kill().await;
+        return list_claude_code_models(settings);
+    }
+
+    let session_resp = read_acp_response(&mut lines, 2, Duration::from_secs(12)).await;
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+
+    if let Ok(resp) = session_resp {
+        if resp.get("error").is_none() {
+            if let Some((current_model_id, models, permission_modes)) =
+                parse_claude_acp_models_from_session_result(&resp, settings)
+            {
+                return ProviderModelsGroup {
+                    provider: "claude_code".to_string(),
+                    available: true,
+                    source: "acp".to_string(),
+                    current_model_id,
+                    models,
+                    permission_modes,
+                    error: None,
+                };
+            }
+        }
+    }
+
+    list_claude_code_models(settings)
+}
+
 pub async fn fetch_all_integration_models(
     settings: &AppSettings,
     force_refresh: bool,
@@ -2703,11 +3123,14 @@ pub async fn fetch_all_integration_models(
         }
     }
 
-    let antigravity = list_antigravity_acp_models(settings).await;
+    let (antigravity, claude_code) = tokio::join!(
+        list_antigravity_acp_models(settings),
+        list_claude_acp_models(settings)
+    );
 
     let res = IntegrationsModelsResponse {
         antigravity,
-        claude_code: list_claude_code_models(settings),
+        claude_code,
         fetched_at: Utc::now().to_rfc3339(),
     };
 
@@ -2915,6 +3338,447 @@ pub async fn fetch_antigravity_usage(
         }
         Err(e) => make_err(e),
     }
+}
+
+// ============================================================================
+// Claude Code ACP Quota / Usage
+// ============================================================================
+
+fn claude_usage_cache() -> &'static RwLock<Option<(Instant, AntigravityUsageResponse)>> {
+    static CACHE: OnceLock<RwLock<Option<(Instant, AntigravityUsageResponse)>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(None))
+}
+
+fn is_reset_time_expired(reset_time: Option<&str>) -> bool {
+    let Some(raw) = reset_time.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    chrono::DateTime::parse_from_rfc3339(raw)
+        .map(|dt| dt.with_timezone(&Utc) <= Utc::now())
+        .unwrap_or(false)
+}
+
+pub fn prune_expired_usage(usage: &AntigravityUsageResponse) -> Option<AntigravityUsageResponse> {
+    if !usage.available {
+        return None;
+    }
+    let mut groups = Vec::new();
+    for g in &usage.groups {
+        let buckets: Vec<AntigravityQuotaBucket> = g
+            .buckets
+            .iter()
+            .filter(|b| !is_reset_time_expired(b.reset_time.as_deref()))
+            .cloned()
+            .collect();
+        if !buckets.is_empty() {
+            groups.push(AntigravityQuotaGroup {
+                name: g.name.clone(),
+                description: g.description.clone(),
+                buckets,
+            });
+        }
+    }
+    if groups.is_empty() {
+        return None;
+    }
+    Some(AntigravityUsageResponse {
+        available: true,
+        description: usage.description.clone(),
+        groups,
+        fetched_at: usage.fetched_at.clone(),
+        error: None,
+    })
+}
+
+pub async fn record_claude_usage(usage: AntigravityUsageResponse) {
+    if !usage.available || usage.groups.is_empty() {
+        return;
+    }
+    let mut guard = claude_usage_cache().write().await;
+    *guard = Some((Instant::now(), usage));
+}
+
+pub async fn get_cached_claude_usage(max_age: Option<Duration>) -> Option<AntigravityUsageResponse> {
+    let guard = claude_usage_cache().read().await;
+    let (ts, cached) = guard.as_ref()?;
+    if let Some(ttl) = max_age {
+        if ts.elapsed() >= ttl {
+            return None;
+        }
+    }
+    prune_expired_usage(cached)
+}
+
+fn make_claude_quota_bucket(
+    id: String,
+    name: String,
+    window: String,
+    used_pct: f64,
+    reset_time: Option<String>,
+) -> AntigravityQuotaBucket {
+    let used = used_pct.clamp(0.0, 100.0);
+    let remaining_pct = (100.0 - used).clamp(0.0, 100.0);
+    let remaining_fraction = (remaining_pct / 100.0).clamp(0.0, 1.0);
+    AntigravityQuotaBucket {
+        id,
+        name,
+        window,
+        remaining_fraction,
+        remaining_pct,
+        used_pct: used,
+        reset_time,
+        description: None,
+    }
+}
+
+pub fn parse_claude_acp_quota_pools(value: &Value) -> Option<AntigravityUsageResponse> {
+    let pools = value
+        .get("pools")
+        .or_else(|| value.pointer("/result/pools"))
+        .or_else(|| value.pointer("/params/pools"))
+        .and_then(Value::as_array)?;
+
+    let mut buckets = Vec::new();
+    let mut seen_ids = HashSet::new();
+
+    for pool in pools {
+        let pool_id = pool
+            .get("poolId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let pool_label = pool
+            .get("label")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let Some(meters) = pool.get("meters").and_then(Value::as_array) else {
+            continue;
+        };
+
+        for meter in meters {
+            let Some(used_pct) = meter.get("usedPercent").and_then(Value::as_f64) else {
+                continue;
+            };
+            if !used_pct.is_finite() {
+                continue;
+            }
+            let reset_time = meter
+                .get("resetsAt")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty() && !s.starts_with("1970-01-01"));
+            if is_reset_time_expired(reset_time.as_deref()) {
+                continue;
+            }
+
+            let meter_id = meter
+                .get("meterId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let meter_label = meter
+                .get("label")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let raw_window = meter
+                .get("window")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+
+            if pool_id == "plan" {
+                let (id, name, window) =
+                    if meter_id == "seven_day" || raw_window.eq_ignore_ascii_case("P7D") {
+                        (
+                            "claude-weekly".to_string(),
+                            "Weekly limit".to_string(),
+                            "weekly".to_string(),
+                        )
+                    } else if meter_id == "five_hour" || raw_window.eq_ignore_ascii_case("PT5H") {
+                        (
+                            "claude-5h".to_string(),
+                            "5-hour limit".to_string(),
+                            "5h".to_string(),
+                        )
+                    } else {
+                        let fallback_name = if !meter_label.is_empty() {
+                            meter_label.to_string()
+                        } else {
+                            meter_id.to_string()
+                        };
+                        (
+                            format!("claude-{meter_id}"),
+                            fallback_name,
+                            raw_window.to_string(),
+                        )
+                    };
+                if seen_ids.insert(id.clone()) {
+                    buckets.push(make_claude_quota_bucket(
+                        id,
+                        name,
+                        window,
+                        used_pct,
+                        reset_time,
+                    ));
+                }
+            } else if pool_id.starts_with("seven_day_") {
+                let id = format!("claude-model-{pool_id}");
+                let name = if !pool_label.is_empty() {
+                    pool_label.to_string()
+                } else {
+                    pool_id.to_string()
+                };
+                if seen_ids.insert(id.clone()) {
+                    buckets.push(make_claude_quota_bucket(
+                        id,
+                        name,
+                        "model_weekly".to_string(),
+                        used_pct,
+                        reset_time,
+                    ));
+                }
+            } else if pool_id == "extra_usage" {
+                let id = "claude-extra-usage".to_string();
+                let name = if !meter_label.is_empty() {
+                    meter_label.to_string()
+                } else {
+                    "Extra usage".to_string()
+                };
+                if seen_ids.insert(id.clone()) {
+                    buckets.push(make_claude_quota_bucket(
+                        id,
+                        name,
+                        "monthly".to_string(),
+                        used_pct,
+                        reset_time,
+                    ));
+                }
+            }
+        }
+    }
+
+    if buckets.is_empty() {
+        return None;
+    }
+
+    Some(AntigravityUsageResponse {
+        available: true,
+        description: Some("Claude Code subscription limits".to_string()),
+        groups: vec![AntigravityQuotaGroup {
+            name: "Claude".to_string(),
+            description: Some("Claude Code subscription".to_string()),
+            buckets,
+        }],
+        fetched_at: Utc::now().to_rfc3339(),
+        error: None,
+    })
+}
+
+fn unix_secs_to_rfc3339(secs: i64) -> Option<String> {
+    if secs <= 0 {
+        return None;
+    }
+    chrono::DateTime::<Utc>::from_timestamp(secs, 0).map(|dt| dt.to_rfc3339())
+}
+
+pub fn parse_claude_rate_limit_info(info: &Value) -> Option<AntigravityUsageResponse> {
+    let mut buckets = Vec::new();
+    let mut seen_ids = HashSet::new();
+
+    let mut push_window = |win_type: &str, util: f64, resets_at: Option<i64>| {
+        if !util.is_finite() {
+            return;
+        }
+        // rate_limit_event utilization is a 0..1 fraction (e.g. 0.12 = 12%); guard against 0..100 values
+        let used_pct = if util <= 1.0 { util * 100.0 } else { util };
+        let reset_time = resets_at.and_then(unix_secs_to_rfc3339);
+        if is_reset_time_expired(reset_time.as_deref()) {
+            return;
+        }
+        let (id, name, window) = match win_type {
+            "seven_day" | "seven_day_overage_included" => (
+                "claude-weekly".to_string(),
+                "Weekly limit".to_string(),
+                "weekly".to_string(),
+            ),
+            "five_hour" => (
+                "claude-5h".to_string(),
+                "5-hour limit".to_string(),
+                "5h".to_string(),
+            ),
+            "seven_day_opus" => (
+                "claude-model-seven_day_opus".to_string(),
+                "Opus weekly".to_string(),
+                "model_weekly".to_string(),
+            ),
+            "seven_day_sonnet" => (
+                "claude-model-seven_day_sonnet".to_string(),
+                "Sonnet weekly".to_string(),
+                "model_weekly".to_string(),
+            ),
+            "seven_day_fable" => (
+                "claude-model-seven_day_fable".to_string(),
+                "Fable weekly".to_string(),
+                "model_weekly".to_string(),
+            ),
+            _ => return,
+        };
+        if seen_ids.insert(id.clone()) {
+            buckets.push(make_claude_quota_bucket(
+                id,
+                name,
+                window,
+                used_pct,
+                reset_time,
+            ));
+        }
+    };
+
+    if let Some(unified) = info.get("unifiedWindows").and_then(Value::as_object) {
+        for key in [
+            "seven_day",
+            "seven_day_overage_included",
+            "five_hour",
+            "seven_day_opus",
+            "seven_day_sonnet",
+            "seven_day_fable",
+        ] {
+            if let Some(entry) = unified.get(key) {
+                if let Some(util) = entry.get("utilization").and_then(Value::as_f64) {
+                    let resets = entry.get("resetsAt").and_then(Value::as_i64);
+                    push_window(key, util, resets);
+                }
+            }
+        }
+    }
+
+    if let (Some(kind), Some(util)) = (
+        info.get("rateLimitType").and_then(Value::as_str),
+        info.get("utilization").and_then(Value::as_f64),
+    ) {
+        let resets = info.get("resetsAt").and_then(Value::as_i64);
+        push_window(kind, util, resets);
+    }
+
+    if buckets.is_empty() {
+        return None;
+    }
+
+    Some(AntigravityUsageResponse {
+        available: true,
+        description: Some("Claude Code subscription limits".to_string()),
+        groups: vec![AntigravityQuotaGroup {
+            name: "Claude".to_string(),
+            description: Some("Claude Code subscription".to_string()),
+            buckets,
+        }],
+        fetched_at: Utc::now().to_rfc3339(),
+        error: None,
+    })
+}
+
+pub async fn probe_claude_acp_usage(settings: &AppSettings) -> Result<Option<AntigravityUsageResponse>, String> {
+    if resolve_claude_cli(settings).is_none() {
+        return Err("Claude Code CLI (`claude`) not found. Install it and run `claude auth login`.".to_string());
+    }
+    let Some((bin, args)) = resolve_claude_acp_command() else {
+        return Err("Claude ACP runner (`npx` or `bunx`) not found in PATH.".to_string());
+    };
+
+    let cwd_str = env::current_dir()
+        .ok()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|| ".".to_string());
+
+    let mut cmd = Command::new(&bin);
+    cmd.args(&args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    for var in CLAUDE_API_BILLING_ENV_VARS {
+        cmd.env_remove(var);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn Claude ACP: {e}"))?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "Claude ACP stdin unavailable".to_string())?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Claude ACP stdout unavailable".to_string())?;
+    let mut lines = BufReader::new(stdout).lines();
+
+    send_jsonrpc(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": 1,
+                "clientCapabilities": {
+                    "fs": { "readTextFile": false, "writeTextFile": false },
+                    "terminal": false
+                },
+                "clientInfo": { "name": "clankers", "version": "1.0.0" }
+            }
+        }),
+    )
+    .await?;
+
+    let init_resp = read_acp_response(&mut lines, 1, Duration::from_secs(10)).await?;
+    if let Some(err) = init_resp.get("error") {
+        let _ = child.kill().await;
+        return Err(format!("Claude ACP initialize failed: {err}"));
+    }
+
+    send_jsonrpc(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/new",
+            "params": {
+                "cwd": cwd_str,
+                "mcpServers": []
+            }
+        }),
+    )
+    .await?;
+
+    let session_resp = read_acp_response(&mut lines, 2, Duration::from_secs(10)).await?;
+    if let Some(err) = session_resp.get("error") {
+        let _ = child.kill().await;
+        return Err(format!("Claude ACP session/new failed: {err}"));
+    }
+
+    send_jsonrpc(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "quota/status",
+            "params": {}
+        }),
+    )
+    .await?;
+
+    let quota_resp = read_acp_response(&mut lines, 3, Duration::from_secs(8)).await;
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+
+    let resp = quota_resp?;
+    if let Some(err) = resp.get("error") {
+        return Err(format!("Claude ACP quota/status failed: {err}"));
+    }
+    Ok(parse_claude_acp_quota_pools(&resp))
 }
 
 #[cfg(test)]
@@ -4942,5 +5806,155 @@ print(json.dumps({{
                 "bypassPermissions"
             ]
         );
+    }
+
+    #[test]
+    fn test_split_claude_model_and_effort_and_static_models_order() {
+        assert_eq!(
+            split_claude_model_and_effort("fable-xhigh"),
+            ("fable".to_string(), Some("xhigh".to_string()))
+        );
+        assert_eq!(
+            split_claude_model_and_effort("opus-max"),
+            ("opus".to_string(), Some("max".to_string()))
+        );
+        assert_eq!(
+            split_claude_model_and_effort("sonnet"),
+            ("sonnet".to_string(), None)
+        );
+        assert!(is_frontier_claude_model(Some("fable-high")));
+        assert!(is_frontier_claude_model(Some("opus-xhigh")));
+
+        let group = list_claude_code_models(&AppSettings::default());
+        let ids: Vec<&str> = group.models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids[0], "fable-low");
+        assert_eq!(ids[4], "fable-max");
+        assert_eq!(ids[5], "opus-low");
+        assert_eq!(ids[10], "sonnet-low");
+        assert_eq!(ids[15], "haiku-low");
+        assert_eq!(ids.len(), 20);
+    }
+
+    #[test]
+    fn test_parse_claude_acp_models_from_session_result() {
+        let resp = json!({
+            "result": {
+                "configOptions": [
+                    {
+                        "id": "model",
+                        "currentValue": "opus",
+                        "options": [
+                            { "value": "default", "name": "Default (recommended)" },
+                            {
+                                "value": "opus",
+                                "name": "Opus 5.5",
+                                "_meta": { "jetbrains": { "air": { "reasoningEfforts": { "values": ["low", "medium", "high", "xhigh", "max"], "recommended": "medium" } } } }
+                            },
+                            {
+                                "value": "fable",
+                                "name": "Fable 5.2",
+                                "_meta": { "jetbrains": { "air": { "reasoningEfforts": { "values": ["low", "medium", "high", "xhigh", "max"], "recommended": "medium" } } } }
+                            },
+                            {
+                                "value": "sonnet",
+                                "name": "Sonnet 5.5",
+                                "_meta": { "jetbrains": { "air": { "reasoningEfforts": { "values": ["low", "medium", "high", "xhigh", "max"], "recommended": "medium" } } } }
+                            },
+                            {
+                                "value": "haiku",
+                                "name": "Haiku 5.5",
+                                "_meta": { "jetbrains": { "air": { "reasoningEfforts": { "values": ["low", "medium", "high"], "recommended": "medium" } } } }
+                            }
+                        ]
+                    }
+                ]
+            }
+        });
+
+        let (current, models, _) =
+            parse_claude_acp_models_from_session_result(&resp, &AppSettings::default()).unwrap();
+        assert_eq!(current.as_deref(), Some("opus-medium"));
+        assert_eq!(models[0].id, "fable-low");
+        assert_eq!(models[0].name, "Claude Fable 5.2 (Low)");
+        assert_eq!(models[5].id, "opus-low");
+        assert_eq!(models[10].id, "sonnet-low");
+        assert_eq!(models[15].id, "haiku-low");
+        assert_eq!(models.len(), 18);
+
+        let mut custom_settings = AppSettings::default();
+        custom_settings.claude_model = "sonnet".to_string();
+        let (custom_current, _, _) =
+            parse_claude_acp_models_from_session_result(&resp, &custom_settings).unwrap();
+        assert_eq!(custom_current.as_deref(), Some("sonnet-medium"));
+    }
+
+    #[test]
+    fn test_parse_claude_acp_quota_pools_and_rate_limit_info() {
+        let future = (Utc::now() + chrono::Duration::hours(4)).to_rfc3339();
+        let future_week = (Utc::now() + chrono::Duration::days(5)).to_rfc3339();
+        let quota_resp = json!({
+            "result": {
+                "pools": [
+                    {
+                        "poolId": "plan",
+                        "label": "Plan usage",
+                        "state": "available",
+                        "meters": [
+                            {
+                                "meterId": "five_hour",
+                                "label": "5-hour limit",
+                                "usedPercent": 12.0,
+                                "window": "PT5H",
+                                "resetsAt": future,
+                                "status": "ok"
+                            },
+                            {
+                                "meterId": "seven_day",
+                                "label": "Weekly limit",
+                                "usedPercent": 25.0,
+                                "window": "P7D",
+                                "resetsAt": future_week,
+                                "status": "ok"
+                            }
+                        ]
+                    },
+                    {
+                        "poolId": "extra_usage",
+                        "label": "Extra usage",
+                        "state": "available",
+                        "meters": [
+                            { "meterId": "monthly_cap", "label": "Monthly spend limit", "status": "ok" }
+                        ]
+                    }
+                ]
+            }
+        });
+
+        let parsed = parse_claude_acp_quota_pools(&quota_resp).unwrap();
+        assert!(parsed.available);
+        assert_eq!(parsed.groups.len(), 1);
+        assert_eq!(parsed.groups[0].name, "Claude");
+        assert_eq!(parsed.groups[0].buckets.len(), 2);
+        assert_eq!(parsed.groups[0].buckets[0].id, "claude-5h");
+        assert_eq!(parsed.groups[0].buckets[0].used_pct, 12.0);
+        assert_eq!(parsed.groups[0].buckets[1].id, "claude-weekly");
+        assert_eq!(parsed.groups[0].buckets[1].used_pct, 25.0);
+
+        let future_ts = (Utc::now() + chrono::Duration::hours(3)).timestamp();
+        let rl_info = json!({
+            "status": "allowed",
+            "rateLimitType": "five_hour",
+            "resetsAt": future_ts,
+            "unifiedWindows": {
+                "five_hour": { "utilization": 0.18, "resetsAt": future_ts, "status": "allowed" },
+                "seven_day": { "utilization": 0.42, "resetsAt": future_ts + 86400, "status": "allowed" }
+            }
+        });
+        let from_rl = parse_claude_rate_limit_info(&rl_info).unwrap();
+        assert_eq!(from_rl.groups[0].buckets.len(), 2);
+        assert_eq!(from_rl.groups[0].buckets[0].id, "claude-weekly");
+        assert!((from_rl.groups[0].buckets[0].used_pct - 42.0).abs() < 0.01);
+        assert_eq!(from_rl.groups[0].buckets[1].id, "claude-5h");
+        assert!((from_rl.groups[0].buckets[1].used_pct - 18.0).abs() < 0.01);
     }
 }

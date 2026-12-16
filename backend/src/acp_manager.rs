@@ -5,9 +5,9 @@ use crate::integrations;
 use crate::llm;
 use crate::models::{
     normalize_acp_permission_mode, normalize_antigravity_permission_mode,
-    normalize_claude_permission_mode, AgentConfig, AppSettings, ChatMessage, ContextWindowUsage,
-    PermissionDecisionReq, PermissionOption, PermissionRequestEvent, PlanEntry, Project,
-    ToolCallRecord,
+    normalize_claude_permission_mode, AgentConfig, AntigravityUsageResponse, AppSettings,
+    ChatMessage, ContextWindowUsage, PermissionDecisionReq, PermissionOption,
+    PermissionRequestEvent, PlanEntry, Project, ToolCallRecord,
 };
 use crate::skills::{self, SkillInfo, SkillsResponse};
 use crate::ws::{EventHub, ServerEvent};
@@ -179,11 +179,50 @@ struct LiveAcpSession {
     allow_always: bool,
     sent_message_ids: HashSet<String>,
     current_model: String,
+    current_effort: Option<String>,
+    supports_config_model: bool,
+    supports_config_effort: bool,
     current_permission_mode: String,
     skip_permissions: bool,
     last_context_size: Option<u64>,
     token: String,
     last_used: Instant,
+}
+
+fn extract_config_option_state(resp: &Value) -> (Option<String>, Option<String>, bool, bool) {
+    let Some(opts) = resp
+        .pointer("/result/configOptions")
+        .or_else(|| resp.get("configOptions"))
+        .and_then(Value::as_array)
+    else {
+        return (None, None, false, false);
+    };
+    let mut model = None;
+    let mut effort = None;
+    let mut has_model = false;
+    let mut has_effort = false;
+    for opt in opts {
+        match opt.get("id").and_then(Value::as_str) {
+            Some("model") => {
+                has_model = true;
+                model = opt
+                    .get("currentValue")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+            }
+            Some("effort") => {
+                has_effort = true;
+                effort = opt
+                    .get("currentValue")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty() && s != "default");
+            }
+            _ => {}
+        }
+    }
+    (model, effort, has_model, has_effort)
 }
 
 impl LiveAcpSession {
@@ -493,6 +532,241 @@ impl AcpSessionManager {
         Ok(discovered.unwrap_or_default())
     }
 
+    async fn record_and_publish_claude_usage(&self, usage: AntigravityUsageResponse) {
+        integrations::record_claude_usage(usage.clone()).await;
+        let _ = self.db.save_cached_claude_usage(&usage);
+        self.events.publish(ServerEvent::ClaudeUsageUpdated(usage));
+    }
+
+    pub async fn fetch_claude_usage(
+        &self,
+        settings: &AppSettings,
+        force_refresh: bool,
+    ) -> AntigravityUsageResponse {
+        if !force_refresh {
+            if let Some(cached) =
+                integrations::get_cached_claude_usage(Some(Duration::from_secs(60))).await
+            {
+                return cached;
+            }
+        }
+
+        // 1. Try querying an idle live `claude` ACP session via `quota/status`
+        let claude_sessions: Vec<(String, Arc<Mutex<LiveAcpSession>>)> = {
+            let guard = self.sessions.lock().await;
+            guard
+                .iter()
+                .filter(|(k, _)| k.agent_id == "claude")
+                .map(|(k, v)| (k.cwd.clone(), v.clone()))
+                .collect()
+        };
+
+        for (cwd_str, sess_arc) in claude_sessions {
+            let Ok(mut session) = sess_arc.try_lock() else {
+                continue;
+            };
+            if !session.is_alive() {
+                continue;
+            }
+            let rpc_id = session.next_id();
+            if session
+                .send_json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "method": "quota/status",
+                    "params": {}
+                }))
+                .await
+                .is_ok()
+            {
+                if let Ok(resp) = self
+                    .read_until_response(
+                        &mut session,
+                        rpc_id,
+                        Duration::from_secs(6),
+                        "claude",
+                        &cwd_str,
+                    )
+                    .await
+                {
+                    if let Some(usage) = integrations::parse_claude_acp_quota_pools(&resp) {
+                        self.record_and_publish_claude_usage(usage.clone()).await;
+                        return usage;
+                    }
+                }
+            }
+        }
+
+        // 2. Check existing in-memory or persisted DB snapshot before spawning a probe
+        let fallback_cached = match integrations::get_cached_claude_usage(None).await {
+            Some(u) => Some(u),
+            None => self
+                .db
+                .get_cached_claude_usage()
+                .ok()
+                .flatten()
+                .and_then(|u| integrations::prune_expired_usage(&u)),
+        };
+
+        if !force_refresh {
+            if let Some(cached) = fallback_cached {
+                integrations::record_claude_usage(cached.clone()).await;
+                return cached;
+            }
+        }
+
+        // 3. Probe `claude-agent-acp` `quota/status` (returns live pools when account has profile scope)
+        match integrations::probe_claude_acp_usage(settings).await {
+            Ok(Some(usage)) => {
+                self.record_and_publish_claude_usage(usage.clone()).await;
+                return usage;
+            }
+            Ok(None) => {
+                if let Some(cached) = fallback_cached {
+                    integrations::record_claude_usage(cached.clone()).await;
+                    return cached;
+                }
+                return AntigravityUsageResponse {
+                    available: false,
+                    description: Some(
+                        "Send a message with Claude to sync live usage.".to_string(),
+                    ),
+                    groups: vec![],
+                    fetched_at: Utc::now().to_rfc3339(),
+                    error: None,
+                };
+            }
+            Err(err) => {
+                if let Some(cached) = fallback_cached {
+                    integrations::record_claude_usage(cached.clone()).await;
+                    return cached;
+                }
+                return AntigravityUsageResponse {
+                    available: false,
+                    description: None,
+                    groups: vec![],
+                    fetched_at: Utc::now().to_rfc3339(),
+                    error: Some(err),
+                };
+            }
+        }
+    }
+
+    async fn apply_model_and_effort(
+        &self,
+        session: &mut LiveAcpSession,
+        agent_cfg: &AgentConfig,
+        cwd_str: &str,
+        requested_model: &str,
+    ) {
+        let trimmed = requested_model.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let sid = session.session_id.clone();
+
+        if agent_cfg.id == "claude" || session.supports_config_effort {
+            let (wire_model, desired_effort) = integrations::split_claude_model_and_effort(trimmed);
+
+            if !wire_model.is_empty() && wire_model != session.current_model {
+                let rpc_id = session.next_id();
+                let payload = if session.supports_config_model {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": rpc_id,
+                        "method": "session/set_config_option",
+                        "params": {
+                            "sessionId": sid,
+                            "configId": "model",
+                            "value": wire_model
+                        }
+                    })
+                } else {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": rpc_id,
+                        "method": "session/set_model",
+                        "params": {
+                            "sessionId": sid,
+                            "modelId": wire_model
+                        }
+                    })
+                };
+                if session.send_json(&payload).await.is_ok() {
+                    if let Ok(resp) = self
+                        .read_until_response(
+                            session,
+                            rpc_id,
+                            Duration::from_secs(5),
+                            &agent_cfg.id,
+                            cwd_str,
+                        )
+                        .await
+                    {
+                        let (_, updated_effort, _, _) = extract_config_option_state(&resp);
+                        if updated_effort.is_some() {
+                            session.current_effort = updated_effort;
+                        }
+                    }
+                }
+                session.current_model = wire_model;
+            }
+
+            if let Some(eff) = desired_effort {
+                if session.supports_config_effort
+                    && session.current_effort.as_deref() != Some(eff.as_str())
+                {
+                    let rpc_id = session.next_id();
+                    let _ = session
+                        .send_json(&json!({
+                            "jsonrpc": "2.0",
+                            "id": rpc_id,
+                            "method": "session/set_config_option",
+                            "params": {
+                                "sessionId": sid,
+                                "configId": "effort",
+                                "value": eff
+                            }
+                        }))
+                        .await;
+                    let _ = self
+                        .read_until_response(
+                            session,
+                            rpc_id,
+                            Duration::from_secs(5),
+                            &agent_cfg.id,
+                            cwd_str,
+                        )
+                        .await;
+                    session.current_effort = Some(eff);
+                }
+            }
+        } else if trimmed != session.current_model {
+            let set_id = session.next_id();
+            let _ = session
+                .send_json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": set_id,
+                    "method": "session/set_model",
+                    "params": {
+                        "sessionId": sid,
+                        "modelId": trimmed
+                    }
+                }))
+                .await;
+            let _ = self
+                .read_until_response(
+                    session,
+                    set_id,
+                    Duration::from_secs(5),
+                    &agent_cfg.id,
+                    cwd_str,
+                )
+                .await;
+            session.current_model = trimmed.to_string();
+        }
+    }
+
     pub async fn list_pending_permissions(&self) -> Vec<PermissionRequestEvent> {
         let guard = self.pending_permissions.lock().await;
         let mut list: Vec<PermissionRequestEvent> =
@@ -706,32 +980,9 @@ impl AcpSessionManager {
             session.skip_permissions = is_bypass;
         }
 
-        // Update model if requested and different from current session model
-        if !effective_model.is_empty() && effective_model != session.current_model {
-            let set_id = session.next_id();
-            let sid = session.session_id.clone();
-            let _ = session
-                .send_json(&json!({
-                    "jsonrpc": "2.0",
-                    "id": set_id,
-                    "method": "session/set_model",
-                    "params": {
-                        "sessionId": sid,
-                        "modelId": effective_model
-                    }
-                }))
-                .await;
-            let _ = self
-                .read_until_response(
-                    &mut session,
-                    set_id,
-                    Duration::from_secs(5),
-                    &agent_cfg.id,
-                    &cwd_str,
-                )
-                .await;
-            session.current_model = effective_model.clone();
-        }
+        // Update model (and effort for Claude ACP) if requested and different from current session state
+        self.apply_model_and_effort(&mut session, &agent_cfg, &cwd_str, &effective_model)
+            .await;
 
         let prompt_text = build_acp_prompt(
             &req.history,
@@ -903,6 +1154,15 @@ impl AcpSessionManager {
                             self.record_available_commands(&agent_cfg.id, &cwd_str, update);
                         }
                         "usage_update" => {
+                            if agent_cfg.id == "claude" {
+                                if let Some(rl) = update.pointer("/_meta/_claude/rateLimit") {
+                                    if let Some(claude_usage) =
+                                        integrations::parse_claude_rate_limit_info(rl)
+                                    {
+                                        self.record_and_publish_claude_usage(claude_usage).await;
+                                    }
+                                }
+                            }
                             if let Some(usage) = parse_acp_usage_update(update) {
                                 if usage.size > 0 {
                                     session.last_context_size = Some(usage.size);
@@ -944,6 +1204,15 @@ impl AcpSessionManager {
                             }
                         }
                         _ => {}
+                    }
+                }
+                "quota/status_update" => {
+                    if agent_cfg.id == "claude" {
+                        if let Some(claude_usage) =
+                            integrations::parse_claude_acp_quota_pools(&params)
+                        {
+                            self.record_and_publish_claude_usage(claude_usage).await;
+                        }
                     }
                 }
                 "session/request_permission" => {
@@ -1314,6 +1583,9 @@ impl AcpSessionManager {
             allow_always: false,
             sent_message_ids: HashSet::new(),
             current_model: effective_model.to_string(),
+            current_effort: None,
+            supports_config_model: false,
+            supports_config_effort: false,
             current_permission_mode: effective_mode.clone(),
             skip_permissions: is_bypass,
             last_context_size: None,
@@ -1464,10 +1736,16 @@ impl AcpSessionManager {
                 .to_string();
             session.sent_message_ids = saved.sent_message_ids.iter().cloned().collect();
             session.last_context_size = saved.last_context_size;
+            let (cfg_model, cfg_effort, has_cfg_model, has_cfg_effort) =
+                extract_config_option_state(&resp);
+            session.supports_config_model = has_cfg_model;
+            session.supports_config_effort = has_cfg_effort;
+            session.current_effort = cfg_effort;
             session.current_model = resp
                 .pointer("/result/models/currentModelId")
                 .and_then(Value::as_str)
                 .map(str::to_string)
+                .or(cfg_model)
                 .unwrap_or_else(|| saved.model.clone());
             session.current_permission_mode = resp
                 .pointer("/result/modes/currentModeId")
@@ -1512,10 +1790,16 @@ impl AcpSessionManager {
                 .and_then(Value::as_str)
                 .ok_or_else(|| "ACP session/new response missing sessionId".to_string())?
                 .to_string();
+            let (cfg_model, cfg_effort, has_cfg_model, has_cfg_effort) =
+                extract_config_option_state(&new_resp);
+            session.supports_config_model = has_cfg_model;
+            session.supports_config_effort = has_cfg_effort;
+            session.current_effort = cfg_effort;
             session.current_model = new_resp
                 .pointer("/result/models/currentModelId")
                 .and_then(Value::as_str)
                 .map(str::to_string)
+                .or(cfg_model)
                 .unwrap_or_default();
             session.current_permission_mode = new_resp
                 .pointer("/result/modes/currentModeId")
@@ -1574,33 +1858,9 @@ impl AcpSessionManager {
         }
         session.current_permission_mode = effective_mode.clone();
 
-        // 4. Best-effort `session/set_model`
-        if !effective_model.is_empty() && session.current_model != effective_model {
-            let model_rpc = session.next_id();
-            let _ = session
-                .send_json(&json!({
-                    "jsonrpc": "2.0",
-                    "id": model_rpc,
-                    "method": "session/set_model",
-                    "params": {
-                        "sessionId": session_id,
-                        "modelId": effective_model
-                    }
-                }))
-                .await;
-            let _ = self
-                .read_until_response(
-                    &mut session,
-                    model_rpc,
-                    Duration::from_secs(5),
-                    &agent_cfg.id,
-                    &cwd_str,
-                )
-                .await;
-        }
-        if !effective_model.is_empty() {
-            session.current_model = effective_model.to_string();
-        }
+        // 4. Best-effort model + effort application
+        self.apply_model_and_effort(&mut session, agent_cfg, &cwd_str, effective_model)
+            .await;
 
         Ok(session)
     }
@@ -1620,6 +1880,17 @@ impl AcpSessionManager {
                     continue;
                 }
                 if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                    if val.get("method").and_then(Value::as_str) == Some("quota/status_update")
+                        && agent_id == "claude"
+                    {
+                        if let Some(params) = val.get("params") {
+                            if let Some(claude_usage) =
+                                integrations::parse_claude_acp_quota_pools(params)
+                            {
+                                self.record_and_publish_claude_usage(claude_usage).await;
+                            }
+                        }
+                    }
                     if val.get("method").and_then(Value::as_str) == Some("session/update") {
                         let params = val.get("params").unwrap_or(&Value::Null);
                         let update = params.get("update").unwrap_or(params);
@@ -1803,13 +2074,18 @@ fn build_acp_prompt(
         }
         parts.join("\n\n")
     } else {
-        // Live session already has prior turns (including its own previous assistant replies);
-        // send only newly added user turns.
-        let new_turns: Vec<&integrations::AcpHistoryTurn> = turns
+        // Live session already has prior turns (including its own previous assistant reply).
+        // Skip any leading unseen assistant reply produced by this session right after its last
+        // seen user turn, then forward everything after that — including any intervening
+        // user + assistant turns handled by another agent mid-chat.
+        let unseen: Vec<&integrations::AcpHistoryTurn> = turns
             .iter()
-            .filter(|t| !sent_message_ids.contains(&t.id) && !t.is_self_assistant)
+            .filter(|t| !sent_message_ids.contains(&t.id))
+            .skip_while(|t| t.is_self_assistant)
             .collect();
-        if new_turns.is_empty() {
+        let has_intervening_assistant = unseen.iter().any(|t| t.is_self_assistant);
+
+        if unseen.is_empty() {
             turns
                 .iter()
                 .rev()
@@ -1817,8 +2093,20 @@ fn build_acp_prompt(
                 .or_else(|| turns.last())
                 .map(|t| t.formatted.clone())
                 .unwrap_or_default()
+        } else if has_intervening_assistant {
+            unseen
+                .iter()
+                .map(|t| {
+                    if t.is_self_assistant {
+                        t.formatted.clone()
+                    } else {
+                        format!("User: {}", t.formatted)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n")
         } else {
-            new_turns
+            unseen
                 .iter()
                 .map(|t| t.formatted.clone())
                 .collect::<Vec<_>>()
@@ -2318,5 +2606,53 @@ mod tests {
         assert_eq!(fallback.size, 1_000_000);
         assert_eq!(fallback.input_tokens, Some(4200));
         assert_eq!(fallback.output_tokens, Some(300));
+    }
+
+    #[test]
+    fn test_build_acp_prompt_preserves_full_context_across_agent_switches() {
+        let mk_msg = |id: &str, role: &str, content: &str| ChatMessage {
+            id: id.to_string(),
+            chat_id: "c1".to_string(),
+            role: role.to_string(),
+            content: content.to_string(),
+            model: None,
+            attachments: vec![],
+            thoughts: vec![],
+            tool_calls: vec![],
+            plan: vec![],
+            context_items: vec![],
+            created_at: "2026-12-16T00:00:00Z".to_string(),
+        };
+
+        let history = vec![
+            mk_msg("u1", "user", "First question"),
+            mk_msg("a1", "assistant", "Gemini answer"),
+            mk_msg("u2", "user", "Follow up for Claude"),
+            mk_msg("a2", "assistant", "Claude answer"),
+            mk_msg("u3", "user", "Back to Gemini"),
+        ];
+        let tmp = Path::new("/tmp");
+
+        // Fresh agent session (e.g. switching from Gemini to Claude): receives entire chat history
+        let fresh_sent = HashSet::new();
+        let fresh_prompt = build_acp_prompt(&history[..3], &fresh_sent, "", tmp, None, tmp, None);
+        assert!(fresh_prompt.contains("User: First question"));
+        assert!(fresh_prompt.contains("Assistant: Gemini answer"));
+        assert!(fresh_prompt.contains("User: Follow up for Claude"));
+
+        // Normal same-agent next turn: skips only its own prior reply (a1) and sends u2
+        let mut same_agent_sent = HashSet::new();
+        same_agent_sent.insert("u1".to_string());
+        let same_prompt =
+            build_acp_prompt(&history[..3], &same_agent_sent, "", tmp, None, tmp, None);
+        assert_eq!(same_prompt, "Follow up for Claude");
+
+        // Switching back to original agent after another agent answered u2 -> a2:
+        // skips its own a1, but includes the unseen u2 + a2 exchange plus u3
+        let back_prompt = build_acp_prompt(&history, &same_agent_sent, "", tmp, None, tmp, None);
+        assert!(!back_prompt.contains("Gemini answer"));
+        assert!(back_prompt.contains("User: Follow up for Claude"));
+        assert!(back_prompt.contains("Assistant: Claude answer"));
+        assert!(back_prompt.contains("User: Back to Gemini"));
     }
 }

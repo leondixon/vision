@@ -1,7 +1,7 @@
 use crate::models::{
-    ActiveStreamSnapshot, ApprovalDecisionReq, ApprovalRequestRecord, BrowserScreenshot, Chat,
-    ChatMessage, ContextWindowUsage, GitDiffResponse, PermissionDecisionReq,
-    PermissionRequestEvent, PlanEntry, ToolCallRecord,
+    ActiveStreamSnapshot, AntigravityUsageResponse, ApprovalDecisionReq, ApprovalRequestRecord,
+    BrowserScreenshot, Chat, ChatMessage, ContextWindowUsage, GitDiffResponse,
+    PermissionDecisionReq, PermissionRequestEvent, PlanEntry, ToolCallRecord,
 };
 use crate::routes::AppState;
 use crate::skills::SkillInfo;
@@ -85,6 +85,8 @@ pub enum ServerEvent {
     },
     #[serde(rename = "team:event")]
     Team(crate::team::models::TeamWsEvent),
+    #[serde(rename = "usage:claude_updated")]
+    ClaudeUsageUpdated(AntigravityUsageResponse),
     #[serde(rename = "terminal:output")]
     TerminalOutput { id: String, data_b64: String },
     #[serde(rename = "terminal:exit")]

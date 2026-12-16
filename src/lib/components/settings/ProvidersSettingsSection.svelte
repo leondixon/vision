@@ -131,6 +131,7 @@
   onMount(() => {
     void store.refreshIntegrations();
     if (!store.antigravityUsage) void store.refreshAntigravityUsage(false);
+    if (!store.claudeUsage) void store.refreshClaudeUsage(false);
   });
 
   onDestroy(() => {
@@ -200,7 +201,7 @@
   async function refreshUsage() {
     refreshingUsage = true;
     try {
-      await store.refreshAntigravityUsage(true);
+      await store.refreshAllUsage(true);
     } finally {
       refreshingUsage = false;
     }
@@ -319,6 +320,23 @@
               </Button>
             </div>
             {#each store.antigravityUsage.groups as grp}
+              {#each grp.buckets as b}
+                <div class="quota-row">
+                  <span>{b.name}</span>
+                  <span>{Math.round(b.remaining_pct)}% left</span>
+                </div>
+              {/each}
+            {/each}
+          </div>
+        {:else if spec.integrationId === 'claude_code' && store.claudeUsage?.available && store.claudeUsage.groups.length > 0}
+          <div class="quota-box">
+            <div class="quota-hdr">
+              <span>Claude subscription quota</span>
+              <Button variant="ghost" size="xs" loading={refreshingUsage} onclick={() => void refreshUsage()}>
+                {refreshingUsage ? 'Updating…' : 'Refresh'}
+              </Button>
+            </div>
+            {#each store.claudeUsage.groups as grp}
               {#each grp.buckets as b}
                 <div class="quota-row">
                   <span>{b.name}</span>

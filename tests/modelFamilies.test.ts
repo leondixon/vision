@@ -57,8 +57,8 @@ describe('model family & supported effort grouping', () => {
     const labels = families.map((f) => f.label);
 
     expect(labels).toEqual([
-      'Gemini 4 Neon',
       'Gemini 4 Carbon',
+      'Gemini 4 Neon',
       'Gemini 4 Hydrogen',
       'Claude Opus 5.5',
       'Claude Sonnet 5.5'
@@ -139,8 +139,8 @@ describe('unified multi-provider model routing', () => {
 
     const families = buildUnifiedModelFamilies(agyOnly, []);
     expect(families.map((f) => ({ label: f.label, agentId: f.agentId }))).toEqual([
-      { label: 'Gemini 4 Neon', agentId: 'agy' },
       { label: 'Gemini 4 Carbon', agentId: 'agy' },
+      { label: 'Gemini 4 Neon', agentId: 'agy' },
       { label: 'Gemini 4 Hydrogen', agentId: 'agy' },
       { label: 'Claude Opus 5.5', agentId: 'agy' },
       { label: 'Claude Sonnet 5.5', agentId: 'agy' }
@@ -148,42 +148,56 @@ describe('unified multi-provider model routing', () => {
     expect(families.filter((f) => f.isDefault).map((f) => f.label)).toEqual(['Gemini 4 Neon']);
   });
 
-  test('both Gemini/Antigravity and Claude detected uses Antigravity for Gemini and Claude subscription for Claude', () => {
+  test('both Gemini/Antigravity and Claude detected uses Antigravity for Gemini and Claude subscription for Claude in power order with efforts', () => {
     const bothDetected: IntegrationsModelsResponse = {
       ...liveAgyModels,
       claude_code: {
         provider: 'claude_code',
         available: true,
-        source: 'static',
-        current_model_id: 'sonnet',
+        source: 'acp',
+        current_model_id: 'opus-medium',
         error: null,
         models: [
-          { id: 'sonnet', name: 'Claude Sonnet (latest)', provider: 'claude_code', is_default: true },
-          { id: 'opus', name: 'Claude Opus (latest)', provider: 'claude_code' },
-          { id: 'haiku', name: 'Claude Haiku (latest)', provider: 'claude_code' }
+          { id: 'sonnet-medium', name: 'Claude Sonnet 5.5 (Medium)', provider: 'claude_code' },
+          { id: 'sonnet-high', name: 'Claude Sonnet 5.5 (High)', provider: 'claude_code' },
+          { id: 'opus-low', name: 'Claude Opus 5.5 (Low)', provider: 'claude_code' },
+          { id: 'opus-medium', name: 'Claude Opus 5.5 (Medium)', provider: 'claude_code', is_default: true },
+          { id: 'opus-high', name: 'Claude Opus 5.5 (High)', provider: 'claude_code' },
+          { id: 'opus-xhigh', name: 'Claude Opus 5.5 (Extra High)', provider: 'claude_code' },
+          { id: 'opus-max', name: 'Claude Opus 5.5 (Maximum)', provider: 'claude_code' },
+          { id: 'fable-low', name: 'Claude Fable 5.2 (Low)', provider: 'claude_code' },
+          { id: 'fable-high', name: 'Claude Fable 5.2 (High)', provider: 'claude_code' },
+          { id: 'haiku-low', name: 'Claude Haiku 5.5 (Low)', provider: 'claude_code' },
+          { id: 'haiku-high', name: 'Claude Haiku 5.5 (High)', provider: 'claude_code' }
         ]
       }
     };
 
     const families = buildUnifiedModelFamilies(bothDetected, []);
     expect(families.map((f) => ({ label: f.label, agentId: f.agentId }))).toEqual([
-      { label: 'Gemini 4 Neon', agentId: 'agy' },
       { label: 'Gemini 4 Carbon', agentId: 'agy' },
+      { label: 'Gemini 4 Neon', agentId: 'agy' },
       { label: 'Gemini 4 Hydrogen', agentId: 'agy' },
-      { label: 'Claude Sonnet', agentId: 'claude' },
-      { label: 'Claude Opus', agentId: 'claude' },
-      { label: 'Claude Haiku', agentId: 'claude' }
+      { label: 'Claude Fable 5.2', agentId: 'claude' },
+      { label: 'Claude Opus 5.5', agentId: 'claude' },
+      { label: 'Claude Sonnet 5.5', agentId: 'claude' },
+      { label: 'Claude Haiku 5.5', agentId: 'claude' }
     ]);
     // Only a single Default badge across the unified list
     expect(families.filter((f) => f.isDefault).map((f) => f.label)).toEqual(['Gemini 4 Neon']);
 
+    // Every Claude model exposes effort levels
+    const opus = families.find((f) => f.label === 'Claude Opus 5.5')!;
+    expect(opus.supportedEfforts.map((e) => e.id)).toEqual(['low', 'medium', 'high', 'xhigh', 'max']);
+    expect(resolveModelForEffort(opus, 'xhigh')).toBe('opus-xhigh');
+
     // Cross-provider fallback matches an older Antigravity Claude ID to the Claude Opus family
     const matched = findFamilyForModel('claude-opus-5-5-high', families, 'claude');
-    expect(matched?.label).toBe('Claude Opus');
+    expect(matched?.label).toBe('Claude Opus 5.5');
     expect(matched?.agentId).toBe('claude');
   });
 
-  test('only Claude detected exposes Claude models routed to claude', () => {
+  test('only Claude detected exposes Fable, Opus, Sonnet, Haiku in power order with effort stops even for bare static aliases', () => {
     const claudeOnly: IntegrationsModelsResponse = {
       antigravity: {
         ...liveAgyModels.antigravity,
@@ -199,6 +213,7 @@ describe('unified multi-provider model routing', () => {
         models: [
           { id: 'sonnet', name: 'Claude Sonnet (latest)', provider: 'claude_code', is_default: true },
           { id: 'opus', name: 'Claude Opus (latest)', provider: 'claude_code' },
+          { id: 'fable', name: 'Claude Fable (latest)', provider: 'claude_code' },
           { id: 'haiku', name: 'Claude Haiku (latest)', provider: 'claude_code' }
         ]
       },
@@ -207,10 +222,14 @@ describe('unified multi-provider model routing', () => {
 
     const families = buildUnifiedModelFamilies(claudeOnly, []);
     expect(families.map((f) => ({ label: f.label, agentId: f.agentId }))).toEqual([
-      { label: 'Claude Sonnet', agentId: 'claude' },
+      { label: 'Claude Fable', agentId: 'claude' },
       { label: 'Claude Opus', agentId: 'claude' },
+      { label: 'Claude Sonnet', agentId: 'claude' },
       { label: 'Claude Haiku', agentId: 'claude' }
     ]);
     expect(families.filter((f) => f.isDefault).map((f) => f.label)).toEqual(['Claude Sonnet']);
+    for (const fam of families) {
+      expect(fam.supportedEfforts.map((e) => e.id)).toEqual(['low', 'medium', 'high', 'xhigh', 'max']);
+    }
   });
 });

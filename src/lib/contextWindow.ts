@@ -47,7 +47,13 @@ export function inferModelContextWindow(modelId: string, agentId = 'agy'): numbe
     return 1_000_000;
   }
 
-  if (lower.includes('claude') || lower.includes('opus') || lower.includes('sonnet') || lower.includes('haiku')) {
+  if (
+    lower.includes('claude') ||
+    lower.includes('fable') ||
+    lower.includes('opus') ||
+    lower.includes('sonnet') ||
+    lower.includes('haiku')
+  ) {
     // Antigravity-hosted Claude models run with 1M context unless otherwise reported;
     // standalone Claude CLI defaults to 200k until reported live.
     return agent === 'agy' ? 1_000_000 : 200_000;

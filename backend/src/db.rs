@@ -1151,6 +1151,38 @@ impl Database {
         Ok(())
     }
 
+    pub fn get_cached_claude_usage(
+        &self,
+    ) -> Result<Option<crate::models::AntigravityUsageResponse>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let val: Option<String> = conn
+            .query_row(
+                "SELECT value_json FROM settings WHERE key = 'claude_acp_usage'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        match val {
+            Some(s) => Ok(serde_json::from_str(&s).ok()),
+            None => Ok(None),
+        }
+    }
+
+    pub fn save_cached_claude_usage(
+        &self,
+        usage: &crate::models::AntigravityUsageResponse,
+    ) -> Result<(), String> {
+        let json = serde_json::to_string(usage).map_err(|e| e.to_string())?;
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value_json) VALUES ('claude_acp_usage', ?1)",
+            params![json],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     pub fn patch_settings(&self, req: PatchSettingsReq) -> Result<AppSettings, String> {
         let mut s = self.get_settings()?;
         if let Some(v) = req.user_name {

@@ -1,6 +1,6 @@
 <script lang="ts">
   import { untrack } from 'svelte';
-  import { ChevronDown, ChevronRight, Check, Gauge, Shield, Zap } from 'lucide-svelte';
+  import { ChevronDown, ChevronRight, Check, Shield, Zap } from 'lucide-svelte';
   import { store } from '../stores/app.svelte';
   import {
     buildUnifiedModelFamilies,
@@ -40,11 +40,10 @@
   let triggerEl = $state<HTMLButtonElement | null>(null);
   let searchInputEl = $state<HTMLInputElement | null>(null);
   let listboxEl = $state<HTMLDivElement | null>(null);
-  let effortRowEl = $state<HTMLButtonElement | null>(null);
   let permRowEl = $state<HTMLButtonElement | null>(null);
-  let effortSubEl = $state<HTMLDivElement | null>(null);
   let permSubEl = $state<HTMLDivElement | null>(null);
-  let expandedSection = $state<'effort' | 'permissions' | null>(null);
+  let permissionsExpanded = $state(false);
+  let effortStopEls = $state<HTMLButtonElement[]>([]);
 
   // Claude-style: short lists stay clean; search only earns its space once the list is long.
   const SEARCH_THRESHOLD = 8;
@@ -53,7 +52,6 @@
 
   const instanceUid = Math.random().toString(36).slice(2, 8);
   const pickerKey = `model-picker-${instanceUid}`;
-  const effortSubId = `mpm-effort-sub-${instanceUid}`;
   const permSubId = `mpm-perm-sub-${instanceUid}`;
   const listboxId = `mpm-listbox-${instanceUid}`;
   const optionId = (key: string) => `mpm-opt-${instanceUid}-${key.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
@@ -107,6 +105,21 @@
     resolveEffortForModel(selectedModelId, activeFamily, store.effort)
   );
 
+  const activeEffortIndex = $derived.by(() => {
+    if (!activeEffortVariant || supportedEfforts.length === 0) return 0;
+    const idx = supportedEfforts.findIndex((v) => v.id === activeEffortVariant.id);
+    return idx >= 0 ? idx : 0;
+  });
+
+  const sliderFillWidth = $derived.by(() => {
+    const n = supportedEfforts.length;
+    if (n < 2) return '0px';
+    if (activeEffortIndex <= 0) return '26px';
+    if (activeEffortIndex >= n - 1) return 'calc(100% - 4px)';
+    const ratio = activeEffortIndex / (n - 1);
+    return `calc(14px + (100% - 32px) * ${ratio} + 12px)`;
+  });
+
   const famKey = (fam: ModelFamily) => `${fam.agentId ?? 'default'}:${fam.key}`;
 
   function agentLabel(agentId: string | undefined): string {
@@ -125,10 +138,6 @@
     return groups;
   });
   const showGroupHeaders = $derived(new Set(families.map((f) => f.agentId)).size > 1);
-
-  function switchesAgent(fam: ModelFamily): boolean {
-    return Boolean(!onChange && store.activeChat && fam.agentId && fam.agentId !== activeAgentId);
-  }
 
   $effect(() => {
     if (highlightedIndex >= filteredFamilies.length) {
@@ -175,56 +184,66 @@
     if (variant.modelId !== selectedModelId) {
       selectModelId(variant.modelId, activeFamily?.agentId);
     }
-    collapseSection(true);
+  }
+
+  // Roving radiogroup: arrows/Home/End select and move DOM focus to the newly checked radio.
+  function handleEffortKeydown(e: KeyboardEvent) {
+    const n = supportedEfforts.length;
+    if (streamLocked || n < 2) return;
+    let nextIdx: number;
+    if (e.key === 'ArrowRight' || e.key === 'ArrowUp') nextIdx = Math.min(n - 1, activeEffortIndex + 1);
+    else if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') nextIdx = Math.max(0, activeEffortIndex - 1);
+    else if (e.key === 'Home') nextIdx = 0;
+    else if (e.key === 'End') nextIdx = n - 1;
+    else return;
+    e.preventDefault();
+    e.stopPropagation();
+    pickEffortVariant(supportedEfforts[nextIdx]);
+    effortStopEls[nextIdx]?.focus();
   }
 
   function pickPermissionMode(modeId: string) {
     void store.setPermissionMode(modeId, activeAgentId);
-    collapseSection(true);
+    collapsePermissions(true);
   }
 
-  function sectionRow(section: 'effort' | 'permissions') {
-    return section === 'effort' ? effortRowEl : permRowEl;
+  function permSubItems(): HTMLButtonElement[] {
+    return Array.from(permSubEl?.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]') ?? []);
   }
 
-  function subItems(section: 'effort' | 'permissions'): HTMLButtonElement[] {
-    const el = section === 'effort' ? effortSubEl : permSubEl;
-    return Array.from(el?.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]') ?? []);
-  }
-
-  function expandSection(section: 'effort' | 'permissions', focusItem: boolean) {
-    expandedSection = section;
+  function expandPermissions(focusItem: boolean) {
+    permissionsExpanded = true;
     if (!focusItem) return;
     requestAnimationFrame(() => {
-      const items = subItems(section);
+      const items = permSubItems();
       (items.find((el) => el.getAttribute('aria-checked') === 'true') ?? items[0])?.focus();
     });
   }
 
-  function collapseSection(restoreFocus: boolean) {
-    const section = expandedSection;
-    expandedSection = null;
-    if (restoreFocus && section) requestAnimationFrame(() => sectionRow(section)?.focus());
+  function collapsePermissions(restoreFocus: boolean) {
+    const wasExpanded = permissionsExpanded;
+    permissionsExpanded = false;
+    if (restoreFocus && wasExpanded) requestAnimationFrame(() => permRowEl?.focus());
   }
 
-  function toggleSection(section: 'effort' | 'permissions', e: MouseEvent) {
-    if (expandedSection === section) collapseSection(false);
+  function togglePermissions(e: MouseEvent) {
+    if (permissionsExpanded) collapsePermissions(false);
     // detail === 0 means keyboard activation (Enter/Space): move focus into the submenu.
-    else expandSection(section, e.detail === 0);
+    else expandPermissions(e.detail === 0);
   }
 
-  function handleRowKeydown(section: 'effort' | 'permissions', e: KeyboardEvent) {
-    if (e.key === 'ArrowRight' || (e.key === 'ArrowDown' && expandedSection === section)) {
+  function handlePermRowKeydown(e: KeyboardEvent) {
+    if (e.key === 'ArrowRight' || (e.key === 'ArrowDown' && permissionsExpanded)) {
       e.preventDefault();
-      expandSection(section, true);
-    } else if (e.key === 'ArrowLeft' && expandedSection === section) {
+      expandPermissions(true);
+    } else if (e.key === 'ArrowLeft' && permissionsExpanded) {
       e.preventDefault();
-      collapseSection(true);
+      collapsePermissions(true);
     }
   }
 
-  function handleSubmenuKeydown(section: 'effort' | 'permissions', e: KeyboardEvent) {
-    const items = subItems(section);
+  function handlePermSubmenuKeydown(e: KeyboardEvent) {
+    const items = permSubItems();
     if (items.length === 0) return;
     const idx = items.indexOf(document.activeElement as HTMLButtonElement);
     let next: number | null = null;
@@ -234,7 +253,7 @@
     else if (e.key === 'End') next = items.length - 1;
     else if (e.key === 'ArrowLeft') {
       e.preventDefault();
-      collapseSection(true);
+      collapsePermissions(true);
       return;
     }
     if (next === null) return;
@@ -252,7 +271,7 @@
     open = !open;
     if (open) {
       search = '';
-      expandedSection = null;
+      permissionsExpanded = false;
       const activeIdx = families.findIndex(
         (f) => f.key === activeFamily?.key && f.agentId === activeFamily?.agentId
       );
@@ -262,9 +281,9 @@
   }
 
   $effect(() => {
-    if (!open || !expandedSection) return;
+    if (!open || !permissionsExpanded) return;
     return untrack(() =>
-      registerEscapeLayer(`model-picker-sub-${instanceUid}`, () => collapseSection(true))
+      registerEscapeLayer(`model-picker-sub-${instanceUid}`, () => collapsePermissions(true))
     );
   });
 
@@ -404,7 +423,6 @@
               {#each group.items as { fam, idx } (famKey(fam))}
                 {@const isSelected =
                   activeFamily?.key === fam.key && activeFamily?.agentId === fam.agentId}
-                {@const crossAgent = switchesAgent(fam)}
                 <!-- Options are not tab stops: focus stays on the combobox/listbox and
                      aria-activedescendant points here, per the WAI-ARIA pattern. -->
                 <!-- svelte-ignore a11y_click_events_have_key_events -->
@@ -435,9 +453,7 @@
                       <span class="mpm-default-tag">Default</span>
                     {/if}
                   </span>
-                  {#if crossAgent}
-                    <Badge size="xs" tone="warning" pill>Switches agent · new session</Badge>
-                  {:else if showShortcuts && idx < SHORTCUT_COUNT}
+                  {#if showShortcuts && idx < SHORTCUT_COUNT}
                     <Kbd aria-hidden="true">{idx + 1}</Kbd>
                   {/if}
                 </div>
@@ -450,72 +466,59 @@
       {#if supportedEfforts.length >= 2 && activeEffortVariant}
         <div class="mpm-divider" role="separator"></div>
 
-        <button
-          bind:this={effortRowEl}
-          type="button"
-          class="mpm-row"
-          class:expanded={expandedSection === 'effort'}
-          aria-haspopup="menu"
-          aria-expanded={expandedSection === 'effort'}
-          aria-controls={effortSubId}
-          aria-label={`Effort: ${activeEffortVariant.label}`}
-          onclick={(e) => toggleSection('effort', e)}
-          onkeydown={(e) => handleRowKeydown('effort', e)}
-        >
-          <Gauge size={13} class="mpm-row-ico" aria-hidden="true" />
-          <span class="mpm-row-label">Effort</span>
-          <span class="mpm-row-value">{activeEffortVariant.label}</span>
-          <ChevronRight size={13} class="mpm-row-caret" aria-hidden="true" />
-        </button>
-
-        {#if expandedSection === 'effort'}
-          <div
-            bind:this={effortSubEl}
-            id={effortSubId}
-            class="mpm-sub"
-            role="menu"
-            aria-label={`Reasoning effort for ${activeFamilyLabel}`}
-            tabindex="-1"
-            onkeydown={(e) => handleSubmenuKeydown('effort', e)}
-          >
-            {#each supportedEfforts as opt (opt.id)}
-              {@const checked = opt.id === activeEffortVariant.id}
-              <button
-                type="button"
-                class="mpm-sub-item"
-                role="menuitemradio"
-                aria-checked={checked}
-                aria-disabled={streamLocked || undefined}
-                tabindex="-1"
-                title={streamLocked ? STREAMING_NOTICE : undefined}
-                onclick={() => pickEffortVariant(opt)}
-              >
-                <span class="mpm-check-slot" aria-hidden="true">
-                  {#if checked}<Check size={13} class="mpm-check" />{/if}
-                </span>
-                <span class="mpm-sub-name">{opt.label}</span>
-              </button>
-            {/each}
+        <div class="mpm-effort-section">
+          <div class="mpm-effort-hdr">
+            <span class="mpm-effort-model">{activeFamilyLabel}</span>
+            <span class="mpm-effort-val">{activeEffortVariant.label}</span>
           </div>
-        {/if}
+
+          <div
+            class="mpm-slider-track"
+            role="radiogroup"
+            aria-label={`Reasoning effort for ${activeFamilyLabel}`}
+            aria-disabled={streamLocked || undefined}
+            tabindex="-1"
+            onkeydown={handleEffortKeydown}
+          >
+            <div class="mpm-slider-fill" style:width={sliderFillWidth}></div>
+            <div class="mpm-slider-stops">
+              {#each supportedEfforts as opt, idx (opt.id)}
+                {@const checked = opt.id === activeEffortVariant.id}
+                <button
+                  type="button"
+                  class="mpm-stop"
+                  class:active={checked}
+                  role="radio"
+                  aria-checked={checked}
+                  aria-label={`${opt.label} effort`}
+                  tabindex={idx === activeEffortIndex ? 0 : -1}
+                  aria-disabled={streamLocked || undefined}
+                  title={streamLocked ? STREAMING_NOTICE : opt.label}
+                  bind:this={effortStopEls[idx]}
+                  onclick={() => pickEffortVariant(opt)}
+                >
+                  <span class="mpm-dot" class:active={checked}></span>
+                </button>
+              {/each}
+            </div>
+          </div>
+        </div>
       {/if}
 
       {#if showPermissions && permissionModes.length > 0}
-        {#if !(supportedEfforts.length >= 2 && activeEffortVariant)}
-          <div class="mpm-divider" role="separator"></div>
-        {/if}
+        <div class="mpm-divider" role="separator"></div>
 
         <button
           bind:this={permRowEl}
           type="button"
           class="mpm-row"
-          class:expanded={expandedSection === 'permissions'}
+          class:expanded={permissionsExpanded}
           aria-haspopup="menu"
-          aria-expanded={expandedSection === 'permissions'}
+          aria-expanded={permissionsExpanded}
           aria-controls={permSubId}
           aria-label={`Permissions: ${activePermissionMode.name}`}
-          onclick={(e) => toggleSection('permissions', e)}
-          onkeydown={(e) => handleRowKeydown('permissions', e)}
+          onclick={togglePermissions}
+          onkeydown={handlePermRowKeydown}
         >
           {#if activePermissionMode.isBypass}
             <Zap size={13} class="mpm-row-ico bypass" aria-hidden="true" />
@@ -529,7 +532,7 @@
           <ChevronRight size={13} class="mpm-row-caret" aria-hidden="true" />
         </button>
 
-        {#if expandedSection === 'permissions'}
+        {#if permissionsExpanded}
           <div
             bind:this={permSubEl}
             id={permSubId}
@@ -537,7 +540,7 @@
             role="menu"
             aria-label="Permissions mode"
             tabindex="-1"
-            onkeydown={(e) => handleSubmenuKeydown('permissions', e)}
+            onkeydown={handlePermSubmenuKeydown}
           >
             {#each permissionModes as mode (mode.id)}
               {@const checked = mode.id === activePermissionMode.id}
@@ -789,6 +792,118 @@
     line-height: 1.35;
   }
 
+  .mpm-effort-section {
+    padding: 4px 8px 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+
+  .mpm-effort-hdr {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 12.5px;
+    padding: 0 2px;
+  }
+
+  .mpm-effort-model {
+    color: var(--text-secondary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .mpm-effort-val {
+    color: var(--text-strong);
+    font-weight: 500;
+    flex-shrink: 0;
+  }
+
+  .mpm-slider-track {
+    position: relative;
+    height: 24px;
+    border-radius: 999px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    align-items: center;
+    padding: 0 4px;
+    outline: none;
+  }
+
+  /* Focus sits on the checked radio (roving tabindex); ring the whole track like a slider. */
+  .mpm-slider-track:has(.mpm-stop:focus-visible) {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 1px;
+  }
+
+  .mpm-slider-track[aria-disabled='true'] {
+    opacity: 0.55;
+  }
+
+  .mpm-slider-fill {
+    position: absolute;
+    top: 2px;
+    bottom: 2px;
+    left: 2px;
+    max-width: calc(100% - 4px);
+    border-radius: 999px;
+    background: var(--bg-surface-active);
+    transition: width 0.14s ease;
+    pointer-events: none;
+  }
+
+  .mpm-slider-stops {
+    position: relative;
+    z-index: 1;
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .mpm-stop {
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    border: none;
+    background: transparent;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    border-radius: 50%;
+  }
+
+  .mpm-stop:focus-visible {
+    outline: none;
+  }
+
+  .mpm-dot {
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: var(--text-muted);
+    transition:
+      transform 0.12s ease,
+      background 0.12s ease,
+      width 0.12s ease,
+      height 0.12s ease;
+  }
+
+  .mpm-stop:hover .mpm-dot {
+    background: var(--text-secondary);
+  }
+
+  .mpm-dot.active {
+    width: 11px;
+    height: 11px;
+    background: var(--text-strong);
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+  }
+
   .mpm-row {
     width: 100%;
     display: flex;
@@ -899,11 +1014,6 @@
     font-weight: 500;
   }
 
-  .mpm-sub-item[aria-disabled='true'] {
-    opacity: 0.55;
-    cursor: not-allowed;
-  }
-
   .mpm-sub-item.bypass .mpm-sub-name {
     color: var(--warning);
   }
@@ -931,7 +1041,9 @@
     .mpm-item,
     .mpm-row,
     .mpm-sub-item,
-    .mpm-row :global(.mpm-row-caret) {
+    .mpm-row :global(.mpm-row-caret),
+    .mpm-slider-fill,
+    .mpm-dot {
       transition: none;
     }
   }

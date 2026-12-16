@@ -274,6 +274,9 @@ class AppStore {
   antigravityUsage = $state<AntigravityUsageResponse | null>(null);
   antigravityUsageLoading = $state(false);
   usageError = $state<string | null>(null);
+  claudeUsage = $state<AntigravityUsageResponse | null>(null);
+  claudeUsageLoading = $state(false);
+  claudeUsageError = $state<string | null>(null);
   externalStatus = $state<ExternalIntegrationsStatus | null>(null);
 
   // ACP Agents, streaming artifacts, permissions, approvals, context & diffs
@@ -1156,6 +1159,8 @@ class AppStore {
         }
         if (this.activeAgentId === 'agy') {
           void this.refreshAntigravityUsage(true);
+        } else if (this.activeAgentId === 'claude' || this.activeAgentId === 'claude-cli') {
+          void this.refreshClaudeUsage(true);
         }
         this.reportTeamChatOutcome(chat_id, 'completed');
         this.drainNextQueuedMessage(chat_id);
@@ -1229,6 +1234,11 @@ class AppStore {
         if (agent_id === this.activeAgentId) {
           this.skills = skills;
         }
+        break;
+      }
+      case 'usage:claude_updated': {
+        this.claudeUsage = event.payload;
+        this.claudeUsageError = event.payload.error ?? null;
         break;
       }
     }
@@ -1319,7 +1329,7 @@ class AppStore {
         void this.refreshExternalStatus();
         void this.refreshIntegrations();
         void this.refreshProviderModels(false);
-        void this.refreshAntigravityUsage(false);
+        void this.refreshAllUsage(false);
         void this.refreshSkills();
         // Swarm API is optional: never block or fail init if it's unavailable.
         void swarmStore.refreshSwarms().catch(() => {});
@@ -1668,6 +1678,7 @@ class AppStore {
     const matchedFamily =
       targetFamilies.find((f) => f.label.toLowerCase() === currentBase) ??
       targetFamilies.find((f) => {
+        if (currentBase.includes('fable')) return f.label.toLowerCase().includes('fable');
         if (currentBase.includes('opus')) return f.label.toLowerCase().includes('opus');
         if (currentBase.includes('sonnet')) return f.label.toLowerCase().includes('sonnet');
         if (currentBase.includes('haiku')) return f.label.toLowerCase().includes('haiku');
@@ -2825,6 +2836,8 @@ class AppStore {
       }
       if (payload.agentId === 'agy') {
         void this.refreshAntigravityUsage(true);
+      } else if (payload.agentId === 'claude' || payload.agentId === 'claude-cli') {
+        void this.refreshClaudeUsage(true);
       }
       // Refresh messages from DB if aborted mid-stream so partial saved message appears;
       // re-check active ids AFTER await so switching chats mid-abort cannot overwrite another chat.
@@ -2966,6 +2979,8 @@ class AppStore {
       }
       if (agentId === 'agy') {
         void this.refreshAntigravityUsage(true);
+      } else if (agentId === 'claude' || agentId === 'claude-cli') {
+        void this.refreshClaudeUsage(true);
       }
       if (isCurrentStream && !abort.signal.aborted && !streamErrored) {
         this.drainNextQueuedMessage(chatId);
@@ -3811,6 +3826,28 @@ class AppStore {
     } finally {
       this.antigravityUsageLoading = false;
     }
+  }
+
+  async refreshClaudeUsage(refresh = false) {
+    if (this.claudeUsageLoading && !refresh) return;
+    this.claudeUsageLoading = true;
+    this.claudeUsageError = null;
+    try {
+      const res = await api.getClaudeUsage(refresh);
+      this.claudeUsage = res;
+      this.claudeUsageError = res.error ?? null;
+    } catch (e: any) {
+      this.claudeUsageError = e?.message || 'Failed to load Claude usage';
+    } finally {
+      this.claudeUsageLoading = false;
+    }
+  }
+
+  async refreshAllUsage(refresh = false) {
+    await Promise.all([
+      this.refreshAntigravityUsage(refresh),
+      this.refreshClaudeUsage(refresh)
+    ]);
   }
 
   private enqueueMessage(

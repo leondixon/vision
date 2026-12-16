@@ -7,7 +7,12 @@
     resolveContextWindow,
     type ContextWindowSeverity
   } from '../contextWindow';
-  import { formatModelLabel, getModelBrand } from '../models';
+  import {
+    formatModelLabel,
+    getModelBrand,
+    isAntigravityProviderDetected,
+    isClaudeProviderDetected
+  } from '../models';
   import { store } from '../stores/app.svelte';
   import { resolveModelUsage } from '../usage';
   import UsagePopover from './UsagePopover.svelte';
@@ -58,7 +63,14 @@
       agentId: store.activeAgentId,
       modelId: store.activeModel,
       providerModels: store.providerModels,
-      usage: store.antigravityUsage
+      usage: store.antigravityUsage,
+      claudeUsage: store.claudeUsage,
+      claudeDetected: isClaudeProviderDetected(store.providerModels, store.agents, store.integrations),
+      antigravityDetected: isAntigravityProviderDetected(
+        store.providerModels,
+        store.agents,
+        store.integrations
+      )
     })
   );
 

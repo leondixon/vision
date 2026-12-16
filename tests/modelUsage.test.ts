@@ -178,18 +178,106 @@ describe('model-aware usage resolution', () => {
     expect(resolved.secondaryRingPct).toBeNull();
   });
 
-  test('marks non-Antigravity subscriptions as unsupported', () => {
+  test('combines Antigravity Gemini and Other models under Gemini and sources Claude from Claude ACP', () => {
+    const sampleClaudeUsage: AntigravityUsageResponse = {
+      available: true,
+      description: 'Claude Code subscription limits',
+      fetched_at: '2026-12-13T13:56:00Z',
+      error: null,
+      groups: [
+        {
+          name: 'Claude',
+          description: 'Claude Code subscription',
+          buckets: [
+            {
+              id: 'claude-5h',
+              name: '5-hour limit',
+              window: '5h',
+              remaining_fraction: 0.88,
+              remaining_pct: 88,
+              used_pct: 12,
+              reset_time: '2026-12-13T18:00:00Z',
+              description: null
+            },
+            {
+              id: 'claude-weekly',
+              name: 'Weekly limit',
+              window: 'weekly',
+              remaining_fraction: 0.75,
+              remaining_pct: 75,
+              used_pct: 25,
+              reset_time: '2026-12-18T08:00:00Z',
+              description: null
+            }
+          ]
+        }
+      ]
+    };
+
+    // Active agent is Antigravity (Gemini): Gemini section combines Gemini + Other models; Claude section uses Claude ACP
+    const agyResolved = resolveModelUsage({
+      agentId: 'agy',
+      modelId: 'gemini-4-neon-xhigh',
+      providerModels,
+      usage: sampleUsage,
+      claudeUsage: sampleClaudeUsage,
+      claudeDetected: true,
+      antigravityDetected: true
+    });
+    expect(agyResolved.sections.map((s) => s.name)).toEqual(['Gemini', 'Claude']);
+    expect(agyResolved.sections[0].subgroups).toHaveLength(2);
+    expect(agyResolved.sections[0].subgroups[0].label).toBeNull();
+    expect(agyResolved.sections[0].subgroups[0].buckets.map((b) => b.id)).toEqual([
+      'gemini-weekly',
+      'gemini-5h'
+    ]);
+    expect(agyResolved.sections[0].subgroups[1].label).toBe('Other models');
+    expect(agyResolved.sections[0].subgroups[1].buckets.map((b) => b.id)).toEqual([
+      '3p-weekly',
+      '3p-5h'
+    ]);
+    expect(agyResolved.sections[1].subgroups[0].buckets.map((b) => b.id)).toEqual([
+      'claude-weekly',
+      'claude-5h'
+    ]);
+    expect(agyResolved.sections[1].subgroups[0].buckets.map((b) => b.used_pct)).toEqual([25, 12]);
+
+    // Active agent is Claude ACP: Claude section is primary and ring reflects Claude ACP usage (not Antigravity 3p)
     const claudeResolved = resolveModelUsage({
       agentId: 'claude',
-      modelId: 'sonnet',
+      modelId: 'opus-high',
       providerModels,
-      usage: sampleUsage
+      usage: sampleUsage,
+      claudeUsage: sampleClaudeUsage,
+      claudeDetected: true,
+      antigravityDetected: true
     });
-    expect(claudeResolved.supported).toBe(false);
-    expect(claudeResolved.available).toBe(false);
-    expect(claudeResolved.primaryRingPct).toBe(0);
-    expect(claudeResolved.secondaryRingPct).toBeNull();
+    expect(claudeResolved.supported).toBe(true);
+    expect(claudeResolved.available).toBe(true);
+    expect(claudeResolved.sections.map((s) => s.name)).toEqual(['Claude', 'Gemini']);
+    expect(claudeResolved.primaryRingPct).toBe(25);
+    expect(claudeResolved.secondaryRingPct).toBe(12);
+    expect(claudeResolved.summaryText).toContain('Claude');
+    expect(claudeResolved.summaryText).toContain('Weekly: 25% used');
+    expect(claudeResolved.summaryText).toContain('5-hour: 12% used');
 
+    // Without Claude ACP usage yet, Claude section does NOT fall back to Antigravity 3p quota
+    const claudePending = resolveModelUsage({
+      agentId: 'claude',
+      modelId: 'sonnet-medium',
+      providerModels,
+      usage: sampleUsage,
+      claudeUsage: null,
+      claudeDetected: true,
+      antigravityDetected: true
+    });
+    expect(claudePending.supported).toBe(true);
+    expect(claudePending.available).toBe(false);
+    expect(claudePending.sections[0].name).toBe('Claude');
+    expect(claudePending.sections[0].subgroups).toEqual([]);
+    expect(claudePending.sections[0].emptyMessage).toContain('Claude');
+
+    // Non-Antigravity/non-Claude agents remain unsupported
     const mockResolved = resolveModelUsage({
       agentId: 'mock',
       modelId: 'mock-default',

@@ -517,6 +517,10 @@ export const api = {
     req<AntigravityUsageResponse>(
       `/api/integrations/antigravity/usage?refresh=${refresh ? 'true' : 'false'}`
     ),
+  getClaudeUsage: (refresh = false) =>
+    req<AntigravityUsageResponse>(
+      `/api/integrations/claude/usage?refresh=${refresh ? 'true' : 'false'}`
+    ),
 
   // External Integrations (Linear, Slack, Browser)
   getExternalStatus: () => req<ExternalIntegrationsStatus>('/api/integrations/external/status'),

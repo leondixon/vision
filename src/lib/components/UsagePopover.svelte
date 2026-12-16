@@ -6,18 +6,20 @@
   import Button from './ui/Button.svelte';
   import IconButton from './ui/IconButton.svelte';
   import Spinner from './ui/Spinner.svelte';
-  import { formatModelLabel, getModelBrand } from '../models';
+  import {
+    formatModelLabel,
+    getModelBrand,
+    isAntigravityProviderDetected,
+    isClaudeProviderDetected
+  } from '../models';
   import { store } from '../stores/app.svelte';
   import {
     formatBucketShortName,
     formatCompactResetCountdown,
-    formatGroupDisplayName,
     formatRelativeUpdated,
     formatResetCountdown,
-    isClaudeQuotaGroup,
-    isGeminiQuotaGroup,
-    orderGroupBuckets,
-    resolveModelUsage
+    resolveModelUsage,
+    type UsageSectionBrand
   } from '../usage';
 
   interface Props {
@@ -35,7 +37,7 @@
   const popoverKey = `usage-popover-${Math.random().toString(36).slice(2, 8)}`;
   const POPOVER_WIDTH = 'min(264px, calc(100vw - 20px))';
 
-  type UsageBrand = 'claude' | 'gemini' | 'default';
+  type UsageBrand = UsageSectionBrand;
 
   const OUTER_R = 8;
   const OUTER_CIRC = 2 * Math.PI * OUTER_R;
@@ -44,12 +46,22 @@
   const SINGLE_R = 7.5;
   const SINGLE_CIRC = 2 * Math.PI * SINGLE_R;
 
+  const antigravityDetected = $derived(
+    isAntigravityProviderDetected(store.providerModels, store.agents, store.integrations)
+  );
+  const claudeDetected = $derived(
+    isClaudeProviderDetected(store.providerModels, store.agents, store.integrations)
+  );
+
   const resolved = $derived(
     resolveModelUsage({
       agentId: store.activeAgentId,
       modelId: store.activeModel,
       providerModels: store.providerModels,
-      usage: store.antigravityUsage
+      usage: store.antigravityUsage,
+      claudeUsage: store.claudeUsage,
+      claudeDetected,
+      antigravityDetected
     })
   );
 
@@ -57,22 +69,14 @@
     formatModelLabel(store.activeModel, store.providerModels)
   );
 
-  function groupBrandOf(group: typeof resolved.activeGroup): UsageBrand {
-    if (isClaudeQuotaGroup(group)) return 'claude';
-    if (isGeminiQuotaGroup(group)) return 'gemini';
-    return 'default';
-  }
-
   const isDualRing = $derived(resolved.available && resolved.secondaryRingPct !== null);
-  const activeBrand = $derived<UsageBrand>(groupBrandOf(resolved.activeGroup));
+  const activeBrand = $derived<UsageBrand>(resolved.sections[0]?.brand ?? 'default');
   const activeModelBrand = $derived(getModelBrand(activeModelLabel || store.activeModel));
-  const allGroups = $derived(
-    resolved.activeGroup ? [resolved.activeGroup, ...resolved.otherGroups] : []
+  const anyUsageLoading = $derived(
+    store.antigravityUsageLoading || store.claudeUsageLoading
   );
 
-  const updatedLabel = $derived(
-    formatRelativeUpdated(store.antigravityUsage?.fetched_at)
-  );
+  const updatedLabel = $derived(formatRelativeUpdated(resolved.fetchedAt));
 
   function arcPct(pct: number): number {
     if (!Number.isFinite(pct) || pct <= 0) return 0;
@@ -106,13 +110,25 @@
 
   function refreshIfStale() {
     if (!resolved.supported) return;
-    const fetchedMs = store.antigravityUsage?.fetched_at
-      ? Date.parse(store.antigravityUsage.fetched_at)
-      : 0;
-    const stale =
-      !store.antigravityUsage || !Number.isFinite(fetchedMs) || Date.now() - fetchedMs > 60_000;
-    if (stale) {
-      void store.refreshAntigravityUsage(false);
+    if (antigravityDetected) {
+      const fetchedMs = store.antigravityUsage?.fetched_at
+        ? Date.parse(store.antigravityUsage.fetched_at)
+        : 0;
+      const stale =
+        !store.antigravityUsage || !Number.isFinite(fetchedMs) || Date.now() - fetchedMs > 60_000;
+      if (stale) {
+        void store.refreshAntigravityUsage(false);
+      }
+    }
+    if (claudeDetected) {
+      const fetchedMs = store.claudeUsage?.fetched_at
+        ? Date.parse(store.claudeUsage.fetched_at)
+        : 0;
+      const stale =
+        !store.claudeUsage || !Number.isFinite(fetchedMs) || Date.now() - fetchedMs > 60_000;
+      if (stale) {
+        void store.refreshClaudeUsage(false);
+      }
     }
   }
 
@@ -135,12 +151,12 @@
 
   function refreshUsage() {
     // aria-disabled instead of disabled so the focused button keeps focus while loading.
-    if (store.antigravityUsageLoading) return;
-    void store.refreshAntigravityUsage(true);
+    if (anyUsageLoading) return;
+    void store.refreshAllUsage(true);
   }
 
   function retryUsage(e: MouseEvent & { currentTarget: HTMLElement }) {
-    if (store.antigravityUsageLoading) return;
+    if (anyUsageLoading) return;
     // Retry unmounts with the error row; park focus on the host dialog so its focusout
     // handler doesn't read the dropped focus as "left the popover" and close it.
     e.currentTarget.closest<HTMLElement>('[role="dialog"]')?.focus();
@@ -177,10 +193,10 @@
     size="xs"
     variant="surface"
     ariaLabel="Refresh usage"
-    aria-disabled={store.antigravityUsageLoading ? true : undefined}
+    aria-disabled={anyUsageLoading ? true : undefined}
     onclick={refreshUsage}
   >
-    {#if store.antigravityUsageLoading}
+    {#if anyUsageLoading}
       <Spinner size={12} />
     {:else}
       <RefreshCw size={12} aria-hidden="true" />
@@ -189,110 +205,117 @@
 {/snippet}
 
 {#snippet usageBody()}
-  {#if resolved.supported && resolved.available && allGroups.length > 0}
-    {#each allGroups as group, groupIdx (group.name)}
-      {@const groupName = formatGroupDisplayName(group)}
-      {@const groupBrand = groupBrandOf(group)}
-      {@const isActiveGroup = groupIdx === 0}
-      {@const buckets = orderGroupBuckets(group.buckets)}
-      {#if groupIdx > 0}
+  {#if resolved.supported && resolved.sections.length > 0}
+    {#each resolved.sections as section, sectionIdx (section.id)}
+      {@const isActiveSection = sectionIdx === 0}
+      {@const sectionLoading =
+        section.id === 'claude' ? store.claudeUsageLoading : store.antigravityUsageLoading}
+      {@const sectionError =
+        section.id === 'claude'
+          ? store.claudeUsageError || section.error
+          : store.usageError || section.error}
+      {#if sectionIdx > 0}
         <div class="usage-divider"></div>
       {/if}
       <div
         class="usage-group"
-        class:claude={groupBrand === 'claude'}
-        class:gemini={groupBrand === 'gemini'}
+        class:claude={section.brand === 'claude'}
+        class:gemini={section.brand === 'gemini'}
       >
         <div class="usage-group-hdr">
           <div
             class="usage-group-title"
-            class:claude={groupBrand === 'claude'}
-            class:gemini={groupBrand === 'gemini'}
+            class:claude={section.brand === 'claude'}
+            class:gemini={section.brand === 'gemini'}
           >
-            {#if groupBrand === 'claude' || groupBrand === 'gemini'}
-              <BrandLogo brand={groupBrand} size={14} />
+            {#if section.brand === 'claude' || section.brand === 'gemini'}
+              <BrandLogo brand={section.brand} size={14} />
             {/if}
-            <span class="usage-group-name">{groupName}</span>
+            <span class="usage-group-name">{section.name}</span>
           </div>
-          {#if isActiveGroup}
+          {#if isActiveSection}
             {@render refreshButton()}
             <span class="sr-only" aria-live="polite">
-              {store.antigravityUsageLoading ? 'Refreshing usage data…' : ''}
+              {anyUsageLoading ? 'Refreshing usage data…' : ''}
             </span>
           {/if}
         </div>
 
-        <div class="usage-buckets">
-          {#each buckets as bucket, idx (bucket.id || `${bucket.window}-${idx}`)}
-            {@const used = Math.max(0, Math.min(100, Math.round(bucket.used_pct)))}
-            {@const winLabel = formatBucketShortName(bucket)}
-            {@const compactReset = formatCompactResetCountdown(bucket.reset_time)}
-            {@const fullReset = formatResetCountdown(bucket.reset_time)}
-            {@const colorVariant = isActiveGroup && isDualRing && idx === 1 ? 'secondary' : 'primary'}
-            {@const fillColor = barColor(used, groupBrand, colorVariant)}
-            <div class="usage-row">
-              <div class="usage-row-top">
-                <span class="usage-row-left">
-                  {#if isActiveGroup && isDualRing && idx < 2}
-                    <span
-                      class="usage-ring-swatch"
-                      class:inner={idx === 1}
-                      style:border-color={fillColor}
-                      aria-hidden="true"
-                    ></span>
-                  {/if}
-                  <span class="usage-row-name">{winLabel}</span>
-                  {#if compactReset}
-                    <span class="usage-row-reset" title={fullReset ?? undefined}>
-                      {compactReset}
+        {#if section.subgroups.length > 0}
+          <div class="usage-buckets">
+            {#each section.subgroups as subgroup, subIdx (`${section.id}-${subIdx}-${subgroup.label ?? 'primary'}`)}
+              {#if subgroup.label}
+                <div class="usage-subgroup-label">{subgroup.label}</div>
+              {/if}
+              {#each subgroup.buckets as bucket, idx (bucket.id || `${bucket.window}-${idx}`)}
+                {@const used = Math.max(0, Math.min(100, Math.round(bucket.used_pct)))}
+                {@const winLabel = formatBucketShortName(bucket)}
+                {@const compactReset = formatCompactResetCountdown(bucket.reset_time)}
+                {@const fullReset = formatResetCountdown(bucket.reset_time)}
+                {@const isPrimarySubgroup = isActiveSection && subIdx === 0}
+                {@const colorVariant =
+                  isPrimarySubgroup && isDualRing && idx === 1 ? 'secondary' : 'primary'}
+                {@const fillColor = barColor(used, section.brand, colorVariant)}
+                <div class="usage-row">
+                  <div class="usage-row-top">
+                    <span class="usage-row-left">
+                      {#if isPrimarySubgroup && isDualRing && idx < 2}
+                        <span
+                          class="usage-ring-swatch"
+                          class:inner={idx === 1}
+                          style:border-color={fillColor}
+                          aria-hidden="true"
+                        ></span>
+                      {/if}
+                      <span class="usage-row-name">{winLabel}</span>
+                      {#if compactReset}
+                        <span class="usage-row-reset" title={fullReset ?? undefined}>
+                          {compactReset}
+                        </span>
+                      {/if}
                     </span>
-                  {/if}
-                </span>
-                <span class="usage-row-pct">{used}%</span>
-              </div>
+                    <span class="usage-row-pct">{used}%</span>
+                  </div>
 
-              <div
-                class="usage-bar-track"
-                role="progressbar"
-                aria-valuenow={used}
-                aria-valuemin={0}
-                aria-valuemax={100}
-                aria-label={`${groupName} ${winLabel}: ${used}% used${fullReset ? `, ${fullReset}` : ''}`}
-              >
-                <div
-                  class="usage-bar-fill"
-                  style:width={`${used}%`}
-                  style:background={fillColor}
-                ></div>
-              </div>
-            </div>
-          {/each}
-        </div>
+                  <div
+                    class="usage-bar-track"
+                    role="progressbar"
+                    aria-valuenow={used}
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-label={`${section.name}${subgroup.label ? ` ${subgroup.label}` : ''} ${winLabel}: ${used}% used${fullReset ? `, ${fullReset}` : ''}`}
+                  >
+                    <div
+                      class="usage-bar-fill"
+                      style:width={`${used}%`}
+                      style:background={fillColor}
+                    ></div>
+                  </div>
+                </div>
+              {/each}
+            {/each}
+          </div>
+        {:else}
+          <div class="usage-empty" aria-live="polite">
+            {#if sectionLoading}
+              <span>Loading usage data…</span>
+            {:else if sectionError}
+              {@render usageErrorRow(sectionError)}
+            {:else if section.emptyMessage}
+              <span>{section.emptyMessage}</span>
+            {:else}
+              <span>Usage data is currently unavailable.</span>
+            {/if}
+          </div>
+        {/if}
       </div>
     {/each}
 
-    {#if store.usageError && !store.antigravityUsageLoading}
-      {@render usageErrorRow(store.usageError)}
-    {:else if updatedLabel}
+    {#if updatedLabel}
       <div class="usage-footer">
         <span>{updatedLabel}</span>
       </div>
     {/if}
-  {:else if resolved.supported}
-    <div class="usage-group-hdr">
-      <div class="usage-group-title">Usage</div>
-      {@render refreshButton()}
-    </div>
-
-    <div class="usage-empty" aria-live="polite">
-      {#if store.antigravityUsageLoading}
-        <span>Loading usage data…</span>
-      {:else if store.usageError || resolved.error}
-        {@render usageErrorRow(store.usageError || resolved.error || '')}
-      {:else}
-        <span>Usage data is currently unavailable.</span>
-      {/if}
-    </div>
   {:else}
     <div class="usage-group-hdr">
       <div class="usage-group-title">{store.activeAgent?.name ?? store.activeAgentId}</div>
@@ -306,7 +329,7 @@
 
     <div class="usage-empty" aria-live="polite">
       <span>
-        Live 5-hour and weekly quota breakdowns are currently available for Antigravity models.
+        Live 5-hour and weekly quota breakdowns are available for Antigravity and Claude Code subscriptions.
       </span>
     </div>
   {/if}
@@ -540,6 +563,15 @@
     display: flex;
     flex-direction: column;
     gap: 6px;
+  }
+
+  .usage-subgroup-label {
+    margin-top: 3px;
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--text-muted);
+    letter-spacing: 0.02em;
+    line-height: 1.2;
   }
 
   .usage-row {

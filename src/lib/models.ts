@@ -57,7 +57,7 @@ export type ModelBrand = 'gemini' | 'claude' | 'grok' | 'default';
 export function getModelBrand(modelIdOrLabel: string | null | undefined): ModelBrand {
   const s = (modelIdOrLabel || '').trim().toLowerCase();
   if (!s) return 'default';
-  if (/claude|sonnet|opus|haiku/i.test(s)) return 'claude';
+  if (/claude|fable|sonnet|opus|haiku/i.test(s)) return 'claude';
   if (/gemini|\b(neon|carbon|hydrogen|argon)\b/i.test(s)) return 'gemini';
   if (/grok/i.test(s)) return 'grok';
   return 'default';
@@ -79,7 +79,7 @@ export function isClaudeModel(model: {
   fallbackModelId?: string;
 }): boolean {
   const hay = `${model.id ?? ''} ${model.name ?? ''} ${model.key ?? ''} ${model.label ?? ''} ${model.fallbackModelId ?? ''}`;
-  return /\b(claude|opus|sonnet|haiku)\b/i.test(hay);
+  return /\b(claude|fable|opus|sonnet|haiku)\b/i.test(hay);
 }
 
 export function groupAntigravityModels(models: ProviderModelOption[]): ModelSelectGroup[] | null {
@@ -104,15 +104,68 @@ export function getAntigravityModels(
 }
 
 const ALIAS_LABELS: Record<string, string> = {
-  neon: 'Gemini 4 Neon',
   carbon: 'Gemini 4 Carbon',
+  neon: 'Gemini 4 Neon',
   hydrogen: 'Gemini 4 Hydrogen',
+  fable: 'Claude Fable',
   opus: 'Claude Opus',
   sonnet: 'Claude Sonnet',
   haiku: 'Claude Haiku',
   'mock-default': 'Mock ACP Agent',
   'mock-fast': 'Mock Fast'
 };
+
+const DEFAULT_CLAUDE_EFFORTS: EffortLevel[] = ['low', 'medium', 'high', 'xhigh', 'max'];
+
+function modelPowerRank(fam: ModelFamily): number {
+  const hay = `${fam.label} ${fam.key} ${fam.fallbackModelId}`.toLowerCase();
+  // Gemini tiers (strongest first: Carbon -> Neon -> Hydrogen)
+  if (/\bcarbon\b/.test(hay)) return 0;
+  if (/\bneon\b/.test(hay)) return 1;
+  if (/\bhydrogen\b/.test(hay)) return 2;
+  if (/\bgemini\b/.test(hay)) return 3;
+  // Claude tiers (strongest first: Fable -> Opus -> Sonnet -> Haiku)
+  if (/\bfable\b/.test(hay)) return 10;
+  if (/\bopus\b/.test(hay)) return 11;
+  if (/\bsonnet\b/.test(hay)) return 12;
+  if (/\bhaiku\b/.test(hay)) return 13;
+  if (/\bclaude\b/.test(hay)) return 14;
+  return 20;
+}
+
+export function sortModelFamiliesByPower(families: ModelFamily[]): ModelFamily[] {
+  return families
+    .map((fam, idx) => ({ fam, idx, rank: modelPowerRank(fam) }))
+    .sort((a, b) => a.rank - b.rank || a.idx - b.idx)
+    .map((entry) => entry.fam);
+}
+
+function buildStaticClaudeFamily(
+  alias: string,
+  label: string,
+  agentId: string,
+  isDefault: boolean
+): ModelFamily {
+  const variants: Partial<Record<EffortLevel, string>> = {};
+  const supportedEfforts: EffortVariant[] = DEFAULT_CLAUDE_EFFORTS.map((level) => {
+    const modelId = `${alias}-${level}`;
+    variants[level] = modelId;
+    return {
+      id: level,
+      label: formatEffortLabel(level),
+      modelId
+    };
+  });
+  return {
+    key: familyKey(label),
+    label,
+    agentId,
+    isDefault,
+    variants,
+    supportedEfforts,
+    fallbackModelId: `${alias}-medium`
+  };
+}
 
 function normalizeEffortToken(raw: string): EffortLevel | null {
   const lower = raw.trim().toLowerCase().replace(/[\s_-]+/g, '');
@@ -274,7 +327,27 @@ export function buildModelFamiliesForAgent(
   if (id === 'claude' || id === 'claude-cli') {
     const live = providerModels?.claude_code?.models ?? [];
     if (live.length > 0) {
-      const fams = groupOptionsIntoFamilies(live, id);
+      const fams = sortModelFamiliesByPower(groupOptionsIntoFamilies(live, id)).map((fam) => {
+        if (fam.supportedEfforts.length >= 2) return fam;
+        // Ensure Claude aliases always expose reasoning effort stops even if a static/legacy list returned bare IDs.
+        const base = parseModelEffort(fam.fallbackModelId).baseName.toLowerCase();
+        const alias = ['fable', 'opus', 'sonnet', 'haiku'].find(
+          (tier) => base.includes(tier) || fam.fallbackModelId.toLowerCase() === tier
+        );
+        if (!alias) return fam;
+        const variants: Partial<Record<EffortLevel, string>> = {};
+        const supportedEfforts: EffortVariant[] = DEFAULT_CLAUDE_EFFORTS.map((level) => {
+          const modelId = `${alias}-${level}`;
+          variants[level] = modelId;
+          return { id: level, label: formatEffortLabel(level), modelId };
+        });
+        return {
+          ...fam,
+          variants,
+          supportedEfforts,
+          fallbackModelId: `${alias}-medium`
+        };
+      });
       if (!fams.some((f) => f.isDefault) && fams.length > 0) {
         const sonnet = fams.find((f) => /sonnet/i.test(f.label));
         (sonnet ?? fams[0]).isDefault = true;
@@ -282,40 +355,17 @@ export function buildModelFamiliesForAgent(
       return fams;
     }
     return [
-      {
-        key: 'claude-sonnet',
-        label: 'Claude Sonnet',
-        agentId: id,
-        isDefault: true,
-        variants: {},
-        supportedEfforts: [],
-        fallbackModelId: 'sonnet'
-      },
-      {
-        key: 'claude-opus',
-        label: 'Claude Opus',
-        agentId: id,
-        isDefault: false,
-        variants: {},
-        supportedEfforts: [],
-        fallbackModelId: 'opus'
-      },
-      {
-        key: 'claude-haiku',
-        label: 'Claude Haiku',
-        agentId: id,
-        isDefault: false,
-        variants: {},
-        supportedEfforts: [],
-        fallbackModelId: 'haiku'
-      }
+      buildStaticClaudeFamily('fable', 'Claude Fable', id, false),
+      buildStaticClaudeFamily('opus', 'Claude Opus', id, false),
+      buildStaticClaudeFamily('sonnet', 'Claude Sonnet', id, true),
+      buildStaticClaudeFamily('haiku', 'Claude Haiku', id, false)
     ];
   }
 
   if (id === 'agy') {
     const live = getAntigravityModels(providerModels)?.models ?? [];
     if (live.length > 0) {
-      const fams = groupOptionsIntoFamilies(live, 'agy');
+      const fams = sortModelFamiliesByPower(groupOptionsIntoFamilies(live, 'agy'));
       if (!fams.some((f) => f.isDefault) && fams.length > 0) {
         const neon = fams.find((f) => /neon/i.test(f.label));
         (neon ?? fams[0]).isDefault = true;
@@ -324,15 +374,6 @@ export function buildModelFamiliesForAgent(
     }
     return [
       {
-        key: 'gemini-4-neon',
-        label: 'Gemini 4 Neon',
-        agentId: 'agy',
-        isDefault: true,
-        variants: {},
-        supportedEfforts: [],
-        fallbackModelId: 'neon'
-      },
-      {
         key: 'gemini-4-carbon',
         label: 'Gemini 4 Carbon',
         agentId: 'agy',
@@ -340,6 +381,15 @@ export function buildModelFamiliesForAgent(
         variants: {},
         supportedEfforts: [],
         fallbackModelId: 'carbon'
+      },
+      {
+        key: 'gemini-4-neon',
+        label: 'Gemini 4 Neon',
+        agentId: 'agy',
+        isDefault: true,
+        variants: {},
+        supportedEfforts: [],
+        fallbackModelId: 'neon'
       },
       {
         key: 'gemini-4-hydrogen',
@@ -551,7 +601,7 @@ export function findFamilyForModel(
 
   // Cross-provider Claude tier fallback (e.g. "claude-opus-5-5-high" -> "Claude Opus")
   const parsedLower = parsed.baseName.toLowerCase();
-  for (const tier of ['opus', 'sonnet', 'haiku']) {
+  for (const tier of ['fable', 'opus', 'sonnet', 'haiku']) {
     if (parsedLower.includes(tier)) {
       const match = ordered.find((f) => f.label.toLowerCase().includes(tier));
       if (match) return match;

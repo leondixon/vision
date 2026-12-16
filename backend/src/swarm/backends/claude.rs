@@ -113,6 +113,15 @@ pub async fn run_claude_turn(
                     }
                 }
                 "rate_limit_event" => {
+                    if let Some(info) = v.get("rate_limit_info") {
+                        if let Some(parsed) =
+                            crate::integrations::parse_claude_rate_limit_info(info)
+                        {
+                            tokio::spawn(async move {
+                                crate::integrations::record_claude_usage(parsed).await;
+                            });
+                        }
+                    }
                     if let Some(five_h) = v.pointer("/rate_limit_info/unifiedWindows/five_hour") {
                         let util = five_h
                             .get("utilization")

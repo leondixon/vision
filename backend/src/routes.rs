@@ -216,6 +216,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/integrations/models", get(integrations_models))
         .route("/api/integrations/test", post(test_integration))
         .route("/api/integrations/antigravity/usage", get(antigravity_usage))
+        .route("/api/integrations/claude/usage", get(claude_usage))
         // External Integrations (Linear, Slack, Browser)
         .route(
             "/api/integrations/external/status",
@@ -3177,6 +3178,15 @@ async fn antigravity_usage(
 ) -> Response {
     let settings = state.db.get_settings().unwrap_or_default();
     let res = integrations::fetch_antigravity_usage(&settings, q.refresh).await;
+    Json(res).into_response()
+}
+
+async fn claude_usage(
+    State(state): State<AppState>,
+    Query(q): Query<RefreshQuery>,
+) -> Response {
+    let settings = state.db.get_settings().unwrap_or_default();
+    let res = state.acp_manager.fetch_claude_usage(&settings, q.refresh).await;
     Json(res).into_response()
 }
 

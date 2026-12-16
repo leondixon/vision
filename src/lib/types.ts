@@ -548,6 +548,7 @@ export type ServerWsEvent =
       type: 'skills:updated';
       payload: { agent_id: string; workspace_dir: string; skills: SkillInfo[] };
     }
+  | { type: 'usage:claude_updated'; payload: AntigravityUsageResponse }
   | { type: 'terminal:output'; payload: { id: string; data_b64: string } }
   | { type: 'terminal:exit'; payload: { id: string; exit_code: number | null } };
 
