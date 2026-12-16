@@ -62,6 +62,18 @@ export interface SlashSkillSegment {
   skill?: SkillInfo;
 }
 
+/** True when a skill name refers to the built-in/project `/clank` skill. */
+export function isClankSkillName(name: string | null | undefined): boolean {
+  return (name ?? '').trim().toLowerCase() === 'clank';
+}
+
+/** True when tokenized composer segments include an active `/clank` skill token. */
+export function hasClankSkillSegment(
+  segments: ReadonlyArray<{ skill?: { name: string } }>
+): boolean {
+  return segments.some((seg) => isClankSkillName(seg.skill?.name));
+}
+
 /**
  * Replace the active `/query` token with `/<skill.name> ` and return the new
  * draft text and caret position.

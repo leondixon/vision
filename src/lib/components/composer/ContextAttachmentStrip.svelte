@@ -216,6 +216,7 @@
 <style>
   .ctx-strip,
   .att-strip {
+    position: relative;
     display: flex;
     flex-wrap: wrap;
     gap: 6px;

@@ -2,6 +2,8 @@ import { describe, expect, test } from 'bun:test';
 import {
   applySlashSkillSelection,
   filterSlashSkills,
+  hasClankSkillSegment,
+  isClankSkillName,
   matchSlashTrigger,
   tokenizeSlashSkills
 } from '../src/lib/slashSkills';
@@ -130,5 +132,35 @@ describe('tokenizeSlashSkills', () => {
   test('returns plain text when no skills are loaded', () => {
     expect(tokenizeSlashSkills('/spec hello', [])).toEqual([{ text: '/spec hello' }]);
     expect(tokenizeSlashSkills('', SAMPLE_SKILLS)).toEqual([]);
+  });
+});
+
+describe('clank skill detection', () => {
+  const WITH_CLANK: SkillInfo[] = [
+    ...SAMPLE_SKILLS,
+    {
+      name: 'clank',
+      description: 'Launch a multi-provider Clank',
+      source: 'builtin',
+      path: '/repo/.agents/skills/clank/SKILL.md'
+    }
+  ];
+
+  test('isClankSkillName matches case-insensitively and ignores other skills', () => {
+    expect(isClankSkillName('clank')).toBe(true);
+    expect(isClankSkillName('CLANK')).toBe(true);
+    expect(isClankSkillName(' clank ')).toBe(true);
+    expect(isClankSkillName('spec')).toBe(false);
+    expect(isClankSkillName('clankers')).toBe(false);
+    expect(isClankSkillName(undefined)).toBe(false);
+  });
+
+  test('hasClankSkillSegment detects /clank tokens regardless of position or casing', () => {
+    expect(hasClankSkillSegment(tokenizeSlashSkills('/clank ship the feature', WITH_CLANK))).toBe(true);
+    expect(hasClankSkillSegment(tokenizeSlashSkills('please /CLANK this', WITH_CLANK))).toBe(true);
+    expect(hasClankSkillSegment(tokenizeSlashSkills('/spec then /clank.', WITH_CLANK))).toBe(true);
+    expect(hasClankSkillSegment(tokenizeSlashSkills('/spec build login', WITH_CLANK))).toBe(false);
+    expect(hasClankSkillSegment(tokenizeSlashSkills('see /Users/clank/file', WITH_CLANK))).toBe(false);
+    expect(hasClankSkillSegment(tokenizeSlashSkills('https://example.com/clank', WITH_CLANK))).toBe(false);
   });
 });
