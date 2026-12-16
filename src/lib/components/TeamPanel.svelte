@@ -33,6 +33,7 @@
     personaId: string | null;
     startNew: boolean;
     draft?: PersonaBuilderDraft | null;
+    draftId?: string | null;
   } | null>(null);
   let scrollEl = $state<HTMLDivElement | null>(null);
 
@@ -157,7 +158,8 @@
   <TeamPersonaBuilder
     canGoBack={teamStore.personas.length > 0}
     onBack={closeBuilder}
-    onOpenManualForm={(draft) => (personaModal = { personaId: null, startNew: true, draft })}
+    onOpenManualForm={(draft, draftId) =>
+      (personaModal = { personaId: null, startNew: true, draft, draftId })}
   />
 {:else}
 <div class="team-panel">
@@ -283,7 +285,9 @@
     startNew={personaModal.startNew}
     initialDraft={personaModal.draft ?? null}
     onCreated={(created) => {
+      const sourceDraftId = personaModal?.draftId ?? null;
       personaModal = null;
+      if (sourceDraftId) teamStore.discardDraft(sourceDraftId);
       store.openTeam(created.id);
     }}
     onClose={() => (personaModal = null)}

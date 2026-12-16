@@ -122,7 +122,7 @@
       title=""
       aria-current={teamView ? 'page' : undefined}
       data-tip={teamView ? 'Back to chat' : 'Bots'}
-      onclick={() => (teamView ? store.showChatWorkspace() : store.openTeam('all'))}
+      onclick={() => (teamView ? store.showChatWorkspace() : store.showTeamWorkspace())}
     >
       <Users size={16} aria-hidden="true" />
       {#if teamStore.pendingCount > 0}

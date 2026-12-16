@@ -1,5 +1,6 @@
 <script lang="ts">
   import RobotAvatar from '../RobotAvatar.svelte';
+  import { draftDisplayName } from '../../botDrafts';
   import { store } from '../../stores/app.svelte';
   import { teamStore } from '../../stores/team.svelte';
   import type { SwarmMeta } from '../../swarmTypes';
@@ -31,9 +32,25 @@
 {:else if view === 'team'}
   <nav class="titlebar-breadcrumb" aria-label="Current view">
     {#if teamStore.builderVisible}
+      {@const activeDraft = teamStore.activeDraft}
       <span class="crumb-project">Bots</span>
       <span class="crumb-sep" aria-hidden="true">›</span>
-      <span class="crumb-chat" aria-current="page">New Bot</span>
+      {#if activeDraft?.currentDraft}
+        <RobotAvatar
+          avatar={activeDraft.currentDraft.avatar}
+          name={activeDraft.currentDraft.name}
+          initials={activeDraft.currentDraft.initials ?? undefined}
+          accent={activeDraft.currentDraft.accent ?? '#5e6ad2'}
+          size={16}
+          rounded="rounded"
+        />
+      {/if}
+      <span class="crumb-chat" aria-current="page">
+        {activeDraft ? draftDisplayName(activeDraft) : 'New Bot'}
+      </span>
+      {#if activeDraft && !activeDraft.createdPersona}
+        <span class="crumb-draft">Draft</span>
+      {/if}
     {:else if teamPersona}
       <span class="crumb-project">Bots</span>
       <span class="crumb-sep" aria-hidden="true">›</span>
@@ -125,6 +142,18 @@
     white-space: nowrap;
     font-weight: 500;
     color: var(--text-primary);
+  }
+
+  .crumb-draft {
+    flex: none;
+    padding: 1px 6px;
+    border-radius: 999px;
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    text-transform: uppercase;
+    background: var(--warning-soft);
+    color: var(--warning);
   }
 
   @media (max-width: 680px) {

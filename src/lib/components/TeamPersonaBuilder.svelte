@@ -15,19 +15,16 @@
     SlidersHorizontal,
     Sparkles,
     Square,
+    Trash2,
     UserPlus
   } from 'lucide-svelte';
-  import { onDestroy, tick } from 'svelte';
+  import { tick } from 'svelte';
+  import { draftDisplayName } from '../botDrafts';
   import { renderMarkdown } from '../markdown';
   import { store } from '../stores/app.svelte';
   import { teamStore } from '../stores/team.svelte';
   import { formatScheduleInterval, personaRuntimeLabel } from '../teamDisplay';
-  import type {
-    PersonaBuilderDraft,
-    PersonaBuilderMessage,
-    TeamPersona,
-    UpsertPersonaInput
-  } from '../teamTypes';
+  import type { PersonaBuilderDraft, TeamPersona } from '../teamTypes';
   import RobotAvatar from './RobotAvatar.svelte';
 
   interface Props {
@@ -35,19 +32,10 @@
     canGoBack?: boolean;
     onBack?: () => void;
     /** Open the manual persona form, optionally prefilled with the current chat draft. */
-    onOpenManualForm?: (draft?: PersonaBuilderDraft | null) => void;
+    onOpenManualForm?: (draft?: PersonaBuilderDraft | null, draftId?: string | null) => void;
   }
 
   let { canGoBack = false, onBack, onOpenManualForm }: Props = $props();
-
-  interface BuilderEntry {
-    id: string;
-    role: 'user' | 'assistant';
-    content: string;
-    draft?: PersonaBuilderDraft | null;
-    suggestions?: string[];
-    createdPersona?: TeamPersona | null;
-  }
 
   const STARTER_PROMPTS = [
     'Build a PR & code reviewer who catches bugs and reliability risks',
@@ -56,26 +44,23 @@
     'Build a Release Ops watcher for CI failures and deploys'
   ];
 
-  function newSessionId(): string {
-    return typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-      ? crypto.randomUUID()
-      : `bld-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-  }
-
-  let sessionId = $state(newSessionId());
-  let entries = $state<BuilderEntry[]>([]);
-  let currentDraft = $state<PersonaBuilderDraft | null>(null);
-  let createdPersona = $state<TeamPersona | null>(null);
-  let inputText = $state('');
-  let thinking = $state(false);
-  let creating = $state(false);
-  let errorText = $state<string | null>(null);
+  let freshInputText = $state('');
   let scrollEl = $state<HTMLDivElement | null>(null);
   let composerEl = $state<HTMLTextAreaElement | null>(null);
-  let abortCtrl: AbortController | null = null;
-  let seq = 0;
+
+  const activeDraft = $derived(teamStore.activeDraft);
+  const entries = $derived(activeDraft?.entries ?? []);
+  const currentDraft = $derived(activeDraft?.currentDraft ?? null);
+  const createdPersona = $derived(activeDraft?.createdPersona ?? null);
+  const thinking = $derived(activeDraft?.thinking ?? false);
+  const creating = $derived(activeDraft?.creating ?? false);
+  const errorText = $derived(activeDraft?.errorText ?? null);
+  const inputText = $derived(activeDraft ? activeDraft.inputText : freshInputText);
 
   const lastEntry = $derived(entries.length > 0 ? entries[entries.length - 1] : null);
+  const canRetry = $derived(
+    Boolean(activeDraft && !thinking && !creating && !createdPersona && lastEntry?.role === 'user')
+  );
   const activeSuggestions = $derived.by(() => {
     if (thinking || creating || createdPersona) return [];
     if (entries.length === 0) return STARTER_PROMPTS;
@@ -85,9 +70,13 @@
     return [];
   });
 
-  onDestroy(() => {
-    abortCtrl?.abort();
-  });
+  function setInputText(value: string) {
+    if (activeDraft) {
+      teamStore.updateDraftInput(activeDraft.id, value);
+    } else {
+      freshInputText = value;
+    }
+  }
 
   async function scrollToBottom() {
     await tick();
@@ -96,41 +85,31 @@
     }
   }
 
-  function resetBuilder() {
-    abortCtrl?.abort();
-    abortCtrl = null;
-    sessionId = newSessionId();
-    entries = [];
-    currentDraft = null;
-    createdPersona = null;
-    inputText = '';
-    thinking = false;
-    creating = false;
-    errorText = null;
+  $effect(() => {
+    void activeDraft?.id;
+    void entries.length;
+    void thinking;
+    void creating;
+    void scrollToBottom();
+  });
+
+  function discardCurrentDraft() {
+    if (activeDraft) {
+      teamStore.discardDraft(activeDraft.id);
+    }
+    freshInputText = '';
+    requestAnimationFrame(() => composerEl?.focus());
+  }
+
+  function startNewDraft() {
+    teamStore.openPersonaBuilder();
+    freshInputText = '';
     requestAnimationFrame(() => composerEl?.focus());
   }
 
   function stopThinking() {
-    abortCtrl?.abort();
-    abortCtrl = null;
-    thinking = false;
-  }
-
-  function draftToInput(draft: PersonaBuilderDraft): UpsertPersonaInput {
-    return {
-      name: draft.name.trim(),
-      role: draft.role.trim(),
-      initials: draft.initials?.trim() || undefined,
-      accent: draft.accent?.trim() || undefined,
-      avatar: draft.avatar ?? undefined,
-      systemPrompt: draft.systemPrompt.trim(),
-      enabled: draft.enabled,
-      scheduleMinutes: draft.scheduleMinutes,
-      sources: draft.sources,
-      runtime: draft.runtime,
-      agentId: draft.runtime === 'acp' ? draft.agentId : null,
-      model: draft.runtime === 'llm' ? null : draft.model
-    };
+    if (!activeDraft) return;
+    teamStore.stopDraftThinking(activeDraft.id);
   }
 
   function draftRuntimeLabel(draft: PersonaBuilderDraft): string {
@@ -170,99 +149,28 @@
   }
 
   async function createFromDraft(draft: PersonaBuilderDraft) {
-    if (creating || createdPersona) return;
-    creating = true;
-    errorText = null;
-    try {
-      // Keep builder visible while the "Created!" card renders even when persona count goes 0 -> 1.
-      teamStore.openPersonaBuilder();
-      const persona = await teamStore.createPersona(draftToInput(draft));
-      createdPersona = persona;
-      entries = [
-        ...entries,
-        {
-          id: `created-${++seq}`,
-          role: 'assistant',
-          content: `**${persona.name}** (${persona.role}) is live in your bots! You can open their workspace to message them, run a check, or refine their setup anytime.`,
-          createdPersona: persona
-        }
-      ];
-      store.showToast(`Created ${persona.name}`, { variant: 'success' });
-      await scrollToBottom();
-    } catch (err) {
-      errorText = err instanceof Error && err.message ? err.message : 'Failed to create bot';
-      store.showToast(errorText, { variant: 'error' });
-    } finally {
-      creating = false;
-    }
+    if (!activeDraft || creating || createdPersona) return;
+    await teamStore.createPersonaFromDraft(activeDraft.id, draft);
+    await scrollToBottom();
   }
 
   async function sendMessage(rawText?: string) {
+    const fromComposer = rawText === undefined;
     const text = (rawText ?? inputText).trim();
     if (!text || thinking || creating) return;
 
-    if (createdPersona) {
-      // Starting fresh after a previous persona was created
-      createdPersona = null;
-      currentDraft = null;
-      entries = [];
-      sessionId = newSessionId();
+    const targetDraftId = activeDraft?.id ?? null;
+    if (fromComposer && !targetDraftId) {
+      freshInputText = '';
     }
 
-    errorText = null;
-    if (rawText === undefined) inputText = '';
+    await teamStore.sendBuilderMessage(text, targetDraftId, { clearInput: fromComposer });
+    requestAnimationFrame(() => composerEl?.focus());
+  }
 
-    const userEntry: BuilderEntry = {
-      id: `user-${++seq}`,
-      role: 'user',
-      content: text
-    };
-    entries = [...entries, userEntry];
-    await scrollToBottom();
-
-    const history: PersonaBuilderMessage[] = entries
-      .filter((e) => !e.createdPersona)
-      .map((e) => ({ role: e.role, content: e.content }));
-
-    const ctrl = new AbortController();
-    abortCtrl = ctrl;
-    thinking = true;
-
-    try {
-      const res = await teamStore.personaBuilderChat(
-        {
-          sessionId,
-          messages: history,
-          draft: currentDraft
-        },
-        ctrl.signal
-      );
-
-      if (res.draft) {
-        currentDraft = res.draft;
-      }
-
-      const assistantEntry: BuilderEntry = {
-        id: `asst-${++seq}`,
-        role: 'assistant',
-        content: res.reply,
-        draft: res.draft,
-        suggestions: res.suggestions
-      };
-      entries = [...entries, assistantEntry];
-      await scrollToBottom();
-
-      if (res.createNow && res.draft) {
-        await createFromDraft(res.draft);
-      }
-    } catch (err: any) {
-      if (err?.name === 'AbortError') return;
-      errorText = err instanceof Error && err.message ? err.message : 'Could not reach Bot Builder';
-    } finally {
-      if (abortCtrl === ctrl) abortCtrl = null;
-      thinking = false;
-      requestAnimationFrame(() => composerEl?.focus());
-    }
+  function retryLastPrompt() {
+    if (!activeDraft) return;
+    void teamStore.retryBuilderDraft(activeDraft.id);
   }
 
   function handleComposerKeydown(e: KeyboardEvent) {
@@ -294,21 +202,57 @@
               <ArrowLeft size={13} aria-hidden="true" />
             </button>
           {/if}
-          <span class="bh-icon" aria-hidden="true">
-            <Sparkles size={16} />
-          </span>
+          {#if currentDraft}
+            <RobotAvatar
+              avatar={currentDraft.avatar}
+              name={currentDraft.name}
+              initials={currentDraft.initials ?? undefined}
+              accent={currentDraft.accent ?? '#5e6ad2'}
+              size={36}
+              rounded="rounded"
+            />
+          {:else}
+            <span class="bh-icon" aria-hidden="true">
+              <Sparkles size={16} />
+            </span>
+          {/if}
           <div class="bh-text">
-            <h1 id="persona-builder-heading" class="bh-title">New Bot</h1>
-            <p class="bh-sub">Describe the bot you want — refine together in chat, then create.</p>
+            <div class="bh-title-row">
+              <h1 id="persona-builder-heading" class="bh-title">
+                {activeDraft ? draftDisplayName(activeDraft) : 'New Bot'}
+              </h1>
+              {#if activeDraft && !createdPersona}
+                <span class="draft-pill">Draft</span>
+              {/if}
+            </div>
+            <p class="bh-sub">
+              {#if thinking}
+                Shaping your bot — safe to switch back to a chat while it works.
+              {:else if currentDraft && !createdPersona}
+                {currentDraft.role} — refine together in chat, then create.
+              {:else}
+                Describe the bot you want — refine together in chat, then create.
+              {/if}
+            </p>
           </div>
         </div>
         <div class="bh-actions">
-          {#if entries.length > 0}
+          {#if activeDraft && !createdPersona}
             <button
               type="button"
               class="tool-btn"
-              onclick={resetBuilder}
+              onclick={discardCurrentDraft}
               disabled={creating}
+              title="Discard this draft bot"
+            >
+              <Trash2 size={12} aria-hidden="true" />
+              <span>Discard draft</span>
+            </button>
+          {:else if createdPersona}
+            <button
+              type="button"
+              class="tool-btn"
+              onclick={startNewDraft}
               title="Start a fresh bot chat"
             >
               <RotateCcw size={12} aria-hidden="true" />
@@ -320,7 +264,7 @@
               type="button"
               class="tool-btn"
               aria-haspopup="dialog"
-              onclick={() => onOpenManualForm?.(currentDraft)}
+              onclick={() => onOpenManualForm?.(currentDraft, activeDraft?.id ?? null)}
               title="Configure bot fields manually"
             >
               <SlidersHorizontal size={12} aria-hidden="true" />
@@ -451,7 +395,7 @@
                           type="button"
                           class="card-btn secondary"
                           disabled={creating}
-                          onclick={() => onOpenManualForm?.(draft)}
+                          onclick={() => onOpenManualForm?.(draft, activeDraft?.id ?? null)}
                         >
                           <Pencil size={11} aria-hidden="true" />
                           <span>Edit details</span>
@@ -509,7 +453,7 @@
                         <span>Open {persona.name}</span>
                         <ArrowUpRight size={12} aria-hidden="true" />
                       </button>
-                      <button type="button" class="card-btn secondary" onclick={resetBuilder}>
+                      <button type="button" class="card-btn secondary" onclick={startNewDraft}>
                         <Plus size={12} aria-hidden="true" />
                         <span>Create another</span>
                       </button>
@@ -541,7 +485,23 @@
         {/if}
 
         {#if errorText}
-          <p class="builder-error" role="alert">{errorText}</p>
+          <div class="builder-error-row" role="alert">
+            <p class="builder-error">{errorText}</p>
+            {#if canRetry}
+              <button type="button" class="tool-btn" onclick={retryLastPrompt}>
+                <RotateCcw size={11} aria-hidden="true" />
+                <span>Retry</span>
+              </button>
+            {/if}
+          </div>
+        {:else if canRetry}
+          <div class="retry-row">
+            <span class="retry-hint">Draft interrupted before the builder replied.</span>
+            <button type="button" class="tool-btn" onclick={retryLastPrompt}>
+              <RotateCcw size={11} aria-hidden="true" />
+              <span>Continue shaping</span>
+            </button>
+          </div>
         {/if}
       </div>
     </div>
@@ -575,7 +535,8 @@
             ? `Refine ${currentDraft.name} (rename, change cadence, add rules, or say "create it")…`
             : 'Describe the bot you want to create…'}
           aria-describedby="persona-builder-hint"
-          bind:value={inputText}
+          value={inputText}
+          oninput={(e) => setInputText(e.currentTarget.value)}
           onkeydown={handleComposerKeydown}
         ></textarea>
         <span id="persona-builder-hint" class="sr-only">
@@ -676,12 +637,37 @@
     min-width: 0;
   }
 
+  .bh-title-row {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+  }
+
   .bh-title {
     margin: 0;
     font-size: 16px;
     font-weight: 650;
     color: var(--text-strong);
     letter-spacing: -0.01em;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .draft-pill {
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    height: 18px;
+    padding: 0 7px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    text-transform: uppercase;
+    background: var(--warning-soft);
+    color: var(--warning);
   }
 
   .bh-sub {
@@ -1026,13 +1012,36 @@
     color: #ffffff;
   }
 
-  .builder-error {
-    margin: 0;
+  .builder-error-row,
+  .retry-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
     padding: 8px 11px;
     border-radius: 8px;
+    font-size: 12px;
+  }
+
+  .builder-error-row {
     background: var(--danger-soft);
     color: var(--danger);
-    font-size: 12px;
+  }
+
+  .builder-error {
+    margin: 0;
+    flex: 1;
+    min-width: 0;
+  }
+
+  .retry-row {
+    background: var(--bg-surface);
+    color: var(--text-secondary);
+  }
+
+  .retry-hint {
+    flex: 1;
+    min-width: 0;
   }
 
   /* --- Bottom Composer --- */

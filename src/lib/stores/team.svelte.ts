@@ -1,4 +1,14 @@
 import {
+  createBotDraftSession,
+  draftDisplayName,
+  draftToPersonaInput,
+  loadBotDraftSessions,
+  newBuilderId,
+  saveBotDraftSessions,
+  type BotDraftEntry,
+  type BotDraftSession
+} from '../botDrafts';
+import {
   DEFAULT_TEAM_BRAIN_CONFIG,
   apiCreatePersona,
   apiDeletePersona,
@@ -27,6 +37,8 @@ import {
 import type {
   PersonaBuilderChatInput,
   PersonaBuilderChatResponse,
+  PersonaBuilderDraft,
+  PersonaBuilderMessage,
   PostAsPersonaInput,
   TeamActionCard,
   TeamBrainConfig,
@@ -45,6 +57,12 @@ import type {
 } from '../teamTypes';
 
 export type * from '../teamTypes';
+export type { BotDraftEntry, BotDraftSession } from '../botDrafts';
+
+export type BotDraftEvent =
+  | { kind: 'draft_ready'; draftId: string; name: string }
+  | { kind: 'draft_created'; draftId: string; persona: TeamPersona }
+  | { kind: 'draft_error'; draftId: string; message: string };
 
 /** @deprecated legacy alias until the Team panel renders store.personas */
 export type PersonaId = string;
@@ -109,6 +127,8 @@ class TeamStore {
   chatOutcomes = $state<TeamChatOutcome[]>([]);
   selectedPersona = $state<string>('all');
   builderOpen = $state(false);
+  draftSessions = $state<BotDraftSession[]>(loadBotDraftSessions());
+  activeDraftId = $state<string | null>(null);
   brainConfig = $state<TeamBrainConfig>(loadBrainConfig());
   connectionStatus = $state<TeamConnectionStatus>('disconnected');
   connectionError = $state<string | null>(null);
@@ -136,6 +156,8 @@ class TeamStore {
   /** Bumped on every WS runner / persona-reply event so in-flight POST handlers can detect races. */
   private runnerSeq = new Map<string, number>();
   private personaReplySeq = 0;
+  private draftAborts = new Map<string, AbortController>();
+  private draftListeners = new Set<(event: BotDraftEvent) => void>();
 
   private personasView = $derived.by(() =>
     this.rawPersonas.map((p) =>
@@ -153,10 +175,29 @@ class TeamStore {
     return this.runningPersonaIds.length > 0;
   }
 
+  /** Active drafts shown in the Bots sidebar (excludes finalized sessions). */
+  get sidebarDrafts(): BotDraftSession[] {
+    return this.draftSessions.filter((d) => !d.createdPersona);
+  }
+
+  get activeDraft(): BotDraftSession | null {
+    if (!this.activeDraftId) return null;
+    return this.draftSessions.find((d) => d.id === this.activeDraftId) ?? null;
+  }
+
+  get hasUnreadDrafts(): boolean {
+    return this.draftSessions.some((d) => !d.createdPersona && d.hasUnread);
+  }
+
+  get hasActiveDraftWork(): boolean {
+    return this.draftSessions.some((d) => !d.createdPersona && (d.thinking || d.creating));
+  }
+
   /** The builder doubles as the empty state, so it shows with zero personas even when not opened. */
   get builderVisible(): boolean {
     return (
       this.builderOpen ||
+      this.activeDraftId !== null ||
       (!this.isLoading &&
         this.personas.length === 0 &&
         this.selectedPersona === 'all' &&
@@ -273,15 +314,165 @@ class TeamStore {
   setFilter(filter: string): void {
     this.selectedPersona = filter;
     this.builderOpen = false;
+    this.activeDraftId = null;
+    this.pruneCompletedDrafts();
   }
 
   openPersonaBuilder(): void {
     this.selectedPersona = 'all';
+    this.activeDraftId = null;
     this.builderOpen = true;
+    this.pruneCompletedDrafts();
+  }
+
+  openDraft(draftId: string): void {
+    const exists = this.draftSessions.some((d) => d.id === draftId);
+    this.selectedPersona = 'all';
+    this.builderOpen = true;
+    this.activeDraftId = exists ? draftId : null;
+    if (exists) {
+      this.patchDraft(draftId, { hasUnread: false });
+    }
+    this.pruneCompletedDrafts(this.activeDraftId);
   }
 
   closePersonaBuilder(): void {
     this.builderOpen = false;
+    this.activeDraftId = null;
+    this.pruneCompletedDrafts();
+  }
+
+  markActiveDraftSeen(): void {
+    if (!this.activeDraftId) return;
+    const draft = this.draftSessions.find((d) => d.id === this.activeDraftId);
+    if (!draft?.hasUnread) return;
+    this.patchDraft(draft.id, { hasUnread: false });
+  }
+
+  onDraftEvent(listener: (event: BotDraftEvent) => void): () => void {
+    this.draftListeners.add(listener);
+    return () => {
+      this.draftListeners.delete(listener);
+    };
+  }
+
+  updateDraftInput(draftId: string, text: string): void {
+    const existing = this.draftSessions.find((d) => d.id === draftId);
+    if (!existing || existing.inputText === text) return;
+    this.patchDraft(draftId, { inputText: text });
+    saveBotDraftSessions(this.draftSessions);
+  }
+
+  async sendBuilderMessage(
+    rawText: string,
+    draftId?: string | null,
+    opts?: { clearInput?: boolean }
+  ): Promise<string | null> {
+    const text = rawText.trim();
+    if (!text) return null;
+
+    let session = draftId ? this.draftSessions.find((d) => d.id === draftId) : undefined;
+    if (session && (session.thinking || session.creating)) {
+      return session.id;
+    }
+
+    if (!session || session.createdPersona) {
+      if (session?.createdPersona) {
+        this.removeDraftSession(session.id);
+      }
+      session = createBotDraftSession(text);
+      this.draftSessions = [session, ...this.draftSessions];
+      this.selectedPersona = 'all';
+      this.builderOpen = true;
+      this.activeDraftId = session.id;
+    }
+
+    const now = new Date().toISOString();
+    const userEntry: BotDraftEntry = {
+      id: newBuilderId('user'),
+      role: 'user',
+      content: text
+    };
+    const nextPatch: Partial<BotDraftSession> = {
+      entries: [...session.entries, userEntry],
+      errorText: null,
+      hasUnread: false,
+      updatedAt: now
+    };
+    if (opts?.clearInput) nextPatch.inputText = '';
+    this.patchDraft(session.id, nextPatch);
+    saveBotDraftSessions(this.draftSessions);
+
+    await this.runBuilderRequest(session.id);
+    return session.id;
+  }
+
+  async retryBuilderDraft(draftId: string): Promise<void> {
+    const session = this.draftSessions.find((d) => d.id === draftId);
+    if (!session || session.thinking || session.creating || session.createdPersona) return;
+    if (!session.entries.some((e) => e.role === 'user')) return;
+    await this.runBuilderRequest(draftId);
+  }
+
+  stopDraftThinking(draftId: string): void {
+    const ctrl = this.draftAborts.get(draftId);
+    if (ctrl) {
+      this.draftAborts.delete(draftId);
+      ctrl.abort();
+    }
+    this.patchDraft(draftId, { thinking: false });
+  }
+
+  discardDraft(draftId: string): void {
+    const ctrl = this.draftAborts.get(draftId);
+    if (ctrl) {
+      this.draftAborts.delete(draftId);
+      ctrl.abort();
+    }
+    this.removeDraftSession(draftId);
+    if (this.activeDraftId === draftId) {
+      this.activeDraftId = null;
+    }
+    saveBotDraftSessions(this.draftSessions);
+  }
+
+  async createPersonaFromDraft(
+    draftId: string,
+    draftOverride?: PersonaBuilderDraft
+  ): Promise<TeamPersona | null> {
+    const session = this.draftSessions.find((d) => d.id === draftId);
+    const draft = draftOverride ?? session?.currentDraft ?? null;
+    if (!session || !draft || session.creating || session.createdPersona) return null;
+
+    this.patchDraft(draftId, { creating: true, errorText: null, hasUnread: false });
+    try {
+      const persona = await this.createPersona(draftToPersonaInput(draft));
+      const latest = this.draftSessions.find((d) => d.id === draftId);
+      if (latest) {
+        const createdEntry: BotDraftEntry = {
+          id: newBuilderId('created'),
+          role: 'assistant',
+          content: `**${persona.name}** (${persona.role}) is live in your bots! You can open their workspace to message them, run a check, or refine their setup anytime.`,
+          createdPersona: persona
+        };
+        this.patchDraft(draftId, {
+          entries: [...latest.entries, createdEntry],
+          createdPersona: persona,
+          creating: false,
+          hasUnread: false,
+          updatedAt: new Date().toISOString()
+        });
+        saveBotDraftSessions(this.draftSessions);
+      }
+      this.emitDraftEvent({ kind: 'draft_created', draftId, persona });
+      return persona;
+    } catch (err) {
+      const message = err instanceof Error && err.message ? err.message : 'Failed to create bot';
+      this.patchDraft(draftId, { creating: false, errorText: message });
+      saveBotDraftSessions(this.draftSessions);
+      this.emitDraftEvent({ kind: 'draft_error', draftId, message });
+      return null;
+    }
   }
 
   personaBuilderChat(
@@ -355,6 +546,7 @@ class TeamStore {
       runner: { runningPersonaIds: [], lastTickAt: null }
     });
     this.selectedPersona = 'all';
+    this.abortAllDraftRequests();
     this.recentTriggers = [];
     this.latestTriggerActivity = null;
     this.clearReplyPending();
@@ -610,6 +802,119 @@ class TeamStore {
 
   private target() {
     return resolveTeamTarget(this.brainConfig);
+  }
+
+  private emitDraftEvent(event: BotDraftEvent) {
+    for (const listener of this.draftListeners) {
+      try {
+        listener(event);
+      } catch {
+        // isolate listener errors
+      }
+    }
+  }
+
+  private patchDraft(draftId: string, patch: Partial<BotDraftSession>) {
+    const idx = this.draftSessions.findIndex((d) => d.id === draftId);
+    if (idx === -1) return;
+    const next = [...this.draftSessions];
+    next[idx] = { ...next[idx], ...patch };
+    this.draftSessions = next;
+  }
+
+  private removeDraftSession(draftId: string) {
+    this.draftSessions = this.draftSessions.filter((d) => d.id !== draftId);
+  }
+
+  private pruneCompletedDrafts(keepId?: string | null) {
+    if (!this.draftSessions.some((d) => d.createdPersona && d.id !== keepId)) return;
+    this.draftSessions = this.draftSessions.filter((d) => !d.createdPersona || d.id === keepId);
+  }
+
+  private abortAllDraftRequests() {
+    for (const [id, ctrl] of this.draftAborts.entries()) {
+      ctrl.abort();
+      this.patchDraft(id, { thinking: false });
+    }
+    this.draftAborts.clear();
+  }
+
+  private async runBuilderRequest(draftId: string): Promise<void> {
+    const session = this.draftSessions.find((d) => d.id === draftId);
+    if (!session) return;
+
+    const history: PersonaBuilderMessage[] = session.entries
+      .filter((e) => !e.createdPersona)
+      .map((e) => ({ role: e.role, content: e.content }));
+
+    const prevCtrl = this.draftAborts.get(draftId);
+    prevCtrl?.abort();
+
+    const ctrl = new AbortController();
+    this.draftAborts.set(draftId, ctrl);
+    this.patchDraft(draftId, {
+      thinking: true,
+      errorText: null,
+      updatedAt: new Date().toISOString()
+    });
+
+    try {
+      const res = await this.personaBuilderChat(
+        {
+          sessionId: session.sessionId,
+          messages: history,
+          draft: session.currentDraft
+        },
+        ctrl.signal
+      );
+
+      if (this.draftAborts.get(draftId) !== ctrl) return;
+      const latest = this.draftSessions.find((d) => d.id === draftId);
+      if (!latest) return;
+
+      const nextDraft = res.draft ?? latest.currentDraft;
+      const assistantEntry: BotDraftEntry = {
+        id: newBuilderId('asst'),
+        role: 'assistant',
+        content: res.reply,
+        draft: res.draft,
+        suggestions: res.suggestions
+      };
+      const updatedSession: BotDraftSession = {
+        ...latest,
+        currentDraft: nextDraft,
+        entries: [...latest.entries, assistantEntry],
+        thinking: false,
+        hasUnread: !(res.createNow && res.draft),
+        updatedAt: new Date().toISOString()
+      };
+      this.patchDraft(draftId, updatedSession);
+      this.draftAborts.delete(draftId);
+      saveBotDraftSessions(this.draftSessions);
+
+      if (res.createNow && res.draft) {
+        await this.createPersonaFromDraft(draftId, res.draft);
+      } else {
+        this.emitDraftEvent({
+          kind: 'draft_ready',
+          draftId,
+          name: draftDisplayName(updatedSession)
+        });
+      }
+    } catch (err: any) {
+      if (this.draftAborts.get(draftId) === ctrl) {
+        this.draftAborts.delete(draftId);
+      }
+      if (err?.name === 'AbortError') {
+        this.patchDraft(draftId, { thinking: false });
+        return;
+      }
+      const message =
+        err instanceof Error && err.message ? err.message : 'Could not reach Bot Builder';
+      this.patchDraft(draftId, { thinking: false, errorText: message });
+      saveBotDraftSessions(this.draftSessions);
+      this.emitDraftEvent({ kind: 'draft_error', draftId, message });
+    }
   }
 
   private applyState(state: TeamState) {

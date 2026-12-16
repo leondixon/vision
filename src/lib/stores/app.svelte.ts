@@ -2612,6 +2612,20 @@ class AppStore {
     this.persistUiState();
   }
 
+  openTeamDraft(draftId: string) {
+    teamStore.openDraft(draftId);
+    this.workspaceView = 'team';
+    this.sidebarTab = 'team';
+    this.persistUiState();
+  }
+
+  /** Return to the Bots workspace without clobbering an open draft or builder view. */
+  showTeamWorkspace() {
+    this.workspaceView = 'team';
+    this.sidebarTab = 'team';
+    this.persistUiState();
+  }
+
   showChatWorkspace() {
     this.workspaceView = 'chat';
     this.sidebarTab = 'chats';

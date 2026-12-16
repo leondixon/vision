@@ -295,6 +295,32 @@
         onAction: () => void viewSwarmAttention(alert.swarm_id)
       });
     });
+    const offDraft = teamStore.onDraftEvent((ev) => {
+      const viewingDraft = store.workspaceView === 'team' && teamStore.activeDraftId === ev.draftId;
+      if (ev.kind === 'draft_created') {
+        store.showToast(`Created ${ev.persona.name}`, {
+          variant: 'success',
+          ...(viewingDraft
+            ? {}
+            : {
+                actionLabel: 'Open',
+                onAction: () => store.openTeam(ev.persona.id)
+              })
+        });
+      } else if (ev.kind === 'draft_ready' && !viewingDraft) {
+        store.showToast(`Bot draft ready: ${ev.name}`, {
+          variant: 'info',
+          actionLabel: 'View',
+          onAction: () => store.openTeamDraft(ev.draftId)
+        });
+      } else if (ev.kind === 'draft_error' && !viewingDraft) {
+        store.showToast(ev.message, {
+          variant: 'error',
+          actionLabel: 'View',
+          onAction: () => store.openTeamDraft(ev.draftId)
+        });
+      }
+    });
     const offMenu = window.clankers?.onMenuCommand?.((command) => runCommand(command, 'menu'));
     const onShellCommand = (e: Event) => {
       const command = (e as CustomEvent<{ command?: ShellCommand }>).detail?.command;
@@ -303,6 +329,7 @@
     window.addEventListener('clankers:command', onShellCommand);
     return () => {
       offAlert();
+      offDraft();
       offMenu?.();
       window.removeEventListener('clankers:command', onShellCommand);
     };
@@ -374,6 +401,7 @@
     void store.workspaceView;
     void clankWorkspaceId;
     void teamStore.selectedPersona;
+    void teamStore.activeDraftId;
     void teamStore.builderVisible;
     untrack(() => {
       if (sidebarOverlay) sidebarCollapsed = true;
@@ -418,17 +446,20 @@
     store.persistUiState();
   });
 
-  // While the Team feed is on screen every persona message counts as seen.
+  // While the Team feed is on screen every persona message (and active draft) counts as seen.
   $effect(() => {
     if (store.workspaceView !== 'team') return;
     void teamStore.messages;
+    void teamStore.activeDraftId;
+    void teamStore.draftSessions;
     teamStore.markSeen();
+    teamStore.markActiveDraftSeen();
   });
 
   /** Same behaviour as the sidebar rail's Team toggle. */
   function toggleTeamWorkspace() {
     if (teamView) store.showChatWorkspace();
-    else store.openTeam('all');
+    else store.showTeamWorkspace();
   }
 
   $effect(() => {
@@ -515,7 +546,7 @@
         break;
       case 'view-team':
         clankWorkspaceId = null;
-        store.openTeam('all');
+        store.showTeamWorkspace();
         break;
       case 'view-clanks':
         viewClanks();

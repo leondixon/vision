@@ -1,7 +1,8 @@
 <script lang="ts">
-  import { Cloud, Laptop, Play, UserPlus, Users } from 'lucide-svelte';
+  import { Cloud, Laptop, Play, Sparkles, UserPlus, Users, X } from 'lucide-svelte';
   import RobotAvatar from '../RobotAvatar.svelte';
   import { Badge, Button, EmptyState } from '../ui';
+  import { draftDisplayName, draftDisplaySubtitle } from '../../botDrafts';
   import { store } from '../../stores/app.svelte';
   import { teamStore } from '../../stores/team.svelte';
   import type { TeamPersona } from '../../teamTypes';
@@ -27,7 +28,7 @@
   const allSelected = $derived(
     teamView && !teamStore.builderVisible && teamStore.selectedPersona === 'all'
   );
-  const builderActive = $derived(teamView && teamStore.builderVisible);
+  const builderActive = $derived(teamView && teamStore.builderVisible && !teamStore.activeDraftId);
   const isRemoteBrain = $derived(teamStore.brainConfig.mode === 'remote');
   const brainTone = $derived.by((): 'ok' | 'warn' | 'bad' => {
     const status = teamStore.connectionStatus;
@@ -67,16 +68,35 @@
 
   const visibleBotFilters = $derived(
     BOT_FILTERS.filter(
-      (f) => f.id === 'all' || f.id === botFilter || teamStore.personas.some((p) => matchesBotFilter(p, f.id))
+      (f) =>
+        f.id === 'all' ||
+        f.id === botFilter ||
+        teamStore.personas.some((p) => matchesBotFilter(p, f.id)) ||
+        (f.id === 'running' && teamStore.hasActiveDraftWork)
     )
   );
+  const visibleDrafts = $derived.by(() => {
+    if (botFilter === 'all') return teamStore.sidebarDrafts;
+    if (botFilter === 'running') {
+      return teamStore.sidebarDrafts.filter((d) => d.thinking || d.creating);
+    }
+    return [];
+  });
   const filteredPersonas = $derived(teamStore.personas.filter((p) => matchesBotFilter(p, botFilter)));
 
-  const rowIds = $derived(['all', ...filteredPersonas.map((p) => p.id)]);
+  const rowIds = $derived([
+    'all',
+    ...visibleDrafts.map((d) => `draft:${d.id}`),
+    ...filteredPersonas.map((p) => p.id)
+  ]);
   /** The one row that is reachable with Tab (roving tabindex). */
   const tabStopId = $derived.by(() => {
     if (focusedId && rowIds.includes(focusedId)) return focusedId;
-    const selected = teamView ? teamStore.selectedPersona : null;
+    if (teamView && teamStore.activeDraftId) {
+      const draftKey = `draft:${teamStore.activeDraftId}`;
+      if (rowIds.includes(draftKey)) return draftKey;
+    }
+    const selected = teamView && !teamStore.builderVisible ? teamStore.selectedPersona : null;
     if (selected && rowIds.includes(selected)) return selected;
     return 'all';
   });
@@ -150,6 +170,10 @@
             <span class="team-role">
               {teamStore.personas.length}
               {teamStore.personas.length === 1 ? 'bot' : 'bots'}
+              {#if teamStore.sidebarDrafts.length > 0}
+                · {teamStore.sidebarDrafts.length}
+                {teamStore.sidebarDrafts.length === 1 ? 'draft' : 'drafts'}
+              {/if}
             </span>
           </span>
           {#if teamStore.pendingCount > 0}
@@ -157,6 +181,61 @@
           {/if}
         </button>
       </li>
+
+      {#each visibleDrafts as draftSession (draftSession.id)}
+        {@const rowKey = `draft:${draftSession.id}`}
+        {@const selected = teamView && teamStore.activeDraftId === draftSession.id}
+        {@const busy = draftSession.thinking || draftSession.creating}
+        {@const name = draftDisplayName(draftSession)}
+        {@const subtitle = draftDisplaySubtitle(draftSession)}
+        {@const unread = !selected && draftSession.hasUnread}
+        <li class="team-item draft-item" class:active={selected}>
+          <button
+            type="button"
+            class="team-btn"
+            tabindex={tabStopId === rowKey ? 0 : -1}
+            onfocus={() => (focusedId = rowKey)}
+            aria-current={selected ? 'page' : undefined}
+            aria-label={`${name}, Draft, ${subtitle}${unread ? ', ready to review' : ''}`}
+            onclick={() => store.openTeamDraft(draftSession.id)}
+          >
+            <span class="team-avatar" class:draft-avatar={!draftSession.currentDraft} aria-hidden="true">
+              {#if draftSession.currentDraft}
+                <RobotAvatar
+                  avatar={draftSession.currentDraft.avatar}
+                  name={draftSession.currentDraft.name}
+                  initials={draftSession.currentDraft.initials ?? undefined}
+                  accent={draftSession.currentDraft.accent ?? '#5e6ad2'}
+                  size={26}
+                  rounded="rounded"
+                />
+              {:else}
+                <Sparkles size={13} />
+              {/if}
+              <span class="team-dot" data-health={busy ? 'running' : 'idle'}></span>
+            </span>
+            <span class="team-text">
+              <span class="team-name-row">
+                <span class="team-name">{name}</span>
+                <span class="team-runtime" data-runtime="draft" aria-hidden="true">Draft</span>
+              </span>
+              <span class="team-role">{subtitle}</span>
+            </span>
+            {#if unread}
+              <span class="draft-unread-dot" aria-hidden="true" title="Draft ready"></span>
+            {/if}
+          </button>
+          <button
+            type="button"
+            class="draft-discard-btn"
+            aria-label={`Discard draft ${name}`}
+            title="Discard draft"
+            onclick={() => teamStore.discardDraft(draftSession.id)}
+          >
+            <X size={12} aria-hidden="true" />
+          </button>
+        </li>
+      {/each}
 
       {#each filteredPersonas as persona (persona.id)}
         {@const running = teamStore.isPersonaRunning(persona.id)}
@@ -207,7 +286,7 @@
       {/each}
     </ul>
 
-    {#if teamStore.personas.length === 0}
+    {#if teamStore.personas.length === 0 && teamStore.sidebarDrafts.length === 0}
       <EmptyState
         compact
         title={teamStore.isLoading
@@ -390,6 +469,12 @@
     box-sizing: border-box;
   }
 
+  .team-avatar.draft-avatar {
+    background: var(--accent-soft);
+    color: var(--accent-text);
+    box-sizing: border-box;
+  }
+
   .team-item.off .team-avatar {
     opacity: 0.5;
   }
@@ -498,9 +583,58 @@
     background: var(--accent-soft);
   }
 
-  .team-runtime[data-runtime='cursor'] {
+  .team-runtime[data-runtime='cursor'],
+  .team-runtime[data-runtime='draft'] {
     color: var(--warning);
     background: var(--warning-soft);
+  }
+
+  .draft-unread-dot {
+    flex: none;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--unread-dot);
+  }
+
+  .draft-discard-btn {
+    position: absolute;
+    right: 6px;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 22px;
+    height: 22px;
+    padding: 0;
+    border: none;
+    border-radius: 6px;
+    background: var(--bg-surface);
+    color: var(--text-muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    opacity: 0;
+    pointer-events: none;
+    transition:
+      opacity var(--dur-fast) var(--ease-out),
+      background-color var(--dur-fast) var(--ease-out),
+      color var(--dur-fast) var(--ease-out);
+  }
+
+  .draft-item:hover .draft-discard-btn,
+  .draft-item:focus-within .draft-discard-btn {
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  .draft-discard-btn:hover {
+    background: var(--bg-surface-hover);
+    color: var(--text-strong);
+  }
+
+  .draft-discard-btn:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 1px;
   }
 
   .unread-count {

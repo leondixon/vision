@@ -117,11 +117,16 @@
   }
 
   const teamView = $derived(store.workspaceView === 'team');
-  const teamUnread = $derived(!teamView && teamStore.hasUnread);
+  const teamUnread = $derived(!teamView && (teamStore.hasUnread || teamStore.hasUnreadDrafts));
   const teamTabLabel = $derived.by(() => {
     const parts = ['Bots'];
     if (teamStore.pendingCount > 0) parts.push(`${teamStore.pendingCount} pending`);
-    if (teamUnread) parts.push('new messages');
+    if (teamStore.sidebarDrafts.length > 0) {
+      parts.push(
+        `${teamStore.sidebarDrafts.length} ${teamStore.sidebarDrafts.length === 1 ? 'draft' : 'drafts'}`
+      );
+    }
+    if (teamUnread) parts.push('new updates');
     return parts.join(', ');
   });
 
@@ -139,7 +144,7 @@
 
   function selectSidebarTab(tab: SidebarTab) {
     if (tab === 'team') {
-      store.openTeam(teamStore.selectedPersona);
+      store.showTeamWorkspace();
       return;
     }
     store.sidebarTab = 'chats';
