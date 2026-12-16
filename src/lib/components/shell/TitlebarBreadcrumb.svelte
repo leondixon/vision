@@ -44,6 +44,7 @@
         initials={teamPersona.initials}
         accent={teamPersona.accent}
         size={16}
+        rounded="rounded"
       />
       <span class="crumb-chat" aria-current="page">{teamPersona.name}</span>
     {:else}

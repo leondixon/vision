@@ -49,6 +49,8 @@
 <span
   class="robot-avatar {className}"
   class:circle={rounded === 'circle'}
+  class:compact={size <= 20}
+  class:sub-native={size < 16}
   class:failed
   style:--ra-size="{size}px"
   style:--ra-accent={accent || null}
@@ -77,6 +79,7 @@
 <style>
   .robot-avatar {
     --ra-ring: color-mix(in srgb, var(--ra-accent, var(--border-medium)) 70%, transparent);
+    --ra-ring-width: 1.5px;
     position: relative;
     display: inline-flex;
     flex-shrink: 0;
@@ -93,6 +96,12 @@
     border-radius: 50%;
   }
 
+  /* At <=20px a 1.5px ring would cover most of the sprite's 1-cell transparent margin. */
+  .robot-avatar.compact {
+    --ra-ring: color-mix(in srgb, var(--ra-accent, var(--border-medium)) 50%, transparent);
+    --ra-ring-width: 1px;
+  }
+
   .robot-avatar.failed {
     background: transparent;
   }
@@ -106,13 +115,18 @@
     border-radius: inherit;
   }
 
+  /* Below the 16px native grid, nearest-neighbour would drop whole sprite rows/cols; smooth instead. */
+  .robot-avatar.sub-native img {
+    image-rendering: auto;
+  }
+
   /* Ring drawn above the image so it stays visible over dark portraits. */
   .robot-avatar:not(.failed)::after {
     content: '';
     position: absolute;
     inset: 0;
     border-radius: inherit;
-    box-shadow: inset 0 0 0 1.5px var(--ra-ring);
+    box-shadow: inset 0 0 0 var(--ra-ring-width) var(--ra-ring);
     pointer-events: none;
   }
 
