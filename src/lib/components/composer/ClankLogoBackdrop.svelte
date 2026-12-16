@@ -62,9 +62,9 @@
     pointer-events: none;
     user-select: none;
     background: radial-gradient(
-      ellipse 56% 120% at 88% 52%,
-      rgba(217, 155, 82, 0.2),
-      transparent 72%
+      ellipse 72% 145% at 92% 52%,
+      rgba(217, 155, 82, 0.14),
+      transparent 74%
     );
     animation: clank-backdrop-in var(--dur-base, 180ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
   }
