@@ -2,9 +2,11 @@
   import { ExternalLink, Tag, Ticket, User } from 'lucide-svelte';
   import { Badge } from './ui';
   import {
+    truncateMarkdownPreview,
     truncatePreviewText,
     type LinearIssuePreviewData
   } from '../linearMentions';
+  import { handleMarkdownClickEvent, renderMarkdown } from '../markdown';
   import { store } from '../stores/app.svelte';
 
   interface Props {
@@ -18,13 +20,16 @@
   let {
     preview,
     maxTitleChars = 140,
-    maxDescriptionChars = 260,
+    maxDescriptionChars = 2400,
     showOpenLink = false,
     compact = false
   }: Props = $props();
 
   const truncatedTitle = $derived(truncatePreviewText(preview.title, maxTitleChars));
-  const truncatedDesc = $derived(truncatePreviewText(preview.description, maxDescriptionChars));
+  const truncatedDesc = $derived(truncateMarkdownPreview(preview.description, maxDescriptionChars));
+  const renderedDescHtml = $derived(
+    truncatedDesc.text ? renderMarkdown(truncatedDesc.text) : ''
+  );
   const visibleLabels = $derived(preview.labels.slice(0, 3));
   const extraLabelCount = $derived(Math.max(0, preview.labels.length - visibleLabels.length));
   const hasFooter = $derived(
@@ -32,6 +37,33 @@
       visibleLabels.length > 0 ||
       Boolean(showOpenLink && preview.url)
   );
+
+  function handleDescClick(e: MouseEvent) {
+    handleMarkdownClickEvent(e, {
+      onOpenUrl: (url) => {
+        store.openExternalUrl(url);
+      },
+      onOpenFile: (filePath, lineStart, lineEnd) => {
+        void store.openDocFile(filePath, lineStart, lineEnd);
+      },
+      onOpenImage: (imgEl) => {
+        const src = imgEl.getAttribute('src') || imgEl.currentSrc || imgEl.src;
+        if (!src) return;
+        const label = imgEl.alt?.trim() || 'Image';
+        const item = {
+          id: `linear-img:${preview.code}:${src}`,
+          filename: label,
+          original_name: label,
+          mime: 'image/png',
+          size: 0,
+          url: src,
+          is_image: true,
+          created_at: new Date().toISOString()
+        };
+        store.openLightbox(item, [item]);
+      }
+    });
+  }
 </script>
 
 <div class="lip-card" class:compact>
@@ -56,8 +88,12 @@
 
   <div class="lip-title" title={preview.title}>{truncatedTitle.text}</div>
 
-  {#if truncatedDesc.text}
-    <p class="lip-desc">{truncatedDesc.text}</p>
+  {#if renderedDescHtml}
+    <!-- svelte-ignore a11y_click_events_have_key_events -->
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
+    <div class="lip-desc md-content" onclick={handleDescClick}>
+      {@html renderedDescHtml}
+    </div>
   {:else}
     <p class="lip-desc lip-empty">No description</p>
   {/if}
@@ -150,23 +186,138 @@
     font-size: 12px;
     line-height: 1.45;
     color: var(--text-secondary);
-    white-space: pre-wrap;
     word-break: break-word;
-    display: -webkit-box;
-    -webkit-line-clamp: 5;
-    line-clamp: 5;
-    -webkit-box-orient: vertical;
-    overflow: hidden;
+    max-height: 132px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
   }
 
   .lip-card.compact .lip-desc {
-    -webkit-line-clamp: 3;
-    line-clamp: 3;
+    max-height: 68px;
+  }
+
+  .lip-desc :global(:is(h1, h2, h3, h4, h5, h6)) {
+    margin: 7px 0 3px;
+    font-weight: 600;
+    line-height: 1.3;
+    color: var(--text-primary);
+  }
+
+  .lip-desc :global(h1) {
+    font-size: 12.5px;
+  }
+
+  .lip-desc :global(h2) {
+    font-size: 12px;
+  }
+
+  .lip-desc :global(:is(h3, h4, h5, h6)) {
+    font-size: 11.5px;
+  }
+
+  .lip-desc :global(> :first-child) {
+    margin-top: 0;
+  }
+
+  .lip-desc :global(> :last-child) {
+    margin-bottom: 0;
+  }
+
+  .lip-desc :global(p) {
+    margin: 0 0 5px;
+  }
+
+  .lip-desc :global(p:last-child) {
+    margin-bottom: 0;
+  }
+
+  .lip-desc :global(:is(ul, ol)) {
+    margin: 3px 0 5px;
+    padding-left: 16px;
+  }
+
+  .lip-desc :global(li + li) {
+    margin-top: 2px;
+  }
+
+  .lip-desc :global(.task-list) {
+    padding-left: 2px;
+  }
+
+  .lip-desc :global(.task-list-item) {
+    gap: 5px;
+  }
+
+  .lip-desc :global(code) {
+    font-size: 11px;
+    padding: 0.5px 4px;
+    border-radius: 4px;
+  }
+
+  .lip-desc :global(.code-block) {
+    margin: 4px 0;
+    border-radius: 6px;
+  }
+
+  .lip-desc :global(.code-header) {
+    display: none;
+  }
+
+  .lip-desc :global(pre) {
+    margin: 4px 0;
+    padding: 6px 8px;
+    border-radius: 6px;
+  }
+
+  .lip-desc :global(pre code) {
+    font-size: 11px;
+    line-height: 1.4;
+    padding: 0;
+  }
+
+  .lip-desc :global(blockquote) {
+    margin: 4px 0;
+    padding: 3px 8px;
+  }
+
+  .lip-desc :global(.md-alert) {
+    margin: 4px 0;
+    padding: 6px 8px;
+    gap: 3px;
+  }
+
+  .lip-desc :global(.md-alert-title) {
+    font-size: 11px;
+  }
+
+  .lip-desc :global(.md-alert-body) {
+    font-size: 11.5px;
+    line-height: 1.4;
+  }
+
+  .lip-desc :global(hr) {
+    margin: 6px 0;
+  }
+
+  .lip-desc :global(table) {
+    font-size: 11px;
+    margin: 4px 0;
+  }
+
+  .lip-desc :global(:is(th, td)) {
+    padding: 3px 6px;
+  }
+
+  .lip-desc :global(img.md-img) {
+    max-height: 110px;
+    object-fit: contain;
+    margin: 4px 0;
   }
 
   .lip-desc.lip-empty {
     color: var(--text-muted);
     font-style: italic;
+    overflow: visible;
   }
 
   .lip-footer {

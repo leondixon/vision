@@ -7,8 +7,10 @@ import {
   issueToPreviewData,
   matchAtTrigger,
   tokenizeComposerRichText,
+  truncateMarkdownPreview,
   truncatePreviewText
 } from '../src/lib/linearMentions';
+import { renderMarkdown } from '../src/lib/markdown';
 import type { AttachedContextItem, LinearIssue, SkillInfo } from '../src/lib/types';
 
 const SAMPLE_ISSUES: LinearIssue[] = [
@@ -136,6 +138,53 @@ describe('truncatePreviewText', () => {
     expect(res.text.endsWith('…')).toBe(true);
     expect(res.text.length).toBeLessThanOrEqual(81);
     expect(res.text).not.toContain('… ');
+  });
+});
+
+describe('truncateMarkdownPreview and mini-view markdown formatting', () => {
+  test('preserves short markdown headings, emphasis, lists, and links intact', () => {
+    const md = '## Why\n\nKeep **dashboards** usable and _retry_ failed `bureaus`.\n\n- Keep cards visible\n- See [docs](https://example.com/docs)';
+    const res = truncateMarkdownPreview(md, 500);
+    expect(res).toEqual({ text: md, truncated: false });
+
+    const html = renderMarkdown(res.text);
+    expect(html).toContain('<h2 id="why">Why</h2>');
+    expect(html).toContain('<strong>dashboards</strong>');
+    expect(html).toContain('<em>retry</em>');
+    expect(html).toContain('<code>bureaus</code>');
+    expect(html).toContain('<ul><li>Keep cards visible</li>');
+    expect(html).toContain('href="https://example.com/docs"');
+  });
+
+  test('does not corrupt snake_case or __dunder__ identifiers when rendering underscore italics', () => {
+    const html = renderMarkdown('Check `code_var`, snake_case_name, __init__, and _emphasized phrase_.');
+    expect(html).toContain('snake_case_name');
+    expect(html).toContain('__init__');
+    expect(html).toContain('<em>emphasized phrase</em>');
+  });
+
+  test('truncates long markdown on a line boundary and closes open fenced code blocks', () => {
+    const md = [
+      '## Repro',
+      '',
+      '```ts',
+      'const firstLine = "hello";',
+      'const secondLine = "world";',
+      'const thirdLine = "should be cut off";',
+      '```',
+      '',
+      'Trailing paragraph.'
+    ].join('\n');
+
+    const res = truncateMarkdownPreview(md, 65);
+    expect(res.truncated).toBe(true);
+    expect(res.text).toContain('```ts');
+    expect(res.text).toMatch(/```\n\n…$/);
+
+    const html = renderMarkdown(res.text);
+    expect(html).toContain('<h2 id="repro">Repro</h2>');
+    expect(html).toContain('<div class="code-block">');
+    expect(html).toContain('<p>…</p>');
   });
 });
 

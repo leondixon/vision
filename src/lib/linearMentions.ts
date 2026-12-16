@@ -1,3 +1,4 @@
+import { closeOpenFence } from './markdown';
 import type { AttachedContextItem, LinearIssue, SkillInfo } from './types';
 
 export interface AtTriggerMatch {
@@ -197,6 +198,47 @@ export function truncatePreviewText(
   const minBreak = Math.floor(maxChars * 0.7);
   const lastSpace = Math.max(slice.lastIndexOf(' '), slice.lastIndexOf('\n'));
   const cut = lastSpace >= minBreak ? slice.slice(0, lastSpace) : slice;
+  return {
+    text: `${cut.replace(/[\s,.;:!?-]+$/, '')}…`,
+    truncated: true
+  };
+}
+
+/**
+ * Safely cap long Markdown descriptions for compact preview cards without
+ * leaving unclosed fenced code blocks or slicing mid-line when a newline is nearby.
+ */
+export function truncateMarkdownPreview(
+  raw: string | null | undefined,
+  maxChars = 2400
+): TruncatedText {
+  const normalized = (raw ?? '')
+    .replace(/\r\n?/g, '\n')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+
+  if (!normalized) return { text: '', truncated: false };
+  if (normalized.length <= maxChars) return { text: normalized, truncated: false };
+
+  const slice = normalized.slice(0, maxChars);
+  const minLineBreak = Math.floor(maxChars * 0.6);
+  const lastNewline = slice.lastIndexOf('\n');
+  let cut: string;
+  if (lastNewline >= minLineBreak) {
+    cut = slice.slice(0, lastNewline);
+  } else {
+    const minWordBreak = Math.floor(maxChars * 0.7);
+    const lastSpace = Math.max(slice.lastIndexOf(' '), lastNewline);
+    cut = lastSpace >= minWordBreak ? slice.slice(0, lastSpace) : slice;
+  }
+
+  cut = cut.replace(/[ \t]+$/, '').replace(/\n+$/, '');
+  const fenced = closeOpenFence(cut);
+  if (fenced !== cut) {
+    return { text: `${fenced}\n\n…`, truncated: true };
+  }
+
   return {
     text: `${cut.replace(/[\s,.;:!?-]+$/, '')}…`,
     truncated: true

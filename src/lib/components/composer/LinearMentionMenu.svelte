@@ -183,7 +183,6 @@
           <div class="mention-preview" aria-label={`Preview of ${activePreview.code}`}>
             <LinearIssuePreviewCard
               preview={activePreview}
-              maxDescriptionChars={stacked ? 180 : 280}
               compact={stacked}
             />
             <div class="mention-preview-hint">Enter or click to mention &amp; attach</div>

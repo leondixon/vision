@@ -176,7 +176,7 @@
     onmouseleave={scheduleClose}
     onfocusout={handleFocusOut}
   >
-    <LinearIssuePreviewCard {preview} showOpenLink maxDescriptionChars={260} />
+    <LinearIssuePreviewCard {preview} showOpenLink />
   </div>
 {/if}
 

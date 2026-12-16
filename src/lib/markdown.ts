@@ -713,8 +713,9 @@ function formatInline(
   // Strikethrough
   out = out.replace(/~~([^~\n]+?)~~/g, '<del>$1</del>');
 
-  // Italic (avoid corrupting intraword asterisks like a*b*c)
+  // Italic (avoid corrupting intraword asterisks like a*b*c or snake_case / __dunder__)
   out = out.replace(/(?<![\\*\w])\*([^*\n]+?)\*(?![*\w])/g, '<em>$1</em>');
+  out = out.replace(/(?<![\\_\w])_([^_\s\n](?:[^_\n]*?[^_\s\n])?)_(?![_\w])/g, '<em>$1</em>');
 
   // Restore links/images
   linkPlaceholders.forEach((snippet, idx) => {

@@ -1,5 +1,6 @@
 <script lang="ts">
   import { ExternalLink, Paperclip, RefreshCw, Settings } from 'lucide-svelte';
+  import { handleMarkdownClickEvent, renderMarkdown } from '../../markdown';
   import { store } from '../../stores/app.svelte';
   import { Badge, Banner, Button, EmptyState, IconButton, SearchInput, Spinner } from '../ui';
   import IntegrationSetupCard from './IntegrationSetupCard.svelte';
@@ -14,6 +15,17 @@
   async function saveKey(key: string) {
     await store.patchSettings({ linear_api_key: key });
     store.showToast('Linear API key saved', { variant: 'success' });
+  }
+
+  function handleMarkdownClick(e: MouseEvent) {
+    handleMarkdownClickEvent(e, {
+      onOpenUrl: (url) => {
+        store.openExternalUrl(url);
+      },
+      onOpenFile: (filePath, lineStart, lineEnd) => {
+        void store.openDocFile(filePath, lineStart, lineEnd);
+      }
+    });
   }
 </script>
 
@@ -121,7 +133,11 @@
         {#if expanded && selected}
           <div class="card-detail">
             {#if selected.description}
-              <p class="detail-desc selectable">{selected.description}</p>
+              <!-- svelte-ignore a11y_click_events_have_key_events -->
+              <!-- svelte-ignore a11y_no_static_element_interactions -->
+              <div class="detail-desc md-content selectable" onclick={handleMarkdownClick}>
+                {@html renderMarkdown(selected.description)}
+              </div>
             {/if}
             {#if selected.url}
               <a class="ext-link" href={selected.url} target="_blank" rel="noopener noreferrer">
@@ -137,7 +153,11 @@
                 {#each selected.comments as c (c.id)}
                   <div class="comment-item">
                     <span class="comment-author">{c.author || c.user || 'User'}</span>
-                    <p class="comment-body selectable">{c.body}</p>
+                    <!-- svelte-ignore a11y_click_events_have_key_events -->
+                    <!-- svelte-ignore a11y_no_static_element_interactions -->
+                    <div class="comment-body md-content selectable" onclick={handleMarkdownClick}>
+                      {@html renderMarkdown(c.body)}
+                    </div>
                   </div>
                 {/each}
               </div>
@@ -250,8 +270,64 @@
     margin: 0;
     font-size: 12px;
     color: var(--text-secondary);
-    white-space: pre-wrap;
     line-height: 1.45;
+  }
+
+  .detail-desc :global(:is(h1, h2, h3, h4, h5, h6)),
+  .comment-body :global(:is(h1, h2, h3, h4, h5, h6)) {
+    margin: 7px 0 3px;
+    font-size: 12px;
+    font-weight: 600;
+    line-height: 1.3;
+    color: var(--text-primary);
+  }
+
+  .detail-desc :global(h1),
+  .comment-body :global(h1) {
+    font-size: 12.5px;
+  }
+
+  .detail-desc :global(> :first-child),
+  .comment-body :global(> :first-child) {
+    margin-top: 0;
+  }
+
+  .detail-desc :global(> :last-child),
+  .comment-body :global(> :last-child) {
+    margin-bottom: 0;
+  }
+
+  .detail-desc :global(p),
+  .comment-body :global(p) {
+    margin: 0 0 5px;
+  }
+
+  .detail-desc :global(p:last-child),
+  .comment-body :global(p:last-child) {
+    margin-bottom: 0;
+  }
+
+  .detail-desc :global(:is(ul, ol)),
+  .comment-body :global(:is(ul, ol)) {
+    margin: 3px 0 5px;
+    padding-left: 16px;
+  }
+
+  .detail-desc :global(.code-header),
+  .comment-body :global(.code-header) {
+    display: none;
+  }
+
+  .detail-desc :global(pre),
+  .comment-body :global(pre) {
+    margin: 4px 0;
+    padding: 6px 8px;
+    border-radius: 6px;
+  }
+
+  .detail-desc :global(code),
+  .comment-body :global(code) {
+    font-size: 11px;
   }
 
   .ext-link {
@@ -300,7 +376,6 @@
     margin: 0;
     font-size: 12px;
     color: var(--text-primary);
-    white-space: pre-wrap;
     word-break: break-word;
     line-height: 1.4;
   }
