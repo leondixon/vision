@@ -10,7 +10,8 @@
     /** Live text: renders block-by-block so finished blocks keep their DOM across tokens. */
     streaming?: boolean;
     messageId: string;
-    chatId: string;
+    /** Owning chat for relative images and inline runs; omit for non-chat transcripts (bots). */
+    chatId?: string | null;
   }
 
   let { content, streaming = false, messageId, chatId }: Props = $props();
@@ -20,7 +21,8 @@
   let contentEl = $state<HTMLDivElement | null>(null);
 
   const resolveMessageImageUrl = $derived.by(() => {
-    const cid = chatId || store.activeChatId;
+    // No active-chat fallback: a bot transcript must never resolve files against an unrelated chat.
+    const cid = chatId;
     if (!cid) return undefined;
     return (rawSrc: string): string | null => {
       const trimmed = rawSrc.trim();
