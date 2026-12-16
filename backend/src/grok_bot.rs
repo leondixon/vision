@@ -1,14 +1,15 @@
-use crate::routes::AppState;
+use crate::routes::{AppState, AuthContext};
+use crate::team::auth as team_auth;
 use crate::ws::ServerEvent;
 use axum::{
     body::Bytes,
-    extract::{Path, Query, State},
+    extract::{DefaultBodyLimit, Extension, Path, Query, State},
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, patch, post},
     Json, Router,
 };
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
 use ring::digest;
 use ring::rand::{SecureRandom, SystemRandom};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -36,6 +37,113 @@ const MIN_WAIT_TIMEOUT_SECS: u64 = 1;
 const MAX_WAIT_TIMEOUT_SECS: u64 = 300;
 const DEFAULT_REQUESTS_LIMIT: usize = 30;
 const MAX_REQUESTS_LIMIT: usize = 100;
+const MAX_CALLBACK_BODY_BYTES: usize = 1024 * 1024; // 1 MiB explicit body cap on callback route
+const MAX_TRIGGER_PAYLOAD_BYTES: usize = 32 * 1024; // Matches team::routes::MAX_TRIGGER_PAYLOAD_BYTES
+
+fn now_rfc3339() -> String {
+    Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true)
+}
+
+fn truncate_utf8_with_suffix(s: &str, max_bytes: usize, suffix: &str) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let budget = max_bytes.saturating_sub(suffix.len());
+    let mut end = budget.min(s.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{suffix}", &s[..end])
+}
+
+/// Builds the persona trigger payload, truncating `data`, `answer`, `summary`, and `prompt`
+/// as needed so the serialized JSON strictly stays within `max_bytes` (32 KiB).
+fn build_bounded_trigger_payload(
+    request_id: &str,
+    bot_id: &str,
+    bot_name: &str,
+    prompt: &str,
+    answer: &str,
+    summary: Option<&str>,
+    response_data: Option<&Value>,
+    max_bytes: usize,
+) -> Value {
+    let full = json!({
+        "request_id": request_id,
+        "grok_bot_id": bot_id,
+        "grok_bot_name": bot_name,
+        "prompt": prompt,
+        "answer": answer,
+        "summary": summary,
+        "data": response_data,
+    });
+    if serde_json::to_vec(&full)
+        .map(|b| b.len() <= max_bytes)
+        .unwrap_or(false)
+    {
+        return full;
+    }
+
+    let suffix = "… (truncated)";
+    let mut prompt_s = truncate_utf8_with_suffix(prompt, 4 * 1024, suffix);
+    let mut summary_opt = summary.map(|s| truncate_utf8_with_suffix(s, 2 * 1024, suffix));
+    let mut data_val: Value = match response_data {
+        Some(v) => {
+            let v_len = serde_json::to_vec(v).map(|b| b.len()).unwrap_or(usize::MAX);
+            if v_len <= 4 * 1024 {
+                v.clone()
+            } else {
+                json!({ "_truncated": true, "original_bytes": v_len })
+            }
+        }
+        None => Value::Null,
+    };
+
+    let mut answer_budget = max_bytes.saturating_sub(8 * 1024).max(1024);
+    let mut answer_s = truncate_utf8_with_suffix(answer, answer_budget, suffix);
+
+    for _ in 0..16 {
+        let candidate = json!({
+            "request_id": request_id,
+            "grok_bot_id": bot_id,
+            "grok_bot_name": bot_name,
+            "prompt": prompt_s,
+            "answer": answer_s,
+            "summary": summary_opt,
+            "data": data_val,
+        });
+        let len = serde_json::to_vec(&candidate)
+            .map(|b| b.len())
+            .unwrap_or(usize::MAX);
+        if len <= max_bytes {
+            return candidate;
+        }
+        if !data_val.is_null() {
+            data_val = Value::Null;
+            continue;
+        }
+        if answer_budget > 256 {
+            answer_budget /= 2;
+            answer_s = truncate_utf8_with_suffix(answer, answer_budget, suffix);
+            continue;
+        }
+        prompt_s = truncate_utf8_with_suffix(&prompt_s, prompt_s.len() / 2, suffix);
+        if let Some(ref s) = summary_opt {
+            summary_opt = Some(truncate_utf8_with_suffix(s, s.len() / 2, suffix));
+        }
+        answer_s = truncate_utf8_with_suffix(&answer_s, answer_s.len() / 2, suffix);
+    }
+
+    json!({
+        "request_id": request_id,
+        "grok_bot_id": bot_id,
+        "grok_bot_name": bot_name,
+        "prompt": "",
+        "answer": "(truncated)",
+        "summary": Value::Null,
+        "data": Value::Null,
+    })
+}
 
 fn deserialize_double_option<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
 where
@@ -1326,11 +1434,48 @@ impl GrokBotManager {
         })
     }
 
+    fn expire_stale_pending_requests(&self) -> Result<(), String> {
+        let now = now_rfc3339();
+        let expired_ids: Vec<String> = self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id FROM grok_bot_requests
+                     WHERE status = 'pending' AND expires_at < ?1",
+                )
+                .map_err(|e| e.to_string())?;
+            let ids = stmt
+                .query_map(params![now], |r| r.get::<_, String>(0))
+                .map_err(|e| e.to_string())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
+            if !ids.is_empty() {
+                conn.execute(
+                    "UPDATE grok_bot_requests
+                     SET status = 'expired', callback_token_hash = NULL
+                     WHERE status = 'pending' AND expires_at < ?1",
+                    params![now],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            Ok(ids)
+        })?;
+        if !expired_ids.is_empty() {
+            if let Ok(mut map) = self.inner.waiters.lock() {
+                for id in expired_ids {
+                    map.remove(&id);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn get_request(&self, id: &str) -> Result<Option<GrokBotRequestRecord>, String> {
+        let _ = self.expire_stale_pending_requests();
         Ok(self.get_request_auth_row(id)?.map(|row| row.record))
     }
 
     fn list_requests(&self, limit: usize) -> Result<Vec<GrokBotRequestRecord>, String> {
+        let _ = self.expire_stale_pending_requests();
         let clamped = limit.clamp(1, MAX_REQUESTS_LIMIT) as i64;
         self.with_conn(|conn| {
             let mut stmt = conn
@@ -1422,6 +1567,17 @@ impl GrokBotManager {
             conn.execute(
                 "UPDATE grok_bot_requests SET triggered_id = ?2 WHERE id = ?1",
                 params![id, triggered_id],
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(())
+        })
+    }
+
+    fn set_request_error(&self, id: &str, error: &str) -> Result<(), String> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE grok_bot_requests SET error = ?2 WHERE id = ?1",
+                params![id, error],
             )
             .map_err(|e| e.to_string())?;
             Ok(())
@@ -1537,7 +1693,7 @@ pub fn grok_bot_router() -> Router<AppState> {
         .route("/api/integrations/grok-bot/requests/{id}", get(get_request))
         .route(
             "/api/integrations/grok-bot/callback/{request_id}",
-            post(handle_grok_bot_callback),
+            post(handle_grok_bot_callback).layer(DefaultBodyLimit::max(MAX_CALLBACK_BODY_BYTES)),
         )
 }
 
@@ -1547,7 +1703,7 @@ pub fn callback_only_router(state: AppState) -> Router {
     Router::new()
         .route(
             "/api/integrations/grok-bot/callback/{request_id}",
-            post(handle_grok_bot_callback),
+            post(handle_grok_bot_callback).layer(DefaultBodyLimit::max(MAX_CALLBACK_BODY_BYTES)),
         )
         .with_state(state)
 }
@@ -1653,6 +1809,7 @@ async fn get_request(State(state): State<AppState>, Path(id): Path<String>) -> R
 async fn ask_bot(
     State(state): State<AppState>,
     Path(id_or_slug): Path<String>,
+    auth_ext: Option<Extension<AuthContext>>,
     Json(req): Json<AskGrokBotReq>,
 ) -> Response {
     let prompt = req.prompt.trim().to_string();
@@ -1671,14 +1828,23 @@ async fn ask_bot(
         Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
 
-    let callback_base = match state.grok_bot.resolve_callback_base_url(&state).await {
-        Ok(base) => base,
-        Err((status, msg)) => return err_resp(status, msg),
-    };
-
     let target_persona_id = match req.target_persona_id {
         Some(opt) => opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
         None => bot.default_target_persona_id.clone(),
+    };
+
+    if let Some(ref target_pid) = target_persona_id {
+        if team_auth::principal(auth_ext).is_self_trigger(target_pid) {
+            return err_resp(
+                StatusCode::CONFLICT,
+                format!("Persona '{target_pid}' cannot trigger itself via Grok Bot"),
+            );
+        }
+    }
+
+    let callback_base = match state.grok_bot.resolve_callback_base_url(&state).await {
+        Ok(base) => base,
+        Err((status, msg)) => return err_resp(status, msg),
     };
 
     let callback_token = match generate_callback_token() {
@@ -1704,8 +1870,8 @@ async fn ask_bot(
         error: None,
         target_persona_id,
         triggered_id: None,
-        created_at: now.to_rfc3339(),
-        expires_at: expires_at.to_rfc3339(),
+        created_at: now.to_rfc3339_opts(SecondsFormat::Micros, true),
+        expires_at: expires_at.to_rfc3339_opts(SecondsFormat::Micros, true),
         completed_at: None,
     };
 
@@ -1921,18 +2087,19 @@ async fn handle_grok_bot_callback(
             .flatten()
             .map(|b| b.slug)
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| row.record.bot_name.clone());
+            .unwrap_or_else(|| slugify(&row.record.bot_name));
 
         let source = format!("grok-bot:{bot_slug_or_name}");
-        let trigger_payload = json!({
-            "request_id": request_id,
-            "grok_bot_id": row.record.bot_id,
-            "grok_bot_name": row.record.bot_name,
-            "prompt": row.record.prompt,
-            "answer": answer,
-            "summary": summary,
-            "data": response_data,
-        });
+        let trigger_payload = build_bounded_trigger_payload(
+            &request_id,
+            &row.record.bot_id,
+            &row.record.bot_name,
+            &row.record.prompt,
+            &answer,
+            summary.as_deref(),
+            response_data.as_ref(),
+            MAX_TRIGGER_PAYLOAD_BYTES,
+        );
         let dedupe_key = Some(format!("grok-bot:{request_id}"));
 
         match crate::team::routes::trigger_persona_internal(
@@ -1952,6 +2119,7 @@ async fn handle_grok_bot_callback(
                 eprintln!(
                     "Warning: failed to trigger persona '{target_pid}' from grok-bot callback '{request_id}': {e}"
                 );
+                let _ = state.grok_bot.set_request_error(&request_id, &e);
             }
         }
     }
@@ -2594,7 +2762,8 @@ mod tests {
             .unwrap();
         let (req3_id, cb3_url, tok3) = captured.lock().unwrap()[2].clone();
         assert_eq!(req3_id, rec3.id);
-        let past = (Utc::now() - ChronoDuration::minutes(5)).to_rfc3339();
+        let past = (Utc::now() - ChronoDuration::minutes(5))
+            .to_rfc3339_opts(SecondsFormat::Micros, true);
         state
             .grok_bot
             .force_request_expires_at(&req3_id, &past)
@@ -2857,6 +3026,464 @@ mod tests {
                 "agent session must get 403 on {method} {path}"
             );
         }
+
+        mock_handle.abort();
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_self_trigger_blocked_on_ask() {
+        let (addr, state, handle) = spawn_test_server("ui-secret").await;
+        let client = reqwest::Client::new();
+        let base = format!("http://{addr}");
+
+        client
+            .patch(format!("{base}/api/integrations/grok-bot/config"))
+            .bearer_auth("ui-secret")
+            .json(&json!({
+                "tunnel_mode": "custom",
+                "custom_callback_base_url": base
+            }))
+            .send()
+            .await
+            .unwrap();
+
+        let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        let mock_app = Router::new().route("/hook", axum_post(|| async { StatusCode::OK }));
+        let mock_handle = tokio::spawn(async move {
+            let _ = axum::serve(mock_listener, mock_app).await;
+        });
+
+        // Bot whose default_target_persona_id is "pm"
+        let bot: GrokBotView = client
+            .post(format!("{base}/api/integrations/grok-bot/bots"))
+            .bearer_auth("ui-secret")
+            .json(&json!({
+                "name": "PM Grok",
+                "slug": "pm-grok",
+                "webhook_url": format!("http://{mock_addr}/hook"),
+                "default_target_persona_id": "pm"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        // Mint a persona turn session token (chat_id = "team:pm")
+        let pm_session = state.session_tokens.mint("team:pm", "claude", "/tmp");
+
+        // Implicit self-trigger via default_target_persona_id -> 409 Conflict
+        let r_default = client
+            .post(format!(
+                "{base}/api/integrations/grok-bot/bots/{}/ask",
+                bot.slug
+            ))
+            .bearer_auth(&pm_session.token)
+            .json(&json!({ "prompt": "Loop me", "wait": false }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_default.status(), StatusCode::CONFLICT);
+
+        // Explicit self-trigger via target_persona_id -> 409 Conflict
+        let r_explicit = client
+            .post(format!(
+                "{base}/api/integrations/grok-bot/bots/{}/ask",
+                bot.slug
+            ))
+            .bearer_auth(&pm_session.token)
+            .json(&json!({
+                "prompt": "Loop me explicitly",
+                "target_persona_id": "pm",
+                "wait": false
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_explicit.status(), StatusCode::CONFLICT);
+
+        // Explicit override to null (no trigger) -> 200 OK
+        let r_null = client
+            .post(format!(
+                "{base}/api/integrations/grok-bot/bots/{}/ask",
+                bot.slug
+            ))
+            .bearer_auth(&pm_session.token)
+            .json(&json!({
+                "prompt": "Reply only",
+                "target_persona_id": null,
+                "wait": false
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_null.status(), StatusCode::OK);
+
+        // Targeting a different persona ("qa") -> 200 OK
+        let r_other = client
+            .post(format!(
+                "{base}/api/integrations/grok-bot/bots/{}/ask",
+                bot.slug
+            ))
+            .bearer_auth(&pm_session.token)
+            .json(&json!({
+                "prompt": "Handoff to QA",
+                "target_persona_id": "qa",
+                "wait": false
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_other.status(), StatusCode::OK);
+
+        mock_handle.abort();
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_trigger_rate_limit_enforced_on_callback() {
+        let (addr, state, handle) = spawn_test_server("ui-secret").await;
+        let client = reqwest::Client::new();
+        let base = format!("http://{addr}");
+
+        let persona = team_db::create_persona(
+            &state.db,
+            CreatePersonaReq {
+                name: "Rate Limited".to_string(),
+                role: "Ops".to_string(),
+                enabled: Some(true),
+                runtime: Some("llm".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Exhaust the 30/min trigger rate limit bucket for this persona
+        for _ in 0..crate::team::runner::MAX_TRIGGERS_PER_MINUTE {
+            assert!(state.team.check_and_record_trigger_rate(&persona.id));
+        }
+
+        client
+            .patch(format!("{base}/api/integrations/grok-bot/config"))
+            .bearer_auth("ui-secret")
+            .json(&json!({
+                "tunnel_mode": "custom",
+                "custom_callback_base_url": base
+            }))
+            .send()
+            .await
+            .unwrap();
+
+        let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        let mock_app = Router::new().route(
+            "/hook",
+            axum_post(|Json(body): Json<Value>| async move {
+                let callback_url = body["callback_url"].as_str().unwrap().to_string();
+                let callback_token = body["callback_token"].as_str().unwrap().to_string();
+                tokio::spawn(async move {
+                    let cb_client = reqwest::Client::new();
+                    let resp = cb_client
+                        .post(&callback_url)
+                        .bearer_auth(&callback_token)
+                        .json(&json!({ "answer": "Done despite rate limit" }))
+                        .send()
+                        .await
+                        .unwrap();
+                    assert_eq!(resp.status(), StatusCode::OK);
+                });
+                StatusCode::OK
+            }),
+        );
+        let mock_handle = tokio::spawn(async move {
+            let _ = axum::serve(mock_listener, mock_app).await;
+        });
+
+        let bot: GrokBotView = client
+            .post(format!("{base}/api/integrations/grok-bot/bots"))
+            .bearer_auth("ui-secret")
+            .json(&json!({
+                "name": "Ops Grok",
+                "webhook_url": format!("http://{mock_addr}/hook"),
+                "default_target_persona_id": persona.id
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        let rec: GrokBotRequestRecord = client
+            .post(format!(
+                "{base}/api/integrations/grok-bot/bots/{}/ask",
+                bot.id
+            ))
+            .bearer_auth("ui-secret")
+            .json(&json!({ "prompt": "Check ops", "wait": true, "timeout_secs": 10 }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        assert_eq!(rec.status, "completed");
+        assert_eq!(rec.answer.as_deref(), Some("Done despite rate limit"));
+        assert_eq!(rec.triggered_id, None);
+        assert!(
+            rec.error
+                .as_deref()
+                .unwrap_or("")
+                .contains("Rate limit exceeded"),
+            "expected rate limit error recorded on request, got: {:?}",
+            rec.error
+        );
+        assert!(team_db::list_triggers(&state.db, &persona.id, 10)
+            .unwrap()
+            .is_empty());
+
+        mock_handle.abort();
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_callback_large_payload_truncated_for_persona_trigger() {
+        let (addr, state, handle) = spawn_test_server("ui-secret").await;
+        let client = reqwest::Client::new();
+        let base = format!("http://{addr}");
+
+        let persona = team_db::create_persona(
+            &state.db,
+            CreatePersonaReq {
+                name: "Big Data".to_string(),
+                role: "Analyst".to_string(),
+                enabled: Some(true),
+                runtime: Some("llm".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        client
+            .patch(format!("{base}/api/integrations/grok-bot/config"))
+            .bearer_auth("ui-secret")
+            .json(&json!({
+                "tunnel_mode": "custom",
+                "custom_callback_base_url": base
+            }))
+            .send()
+            .await
+            .unwrap();
+
+        let big_answer = "A".repeat(100 * 1024);
+        let big_data_blob = "D".repeat(64 * 1024);
+        let big_answer_for_hook = big_answer.clone();
+        let big_data_for_hook = big_data_blob.clone();
+
+        let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        let mock_app = Router::new().route(
+            "/hook",
+            axum_post(move |Json(body): Json<Value>| {
+                let ans = big_answer_for_hook.clone();
+                let blob = big_data_for_hook.clone();
+                async move {
+                    let callback_url = body["callback_url"].as_str().unwrap().to_string();
+                    let callback_token = body["callback_token"].as_str().unwrap().to_string();
+                    tokio::spawn(async move {
+                        let cb_client = reqwest::Client::new();
+                        let resp = cb_client
+                            .post(&callback_url)
+                            .bearer_auth(&callback_token)
+                            .json(&json!({
+                                "answer": ans,
+                                "summary": "Huge report",
+                                "data": { "raw": blob }
+                            }))
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_eq!(resp.status(), StatusCode::OK);
+                    });
+                    StatusCode::OK
+                }
+            }),
+        );
+        let mock_handle = tokio::spawn(async move {
+            let _ = axum::serve(mock_listener, mock_app).await;
+        });
+
+        let bot: GrokBotView = client
+            .post(format!("{base}/api/integrations/grok-bot/bots"))
+            .bearer_auth("ui-secret")
+            .json(&json!({
+                "name": "Verbose Grok",
+                "webhook_url": format!("http://{mock_addr}/hook"),
+                "default_target_persona_id": persona.id
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        let rec: GrokBotRequestRecord = client
+            .post(format!(
+                "{base}/api/integrations/grok-bot/bots/{}/ask",
+                bot.id
+            ))
+            .bearer_auth("ui-secret")
+            .json(&json!({ "prompt": "Send huge report", "wait": true, "timeout_secs": 10 }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        // Full answer is preserved on the GrokBotRequestRecord
+        assert_eq!(rec.status, "completed");
+        assert_eq!(rec.answer.as_deref(), Some(big_answer.as_str()));
+
+        // Persona trigger succeeded and its serialized payload stays <= 32 KiB
+        let tid = rec
+            .triggered_id
+            .as_deref()
+            .expect("expected persona trigger to succeed with truncated payload");
+        let triggers = team_db::list_triggers(&state.db, &persona.id, 10).unwrap();
+        let trg = triggers.iter().find(|t| t.id == tid).unwrap();
+        let payload = trg.payload.as_ref().unwrap();
+        let serialized_len = serde_json::to_vec(payload).unwrap().len();
+        assert!(
+            serialized_len <= MAX_TRIGGER_PAYLOAD_BYTES,
+            "trigger payload must be <= {MAX_TRIGGER_PAYLOAD_BYTES} bytes, got {serialized_len}"
+        );
+        assert!(payload["answer"].as_str().unwrap().contains("truncated"));
+        assert_eq!(payload["data"]["_truncated"], true);
+
+        mock_handle.abort();
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_stale_pending_requests_marked_expired_on_read() {
+        let (addr, state, handle) = spawn_test_server("ui-secret").await;
+        let client = reqwest::Client::new();
+        let base = format!("http://{addr}");
+
+        client
+            .patch(format!("{base}/api/integrations/grok-bot/config"))
+            .bearer_auth("ui-secret")
+            .json(&json!({
+                "tunnel_mode": "custom",
+                "custom_callback_base_url": base
+            }))
+            .send()
+            .await
+            .unwrap();
+
+        let captured: Arc<StdMutex<Option<(String, String)>>> = Arc::new(StdMutex::new(None));
+        let cap_clone = captured.clone();
+        let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        let mock_app = Router::new().route(
+            "/hook",
+            axum_post(move |Json(body): Json<Value>| {
+                let cap = cap_clone.clone();
+                async move {
+                    *cap.lock().unwrap() = Some((
+                        body["callback_url"].as_str().unwrap().to_string(),
+                        body["callback_token"].as_str().unwrap().to_string(),
+                    ));
+                    StatusCode::OK
+                }
+            }),
+        );
+        let mock_handle = tokio::spawn(async move {
+            let _ = axum::serve(mock_listener, mock_app).await;
+        });
+
+        let bot: GrokBotView = client
+            .post(format!("{base}/api/integrations/grok-bot/bots"))
+            .bearer_auth("ui-secret")
+            .json(&json!({
+                "name": "Ghost Bot",
+                "webhook_url": format!("http://{mock_addr}/hook")
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        let rec: GrokBotRequestRecord = client
+            .post(format!(
+                "{base}/api/integrations/grok-bot/bots/{}/ask",
+                bot.id
+            ))
+            .bearer_auth("ui-secret")
+            .json(&json!({ "prompt": "Will never reply", "wait": false }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(rec.status, "pending");
+
+        // Force expires_at into the past without ever sending a callback
+        let past = (Utc::now() - ChronoDuration::minutes(5))
+            .to_rfc3339_opts(SecondsFormat::Micros, true);
+        state
+            .grok_bot
+            .force_request_expires_at(&rec.id, &past)
+            .unwrap();
+
+        // GET /requests marks it expired
+        let list: Vec<GrokBotRequestRecord> = client
+            .get(format!("{base}/api/integrations/grok-bot/requests"))
+            .bearer_auth("ui-secret")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, rec.id);
+        assert_eq!(list[0].status, "expired");
+
+        // GET /requests/{id} also reports expired
+        let fetched: GrokBotRequestRecord = client
+            .get(format!(
+                "{base}/api/integrations/grok-bot/requests/{}",
+                rec.id
+            ))
+            .bearer_auth("ui-secret")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(fetched.status, "expired");
+
+        // Subsequent late callback still returns 410 Gone
+        let (cb_url, cb_tok) = captured.lock().unwrap().clone().unwrap();
+        let late_cb = client
+            .post(&cb_url)
+            .bearer_auth(&cb_tok)
+            .json(&json!({ "answer": "Late" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(late_cb.status(), StatusCode::GONE);
 
         mock_handle.abort();
         handle.abort();

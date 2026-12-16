@@ -351,11 +351,26 @@ pub(crate) fn trigger_persona_internal(
     payload: Option<serde_json::Value>,
     dedupe_key: Option<String>,
 ) -> Result<Option<String>, String> {
+    if let Some(ref p) = payload {
+        let bytes = serde_json::to_vec(p).map_err(|e| format!("Invalid payload JSON: {e}"))?;
+        if bytes.len() > MAX_TRIGGER_PAYLOAD_BYTES {
+            return Err(format!(
+                "Trigger payload exceeds {} bytes (got {} bytes)",
+                MAX_TRIGGER_PAYLOAD_BYTES,
+                bytes.len()
+            ));
+        }
+    }
     let Some(persona) = team_db::get_persona(&state.db, persona_id)? else {
         return Ok(None);
     };
     if !persona.enabled {
         return Ok(None);
+    }
+    if !state.team.check_and_record_trigger_rate(persona_id) {
+        return Err(format!(
+            "Rate limit exceeded for persona '{persona_id}' (max 30 triggers/minute)"
+        ));
     }
     let resp = state.team.enqueue_trigger(
         state.clone(),
