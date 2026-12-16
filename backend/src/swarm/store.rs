@@ -1,8 +1,8 @@
 use crate::swarm::mentions::parse_post;
 use crate::swarm::types::{
-    BackendKind, BoardMessage, Channel, GraphEdge, GraphNode, Member, MemberActivity, MemberState,
-    ModelFamily, PlanGoal, ScreenshotRef, SwarmGraph, SwarmMeta, SwarmOverview, SwarmPlan,
-    TaskProgress, TeamCard, ThreadProgress, TokenUsage, WorkspaceMode,
+    BackendKind, BoardMessage, Channel, GraphEdge, GraphNode, LiveStatus, Member, MemberActivity,
+    MemberState, ModelFamily, PlanGoal, ScreenshotRef, SwarmGraph, SwarmMeta, SwarmOverview,
+    SwarmPlan, TaskProgress, TeamCard, ThreadProgress, TokenUsage, WorkspaceMode,
 };
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -190,6 +190,10 @@ impl SwarmStore {
             .map(|d| d.with_timezone(&Utc))
             .unwrap_or_else(Utc::now);
 
+        let live_status = map
+            .remove("live_status")
+            .and_then(|s| serde_json::from_str::<LiveStatus>(&s).ok());
+
         Ok(SwarmMeta {
             id: map.remove("id").unwrap_or_default(),
             title: map
@@ -198,6 +202,7 @@ impl SwarmStore {
             repo_root: map.remove("repo_root").unwrap_or_default(),
             chat_id: map.remove("chat_id").filter(|s| !s.is_empty()),
             status: map.remove("status").unwrap_or_else(|| "live".to_string()),
+            live_status,
             head_seq,
             active_members: active_members.max(0) as usize,
             created_at,
@@ -239,6 +244,38 @@ impl SwarmStore {
         )
         .map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    pub fn set_live_status(&self, text: &str) -> Result<Option<LiveStatus>, String> {
+        let normalized = normalize_live_status_text(text);
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+        let result = if normalized.is_empty() {
+            conn.execute("DELETE FROM meta WHERE key = 'live_status'", [])
+                .map_err(|e| e.to_string())?;
+            None
+        } else {
+            let live_status = LiveStatus {
+                text: normalized,
+                updated_at: now,
+            };
+            let json = serde_json::to_string(&live_status).map_err(|e| e.to_string())?;
+            conn.execute(
+                "INSERT INTO meta (key, value) VALUES ('live_status', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![json],
+            )
+            .map_err(|e| e.to_string())?;
+            Some(live_status)
+        };
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('updated_at', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![now_str],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(result)
     }
 
     pub fn set_plan(&self, plan: &SwarmPlan) -> Result<(), String> {
@@ -966,6 +1003,7 @@ impl SwarmStore {
         Ok(SwarmOverview {
             title: meta.title,
             status: meta.status,
+            live_status: meta.live_status,
             goal,
             tasks_done: done_tasks,
             tasks_total: total_tasks,
@@ -1045,6 +1083,23 @@ impl SwarmStore {
         }
 
         Ok(SwarmGraph { nodes, edges })
+    }
+}
+
+fn normalize_live_status_text(text: &str) -> String {
+    let collapsed: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let joined = collapsed.join(" ");
+    let max = 400;
+    if joined.chars().count() <= max {
+        joined
+    } else {
+        let mut s: String = joined.chars().take(max.saturating_sub(1)).collect();
+        s.push('…');
+        s
     }
 }
 

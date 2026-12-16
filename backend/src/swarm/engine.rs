@@ -152,6 +152,16 @@ impl SwarmInstance {
         Ok(meta)
     }
 
+    pub fn set_live_status(&self, text: &str, caller: &str) -> Result<SwarmMeta, String> {
+        if caller != "coordinator" {
+            return Err("only the coordinator may set the swarm live status".to_string());
+        }
+        let live_status = self.store.set_live_status(text)?;
+        let meta = self.store.get_meta()?;
+        self.emit(SwarmEvent::LiveStatusUpdated { live_status });
+        Ok(meta)
+    }
+
     pub fn set_plan(&self, plan: SwarmPlan) -> Result<SwarmOverview, String> {
         self.store.set_plan(&plan)?;
         let overview = self.store.build_overview()?;

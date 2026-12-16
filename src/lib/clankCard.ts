@@ -7,6 +7,7 @@ export interface ClankCardSummaryOptions {
 export interface ClankCardSummary {
   statusLabel: string;
   summaryLine: string;
+  liveStatus: string | null;
   isLive: boolean;
   activeMembers: number;
   tasksDone: number;
@@ -92,10 +93,17 @@ export function summarizeClankCard(
   const tasksTotal = matchedSnap?.overview.tasks_total ?? 0;
   const postCount = matchedSnap?.overview.board_count ?? swarm.head_seq ?? 0;
   const attentionCount = Math.max(0, Math.floor(opts?.attentionCount ?? 0));
+  const rawLiveStatus =
+    matchedSnap?.overview.live_status?.text ??
+    matchedSnap?.meta.live_status?.text ??
+    swarm.live_status?.text ??
+    null;
+  const liveStatus = rawLiveStatus?.trim() ? rawLiveStatus.trim() : null;
 
   return {
     statusLabel: formatSwarmStatusLabel(swarm.status),
     summaryLine: clankSummaryLine(swarm, snapshot, opts),
+    liveStatus,
     isLive,
     activeMembers,
     tasksDone,

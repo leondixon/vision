@@ -305,7 +305,7 @@ SUBCOMMANDS:
   init      Create a clank [--title <t>] [--id <id>] [--repo <path>] [--chat <id>] [--stall-secs <n>]
   list      List all clanks
   models    List available models & live quota pools [--all]
-  status    Show clank member roster & live activity [--clank <id>] [--include-killed]
+  status    Show clank member roster & live activity, or set top-level live status [--set <text>] [--clank <id>] [--include-killed]
   title     Set clank title <title> [--clank <id>]
   plan      Get or set plan.json [--clank <id>] [--file <path> | --stdin]
   add       Add clanker(s) <name> (--brief <t> | --stdin) [--backend claude|agy|cursor|mock] [--model <m>] [--effort <e>] [--workspace inherit|share|branch] [--channel <c>]... [--n <N>] [--task <s>]... [--fork <m>] [--role <r>] [--as <caller>]
@@ -395,6 +395,8 @@ enum Command {
     SwarmStatus {
         swarm: Option<String>,
         include_killed: bool,
+        set: Option<String>,
+        as_member: String,
         json: bool,
     },
     SwarmTitle {
@@ -1179,6 +1181,8 @@ fn parse_swarm(args: &[String], default_chat_id: Option<String>) -> Result<Actio
         "status" => {
             let mut swarm = env_swarm;
             let mut include_killed = false;
+            let mut set = None;
+            let mut as_member = default_swarm_member();
             let mut json = false;
             let mut i = 0;
             while i < rest.len() {
@@ -1186,6 +1190,8 @@ fn parse_swarm(args: &[String], default_chat_id: Option<String>) -> Result<Actio
                 match flag {
                     "--clank" | "--swarm" => swarm = Some(next_flag_value(rest, &mut i, "--clank", inline)?),
                     "--include-killed" if inline.is_none() => include_killed = true,
+                    "--set" => set = Some(next_flag_value(rest, &mut i, "--set", inline)?),
+                    "--as" => as_member = next_flag_value(rest, &mut i, "--as", inline)?,
                     "--json" if inline.is_none() => json = true,
                     other => return Err(format!("Unknown option `{other}` for `clankers clank status`.")),
                 }
@@ -1194,6 +1200,8 @@ fn parse_swarm(args: &[String], default_chat_id: Option<String>) -> Result<Actio
             Ok(Action::Run(Command::SwarmStatus {
                 swarm,
                 include_killed,
+                set,
+                as_member,
                 json,
             }))
         }
@@ -3149,7 +3157,18 @@ fn format_human_output(cmd: &Command, val: &Value) -> String {
             }
             out.join("\n")
         }
-        Command::SwarmStatus { .. } => {
+        Command::SwarmStatus { set: Some(_), .. } => {
+            let text = val
+                .pointer("/live_status/text")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if text.is_empty() {
+                "Live status cleared".to_string()
+            } else {
+                format!("Live status updated: {text}")
+            }
+        }
+        Command::SwarmStatus { set: None, .. } => {
             let head = val_display(val, "head_seq");
             let members = val
                 .get("members")
@@ -4398,16 +4417,27 @@ async fn execute(cmd: Command) -> Result<String, CliError> {
         Command::SwarmStatus {
             swarm,
             include_killed,
+            set,
+            as_member,
             json,
         } => {
             let sid = resolve_swarm_id(swarm.as_deref(), &client, &base_url, token.as_deref()).await?;
             let sid = encode_path_segment(&sid);
-            (
-                *json,
-                client
-                    .get(format!("{base_url}/api/swarms/{sid}/members"))
-                    .query(&[("include_killed", include_killed.to_string())]),
-            )
+            if let Some(text) = set {
+                (
+                    *json,
+                    client
+                        .put(format!("{base_url}/api/swarms/{sid}/status"))
+                        .json(&json!({ "text": text, "caller": as_member })),
+                )
+            } else {
+                (
+                    *json,
+                    client
+                        .get(format!("{base_url}/api/swarms/{sid}/members"))
+                        .query(&[("include_killed", include_killed.to_string())]),
+                )
+            }
         }
         Command::SwarmTitle {
             swarm,
@@ -5600,6 +5630,32 @@ mod tests {
         assert_eq!(
             find_reply_after_user_message(&msgs_with_reply, Some("u2")).unwrap()["id"],
             "a2"
+        );
+    }
+
+    #[test]
+    fn parses_clank_status_set_flag() {
+        assert_eq!(
+            parse_args(
+                &s(&[
+                    "clank",
+                    "status",
+                    "--clank",
+                    "abc123",
+                    "--set",
+                    "Integrating reviewed commits",
+                    "--json"
+                ]),
+                None
+            )
+            .unwrap(),
+            Action::Run(Command::SwarmStatus {
+                swarm: Some("abc123".into()),
+                include_killed: false,
+                set: Some("Integrating reviewed commits".into()),
+                as_member: "coordinator".into(),
+                json: true,
+            })
         );
     }
 }

@@ -879,6 +879,13 @@ export class SwarmStore {
       case 'swarm_status':
         this.patchMeta(swarmId, (m) => ({ ...m, status: event.status }));
         break;
+      case 'live_status_updated':
+        this.patchMeta(swarmId, (m) => ({
+          ...m,
+          live_status: event.live_status,
+          updated_at: event.live_status?.updated_at ?? m.updated_at
+        }));
+        break;
       case 'board_post':
         this.patchMeta(swarmId, (m) => ({
           ...m,
@@ -986,6 +993,13 @@ export class SwarmStore {
       case 'swarm_status':
         snap.meta.status = event.status;
         snap.overview.status = event.status;
+        break;
+      case 'live_status_updated':
+        snap.meta.live_status = event.live_status;
+        snap.overview.live_status = event.live_status;
+        if (event.live_status?.updated_at) {
+          snap.meta.updated_at = event.live_status.updated_at;
+        }
         break;
       default:
         break;

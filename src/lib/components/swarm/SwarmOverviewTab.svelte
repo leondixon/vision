@@ -36,6 +36,12 @@
   let { onSelectMember, onSelectBoardSeq }: Props = $props();
 
   const overview = $derived(swarmStore.snapshot?.overview ?? null);
+  const isLive = $derived(String(overview?.status ?? '') === 'live');
+  const liveStatus = $derived(overview?.live_status ?? swarmStore.snapshot?.meta.live_status ?? null);
+  const liveStatusText = $derived(liveStatus?.text?.trim() ?? '');
+  const liveStatusAgo = $derived(
+    liveStatus?.updated_at ? relativeTime(liveStatus.updated_at, swarmStore.nowMs) : ''
+  );
   const pct = $derived(
     overview && overview.tasks_total > 0
       ? Math.round((overview.tasks_done / overview.tasks_total) * 100)
@@ -162,6 +168,34 @@
           {/if}
         </div>
       </div>
+
+      {#if liveStatusText}
+        <div class="live-status" class:active={isLive}>
+          <span class="live-status-icon" aria-hidden="true">
+            {#if isLive}
+              <ChatStatusIcon
+                status="running"
+                size={12}
+                seed={`${swarmStore.selectedSwarmId ?? 'clank'}:live-status`}
+                decorative
+              />
+            {:else}
+              <CircleCheck size={12} />
+            {/if}
+          </span>
+          <div class="live-status-body">
+            <p class="live-status-text selectable">{liveStatusText}</p>
+            {#if liveStatusAgo && liveStatus?.updated_at}
+              <span class="live-status-when">
+                Updated <time
+                  datetime={liveStatus.updated_at}
+                  title={new Date(liveStatus.updated_at).toLocaleString()}
+                >{liveStatusAgo}</time>
+              </span>
+            {/if}
+          </div>
+        </div>
+      {/if}
 
       {#if overview.tasks_total > 0}
         <div class="goal-progress">
@@ -530,6 +564,51 @@
     font-size: 12px;
     line-height: 1.45;
     color: var(--text-secondary);
+  }
+
+  .live-status {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+  }
+
+  .live-status.active {
+    background: color-mix(in srgb, var(--accent-color) 7%, var(--bg-surface));
+    border-color: color-mix(in srgb, var(--accent-color) 22%, var(--border-subtle));
+  }
+
+  .live-status-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    margin-top: 2px;
+    color: var(--swarm-st-working);
+  }
+
+  .live-status-body {
+    min-width: 0;
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .live-status-text {
+    margin: 0;
+    font-size: 12px;
+    line-height: 1.45;
+    color: var(--text-strong);
+    word-break: break-word;
+  }
+
+  .live-status-when {
+    font-size: 10.5px;
+    color: var(--text-muted);
   }
 
   .goal-progress {

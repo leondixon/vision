@@ -75,6 +75,17 @@ export function updateSwarmTitle(id: string, title: string, caller?: string): Pr
   });
 }
 
+export function updateSwarmLiveStatus(
+  id: string,
+  text: string,
+  caller?: string
+): Promise<SwarmMeta> {
+  return swarmReq<SwarmMeta>(`/api/swarms/${enc(id)}/status`, {
+    method: 'PUT',
+    body: JSON.stringify({ text, caller })
+  });
+}
+
 export function stopSwarm(id: string): Promise<SwarmMeta> {
   return swarmReq<SwarmMeta>(`/api/swarms/${enc(id)}/stop`, { method: 'POST' });
 }

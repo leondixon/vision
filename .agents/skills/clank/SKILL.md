@@ -67,7 +67,7 @@ Run `clankers clank models --all` first to see live availability across all quot
 
 ## 3. Coordinate, Review & Integrate
 
-- **Keep the main chat quiet:** Publish plans and progress to the Clank UI (`clankers clank plan` and board posts) rather than echoing lane status, worker activity, or board messages into the main chat. Only message the main chat for decisions/blockers that need the user, and a concise final summary when done.
+- **Keep the main chat quiet:** Publish plans and high-level live status to the Clank UI (`clankers clank plan`, `clankers clank status --set "<short high-level status>"`, and board posts) rather than echoing lane status, worker activity, or wait check-ins into the main chat. Update `clankers clank status --set` whenever the overall phase shifts (e.g. launching lanes, reviewing, integrating, verifying). Only message the main chat for decisions/blockers that need the user, and a concise final summary when done.
 - Wait without polling in a loop:
   ```bash
   clankers clank wait --clank <id> --since <last_seq> --as coordinator --timeout 60

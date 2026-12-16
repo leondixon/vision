@@ -160,6 +160,28 @@ impl SwarmManager {
         out
     }
 
+    /// Return the newest `live` swarm linked to `chat_id`, if any.
+    pub fn live_for_chat(&self, chat_id: &str) -> Option<Arc<SwarmInstance>> {
+        let cid = chat_id.trim();
+        if cid.is_empty() {
+            return None;
+        }
+        let insts: Vec<Arc<SwarmInstance>> =
+            self.instances.read().unwrap().values().cloned().collect();
+        insts
+            .into_iter()
+            .filter_map(|inst| {
+                let meta = inst.store.get_meta().ok()?;
+                if meta.chat_id.as_deref() == Some(cid) && meta.status == "live" {
+                    Some((meta.created_at, meta.updated_at, inst))
+                } else {
+                    None
+                }
+            })
+            .max_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
+            .map(|(_, _, inst)| inst)
+    }
+
     pub fn stop_for_chat(&self, chat_id: &str) -> usize {
         let insts: Vec<Arc<SwarmInstance>> =
             self.instances.read().unwrap().values().cloned().collect();
@@ -282,6 +304,78 @@ mod tests {
             }
             other => panic!("unexpected server event: {:?}", other),
         }
+
+        mgr.shutdown_all();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn updates_live_status_emits_event_and_resolves_live_for_chat() {
+        let tmp = std::env::temp_dir().join(format!(
+            "clankers-swarm-live-status-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let hub = EventHub::new();
+        let mut rx = hub.subscribe();
+        let mgr = SwarmManager::new(tmp.clone(), 47821, hub, SessionTokenStore::new());
+
+        let meta = mgr
+            .create_swarm(CreateSwarmRequest {
+                title: "Review batch".into(),
+                id: Some("clank-ls".into()),
+                repo_root: Some(tmp.to_string_lossy().to_string()),
+                chat_id: Some("chat-ls".into()),
+                stall_secs: 0,
+            })
+            .unwrap();
+        assert!(meta.live_status.is_none());
+        let _ = rx.try_recv(); // initial SwarmStatus::live
+
+        let inst = mgr.live_for_chat("chat-ls").expect("expected live swarm");
+        assert_eq!(inst.swarm_id, "clank-ls");
+
+        // Non-coordinator callers are rejected
+        assert!(inst.set_live_status("Nope", "worker-1").is_err());
+
+        // Setting live status persists to meta + overview and emits LiveStatusUpdated
+        let updated = inst
+            .set_live_status("  Running cross-family\n  reviews on NEX-153  ", "coordinator")
+            .unwrap();
+        assert_eq!(
+            updated.live_status.as_ref().map(|s| s.text.as_str()),
+            Some("Running cross-family reviews on NEX-153")
+        );
+        let ov = inst.overview().unwrap();
+        assert_eq!(
+            ov.live_status.as_ref().map(|s| s.text.as_str()),
+            Some("Running cross-family reviews on NEX-153")
+        );
+
+        let ev = rx.try_recv().expect("expected LiveStatusUpdated event");
+        match ev {
+            ServerEvent::SwarmEvent { swarm_id, event } => {
+                assert_eq!(swarm_id, "clank-ls");
+                match event {
+                    SwarmEvent::LiveStatusUpdated { live_status } => {
+                        assert_eq!(
+                            live_status.as_ref().map(|s| s.text.as_str()),
+                            Some("Running cross-family reviews on NEX-153")
+                        );
+                    }
+                    other => panic!("unexpected swarm event: {:?}", other),
+                }
+            }
+            other => panic!("unexpected server event: {:?}", other),
+        }
+
+        // Clearing live status with blank string sets None
+        let cleared = inst.set_live_status("   ", "coordinator").unwrap();
+        assert!(cleared.live_status.is_none());
+
+        // Stopping removes it from live_for_chat
+        inst.stop();
+        assert!(mgr.live_for_chat("chat-ls").is_none());
 
         mgr.shutdown_all();
         let _ = std::fs::remove_dir_all(&tmp);

@@ -11,6 +11,7 @@ use crate::git_diff;
 use crate::integrations;
 use crate::markdown_files::{self, ReadMarkdownError};
 use crate::models::*;
+use crate::swarm::engine::SwarmInstance;
 use crate::swarm::SwarmManager;
 use crate::terminal::{CreateTerminalReq, TerminalManager};
 use crate::ws::{self, EventHub, ServerEvent};
@@ -34,7 +35,7 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot, Mutex};
 use tokio_stream::wrappers::ReceiverStream;
 use uuid::Uuid;
@@ -2078,25 +2079,28 @@ fn spawn_chat_stream_task(
         let mut tool_calls: Vec<ToolCallRecord> = Vec::new();
         let mut plan: Vec<PlanEntry> = Vec::new();
         let mut stream_err: Option<String> = None;
+        let mut clank_router = ClankNarrationRouter::default();
 
         while let Some(ev) = acp_rx.recv().await {
             match ev {
                 AcpStreamEvent::Delta(text) => {
-                    accumulated.push_str(&text);
-                    {
-                        let mut map = state.active_streams.lock().await;
-                        if let Some(entry) = map.get_mut(&chat.id) {
-                            if entry.stream_id == stream_id {
-                                entry.snapshot.content.push_str(&text);
-                                state.events.publish(ServerEvent::ChatDelta {
-                                    chat_id: chat.id.clone(),
-                                    text: text.clone(),
-                                });
-                            }
-                        }
+                    let live_clank = state.swarms.live_for_chat(&chat.id);
+                    if let Some(chat_text) = clank_router.on_delta(
+                        &text,
+                        live_clank.as_deref(),
+                        Instant::now(),
+                        &accumulated,
+                    ) {
+                        forward_chat_delta(
+                            &state,
+                            &chat.id,
+                            &stream_id,
+                            &sse_tx,
+                            &mut accumulated,
+                            chat_text,
+                        )
+                        .await;
                     }
-                    let payload = json!({ "text": text }).to_string();
-                    emit_sse(&sse_tx, "delta", payload).await;
                 }
                 AcpStreamEvent::Thought(text) => {
                     thoughts.push(text.clone());
@@ -2116,6 +2120,8 @@ fn spawn_chat_stream_task(
                     emit_sse(&sse_tx, "thought", payload).await;
                 }
                 AcpStreamEvent::ToolCall(tc) => {
+                    let live_clank = state.swarms.live_for_chat(&chat.id);
+                    clank_router.on_tool_call(live_clank.as_deref());
                     upsert_tool_call(&mut tool_calls, tc.clone());
                     {
                         let mut map = state.active_streams.lock().await;
@@ -2178,6 +2184,20 @@ fn spawn_chat_stream_task(
             if stream_err.is_none() {
                 stream_err = Some(err);
             }
+        }
+
+        // If the turn ended with buffered narration (e.g. coordinator paused to ask the user a
+        // question while the Clank is still live), flush it into the main chat before finishing.
+        if let Some(final_chat_text) = clank_router.finish(&accumulated) {
+            forward_chat_delta(
+                &state,
+                &chat.id,
+                &stream_id,
+                &sse_tx,
+                &mut accumulated,
+                final_chat_text,
+            )
+            .await;
         }
 
         if let Some(err) = stream_err {
@@ -3445,5 +3465,260 @@ async fn delete_terminal(
         Json(json!({ "ok": true })).into_response()
     } else {
         err_resp(StatusCode::NOT_FOUND, "Terminal session not found".into())
+    }
+}
+
+const CLANK_STATUS_THROTTLE: Duration = Duration::from_millis(250);
+
+/// Routes intermediate coordinator narration emitted while a chat has a `live` Clank
+/// into that Clank's top-level live status instead of spamming the main chat transcript.
+/// Text followed by a tool call is dropped from chat; final text emitted when the turn
+/// ends (e.g. a question for the user or the final summary) is forwarded to chat normally.
+#[derive(Default)]
+struct ClankNarrationRouter {
+    buffer: String,
+    last_published_text: String,
+    last_published_at: Option<Instant>,
+    needs_paragraph_break: bool,
+}
+
+impl ClankNarrationRouter {
+    fn on_delta(
+        &mut self,
+        text: &str,
+        live_clank: Option<&SwarmInstance>,
+        now: Instant,
+        accumulated_chat: &str,
+    ) -> Option<String> {
+        if let Some(clank) = live_clank {
+            self.buffer.push_str(text);
+            let trimmed = self.buffer.trim();
+            if !trimmed.is_empty() && trimmed != self.last_published_text {
+                let due = self
+                    .last_published_at
+                    .map(|t| now.duration_since(t) >= CLANK_STATUS_THROTTLE)
+                    .unwrap_or(true);
+                if due {
+                    let _ = clank.set_live_status(trimmed, "coordinator");
+                    self.last_published_text = trimmed.to_string();
+                    self.last_published_at = Some(now);
+                }
+            }
+            return None;
+        }
+
+        let combined = if self.buffer.is_empty() {
+            text.to_string()
+        } else {
+            let mut out = std::mem::take(&mut self.buffer);
+            out.push_str(text);
+            self.last_published_text.clear();
+            self.last_published_at = None;
+            out
+        };
+
+        Some(self.with_paragraph_break_if_needed(combined, accumulated_chat))
+    }
+
+    fn on_tool_call(&mut self, live_clank: Option<&SwarmInstance>) {
+        if self.buffer.is_empty() {
+            return;
+        }
+        let buffered = std::mem::take(&mut self.buffer);
+        let trimmed = buffered.trim();
+        if !trimmed.is_empty() {
+            if let Some(clank) = live_clank {
+                if trimmed != self.last_published_text {
+                    let _ = clank.set_live_status(trimmed, "coordinator");
+                }
+            }
+            self.needs_paragraph_break = true;
+        }
+        self.last_published_text.clear();
+        self.last_published_at = None;
+    }
+
+    fn finish(&mut self, accumulated_chat: &str) -> Option<String> {
+        if self.buffer.is_empty() {
+            return None;
+        }
+        let taken = std::mem::take(&mut self.buffer);
+        self.last_published_text.clear();
+        self.last_published_at = None;
+        if taken.trim().is_empty() {
+            return None;
+        }
+        Some(self.with_paragraph_break_if_needed(taken, accumulated_chat))
+    }
+
+    fn with_paragraph_break_if_needed(&mut self, text: String, accumulated_chat: &str) -> String {
+        if !self.needs_paragraph_break {
+            return text;
+        }
+        self.needs_paragraph_break = false;
+        if !accumulated_chat.trim().is_empty()
+            && !accumulated_chat.ends_with('\n')
+            && !text.starts_with('\n')
+            && !text.trim().is_empty()
+        {
+            format!("\n\n{text}")
+        } else {
+            text
+        }
+    }
+}
+
+async fn forward_chat_delta(
+    state: &AppState,
+    chat_id: &str,
+    stream_id: &str,
+    sse_tx: &Option<mpsc::Sender<Result<Event, Infallible>>>,
+    accumulated: &mut String,
+    text: String,
+) {
+    accumulated.push_str(&text);
+    {
+        let mut map = state.active_streams.lock().await;
+        if let Some(entry) = map.get_mut(chat_id) {
+            if entry.stream_id == stream_id {
+                entry.snapshot.content.push_str(&text);
+                state.events.publish(ServerEvent::ChatDelta {
+                    chat_id: chat_id.to_string(),
+                    text: text.clone(),
+                });
+            }
+        }
+    }
+    let payload = json!({ "text": text }).to_string();
+    emit_sse(sse_tx, "delta", payload).await;
+}
+
+#[cfg(test)]
+mod clank_narration_router_tests {
+    use super::*;
+    use crate::swarm::types::CreateSwarmRequest;
+
+    #[test]
+    fn routes_intermediate_narration_to_clank_and_keeps_final_summary_in_chat() {
+        let tmp = std::env::temp_dir().join(format!(
+            "clankers-router-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mgr = SwarmManager::new(tmp.clone(), 47821, EventHub::new(), SessionTokenStore::new());
+
+        let mut router = ClankNarrationRouter::default();
+        let mut chat = String::new();
+        let t0 = Instant::now();
+
+        // 1. Before Clank exists, normal text streams to chat.
+        if let Some(out) = router.on_delta("Starting Clank.", None, t0, &chat) {
+            chat.push_str(&out);
+        }
+        assert_eq!(chat, "Starting Clank.");
+
+        // 2. Clank becomes live for this chat.
+        mgr.create_swarm(CreateSwarmRequest {
+            title: "Ship fixes".into(),
+            id: Some("clank-r1".into()),
+            repo_root: Some(tmp.to_string_lossy().to_string()),
+            chat_id: Some("chat-r1".into()),
+            stall_secs: 0,
+        })
+        .unwrap();
+        let live = mgr.live_for_chat("chat-r1").unwrap();
+
+        // 3. Intermediate narration split across two fast chunks is NOT sent to chat.
+        assert!(router
+            .on_delta("Waiting on NEX-119", Some(&live), t0, &chat)
+            .is_none());
+        assert!(router
+            .on_delta(" and NEX-142 lanes.", Some(&live), t0 + Duration::from_millis(20), &chat)
+            .is_none());
+        // Tool call flushes the complete text to Clank live_status and drops it from chat.
+        router.on_tool_call(Some(&live));
+        assert_eq!(chat, "Starting Clank.");
+        assert_eq!(
+            live.store
+                .get_meta()
+                .unwrap()
+                .live_status
+                .as_ref()
+                .map(|s| s.text.as_str()),
+            Some("Waiting on NEX-119 and NEX-142 lanes.")
+        );
+
+        // 4. Second update replaces the first in place.
+        assert!(router
+            .on_delta(
+                "Cross-family reviewers checking final diff.",
+                Some(&live),
+                t0 + Duration::from_secs(1),
+                &chat
+            )
+            .is_none());
+        router.on_tool_call(Some(&live));
+        assert_eq!(chat, "Starting Clank.");
+        assert_eq!(
+            live.store
+                .get_meta()
+                .unwrap()
+                .live_status
+                .as_ref()
+                .map(|s| s.text.as_str()),
+            Some("Cross-family reviewers checking final diff.")
+        );
+
+        // 5. Clank finishes -> final summary flows into chat with a clean paragraph break.
+        live.stop();
+        assert!(mgr.live_for_chat("chat-r1").is_none());
+        if let Some(out) = router.on_delta("All lanes integrated and verified.", None, t0 + Duration::from_secs(2), &chat) {
+            chat.push_str(&out);
+        }
+        assert!(router.finish(&chat).is_none());
+        assert_eq!(chat, "Starting Clank.\n\nAll lanes integrated and verified.");
+
+        mgr.shutdown_all();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn flushes_final_question_to_chat_if_turn_ends_while_clank_is_still_live() {
+        let tmp = std::env::temp_dir().join(format!(
+            "clankers-router-question-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mgr = SwarmManager::new(tmp.clone(), 47821, EventHub::new(), SessionTokenStore::new());
+        mgr.create_swarm(CreateSwarmRequest {
+            title: "Question test".into(),
+            id: Some("clank-q1".into()),
+            repo_root: Some(tmp.to_string_lossy().to_string()),
+            chat_id: Some("chat-q1".into()),
+            stall_secs: 0,
+        })
+        .unwrap();
+        let live = mgr.live_for_chat("chat-q1").unwrap();
+
+        let mut router = ClankNarrationRouter::default();
+        let chat = String::new();
+        let t0 = Instant::now();
+
+        // Intermediate status before a tool call -> intercepted.
+        assert!(router
+            .on_delta("Running checks.", Some(&live), t0, &chat)
+            .is_none());
+        router.on_tool_call(Some(&live));
+        assert!(chat.is_empty());
+
+        // Coordinator emits a question and ends its turn (no subsequent tool call).
+        assert!(router
+            .on_delta("Should we keep the legacy route?", Some(&live), t0 + Duration::from_secs(1), &chat)
+            .is_none());
+        let final_out = router.finish(&chat);
+        assert_eq!(final_out.as_deref(), Some("Should we keep the legacy route?"));
+
+        mgr.shutdown_all();
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -120,6 +120,45 @@ describe('summarizeClankCard', () => {
     expect(none.attentionCount).toBe(0);
     expect(none.hasAttention).toBe(false);
     expect(none.summaryLine).toBe('3 active · 10 posts');
+    expect(none.liveStatus).toBeNull();
+  });
+
+  test('surfaces trimmed liveStatus from snapshot overview or meta', () => {
+    const meta = makeSwarm({
+      live_status: {
+        text: '  Reviewing NEX-153 and NEX-142  ',
+        updated_at: '2026-12-16T16:00:00Z'
+      }
+    });
+    expect(summarizeClankCard(meta).liveStatus).toBe('Reviewing NEX-153 and NEX-142');
+
+    const snapshot = {
+      meta,
+      overview: {
+        title: meta.title,
+        status: 'live',
+        live_status: {
+          text: 'Integrating reviewed commits on main',
+          updated_at: '2026-12-16T16:05:00Z'
+        },
+        goal: { title: 'Goal', line: '' },
+        threads: [],
+        team: [],
+        screenshots: [],
+        tasks_done: 1,
+        tasks_total: 2,
+        active_member_count: 2,
+        board_count: 4
+      }
+    } as unknown as SwarmSnapshot;
+    expect(summarizeClankCard(meta, snapshot).liveStatus).toBe(
+      'Integrating reviewed commits on main'
+    );
+
+    const blankMeta = makeSwarm({
+      live_status: { text: '   ', updated_at: '2026-12-16T16:00:00Z' }
+    });
+    expect(summarizeClankCard(blankMeta).liveStatus).toBeNull();
   });
 });
 

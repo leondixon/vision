@@ -40,6 +40,7 @@ Your Svelte UI does **not** need a second WebSocket connection. Every swarm even
 - `stall_alert`: `{ seq, target, reason }`
 - `quota_warning`: `{ member, pool, detail }`
 - `swarm_status`: `{ status ("live"|"done"|"stopped") }`
+- `live_status_updated`: `{ live_status: { text, updated_at } | null }`
 
 ### Sending a board message over `/api/ws`
 ```json
@@ -65,6 +66,7 @@ Your Svelte UI does **not** need a second WebSocket connection. Every swarm even
 - `POST /api/swarms` — `{ title?, id?, repo_root?, chat_id?, stall_secs? }`
 - `GET /api/swarms/{id}` — complete `SwarmSnapshot` (`meta`, `overview`, `plan`, `members`, `channels`, `board`, `graph`) to hydrate all 4 tabs in one request
 - `PUT /api/swarms/{id}/title` — `{ title, caller? }`
+- `PUT /api/swarms/{id}/status` — `{ text, caller? }` (sets or clears top-level live coordinator status)
 - `POST /api/swarms/{id}/stop` — stops all running worker process groups and marks swarm `stopped`
 - `DELETE /api/swarms/{id}` — stops and removes swarm data
 - `GET /api/swarms/models?all=true` — live model catalog & quota pools across `claude-subscription`, `agy-gemini`, `agy-claude`, `cursor`

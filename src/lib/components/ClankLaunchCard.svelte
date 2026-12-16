@@ -26,8 +26,11 @@
   const cardAvatar = $derived(resolveSwarmMemberAvatar(swarm.id, 'coordinator'));
   const statusText = $derived(card.statusLabel);
   const summary = $derived(card.summaryLine);
+  const liveStatus = $derived(card.liveStatus);
   const ariaLabel = $derived(
-    `${isOpen ? 'Hide' : 'Open'} Clank UI: ${title} (${statusText}${summary ? `, ${summary}` : ''})`
+    `${isOpen ? 'Hide' : 'Open'} Clank UI: ${title} (${statusText}${
+      liveStatus ? `, ${liveStatus}` : ''
+    }${summary ? `, ${summary}` : ''})`
   );
 </script>
 
@@ -71,6 +74,9 @@
         <span>{statusText}</span>
       </span>
     </span>
+    {#if liveStatus}
+      <span class="clank-live-status" title={liveStatus}>{liveStatus}</span>
+    {/if}
     <span class="clank-summary">{summary}</span>
   </span>
 
@@ -212,8 +218,19 @@
     font-variant-numeric: tabular-nums;
   }
 
-  .clank-summary {
+  .clank-live-status {
     font-size: 12px;
+    line-height: 1.4;
+    color: var(--text-primary);
+    display: -webkit-box;
+    line-clamp: 2;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+
+  .clank-summary {
+    font-size: 11.5px;
     color: var(--text-secondary);
     overflow: hidden;
     text-overflow: ellipsis;

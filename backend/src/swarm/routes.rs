@@ -2,7 +2,8 @@ use crate::routes::{AppState, AuthContext};
 use crate::swarm::backends;
 use crate::swarm::types::{
     AddWorkerRequest, ChannelSubRequest, CreateChannelRequest, CreateSwarmRequest,
-    KillMemberRequest, PostMessageRequest, SetTitleRequest, SwarmPlan, SwitchModelRequest,
+    KillMemberRequest, PostMessageRequest, SetLiveStatusRequest, SetTitleRequest, SwarmPlan,
+    SwitchModelRequest,
 };
 use axum::{
     extract::{Path, Query, State},
@@ -29,6 +30,7 @@ pub fn swarm_router() -> Router<AppState> {
         .route("/api/swarms/{id}/overview", get(get_overview))
         .route("/api/swarms/{id}/graph", get(get_graph))
         .route("/api/swarms/{id}/title", put(put_title))
+        .route("/api/swarms/{id}/status", put(put_live_status))
         .route("/api/swarms/{id}/plan", get(get_plan).put(put_plan))
         .route("/api/swarms/{id}/board", get(get_board).post(post_board))
         .route("/api/swarms/{id}/wait", get(wait_board))
@@ -160,6 +162,21 @@ async fn put_title(
     };
     let caller = req.caller.as_deref().unwrap_or("coordinator");
     match inst.set_title(&req.title, caller) {
+        Ok(meta) => Json(meta).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn put_live_status(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<SetLiveStatusRequest>,
+) -> Response {
+    let Some(inst) = state.swarms.get(&id) else {
+        return not_found(&id);
+    };
+    let caller = req.caller.as_deref().unwrap_or("coordinator");
+    match inst.set_live_status(&req.text, caller) {
         Ok(meta) => Json(meta).into_response(),
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
     }

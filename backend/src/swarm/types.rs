@@ -250,6 +250,12 @@ pub struct SwarmPlan {
     pub threads: Vec<PlanThread>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveStatus {
+    pub text: String,
+    pub updated_at: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SwarmMeta {
     pub id: String,
@@ -257,6 +263,8 @@ pub struct SwarmMeta {
     pub repo_root: String,
     pub chat_id: Option<String>,
     pub status: String, // "live" | "done" | "stopped"
+    #[serde(default)]
+    pub live_status: Option<LiveStatus>,
     pub head_seq: i64,
     pub active_members: usize,
     pub created_at: DateTime<Utc>,
@@ -299,6 +307,8 @@ pub struct TeamCard {
 pub struct SwarmOverview {
     pub title: String,
     pub status: String,
+    #[serde(default)]
+    pub live_status: Option<LiveStatus>,
     pub goal: PlanGoal,
     pub tasks_done: usize,
     pub tasks_total: usize,
@@ -436,6 +446,9 @@ pub enum SwarmEvent {
     SwarmStatus {
         status: String,
     },
+    LiveStatusUpdated {
+        live_status: Option<LiveStatus>,
+    },
 }
 
 // --- API Request/Response payloads ---
@@ -529,6 +542,13 @@ pub struct KillMemberRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SetTitleRequest {
     pub title: String,
+    #[serde(default)]
+    pub caller: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetLiveStatusRequest {
+    pub text: String,
     #[serde(default)]
     pub caller: Option<String>,
 }

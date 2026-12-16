@@ -104,12 +104,18 @@ export interface SwarmPlan {
   threads: SwarmPlanThread[];
 }
 
+export interface SwarmLiveStatus {
+  text: string;
+  updated_at: string;
+}
+
 export interface SwarmMeta {
   id: string;
   title: string;
   repo_root: string;
   chat_id: string | null;
   status: SwarmStatus | string;
+  live_status?: SwarmLiveStatus | null;
   head_seq: number;
   active_members: number;
   created_at: string;
@@ -148,6 +154,7 @@ export interface SwarmTeamCard {
 export interface SwarmOverview {
   title: string;
   status: SwarmStatus | string;
+  live_status?: SwarmLiveStatus | null;
   goal: SwarmPlanGoal;
   tasks_done: number;
   tasks_total: number;
@@ -252,7 +259,8 @@ export type SwarmEvent =
   | { type: 'channel_updated'; channel: SwarmChannel }
   | { type: 'stall_alert'; seq: number; target: string; reason: string }
   | { type: 'quota_warning'; member: string; pool: string; detail: string }
-  | { type: 'swarm_status'; status: SwarmStatus | string };
+  | { type: 'swarm_status'; status: SwarmStatus | string }
+  | { type: 'live_status_updated'; live_status: SwarmLiveStatus | null };
 
 export interface SwarmEventPayload {
   swarm_id: string;
