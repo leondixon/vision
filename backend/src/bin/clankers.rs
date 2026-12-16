@@ -26,6 +26,7 @@ DOMAINS:
   skills    List available slash skills for a workspace or chat
   linear    List, inspect, comment on, and update Linear issues
   slack     List Slack channels, read history, and post messages
+  grok-bot  Ask configured Grok Bots headlessly and inspect responses
   browser   Capture browser page screenshots into Clankers
   clank     Orchestrate multi-provider agent clanks (Claude, Antigravity Gemini 4, Cursor)
 
@@ -271,6 +272,62 @@ NOTE:
   This is a mutating action and may pause for human approval in Clankers UI.
 ";
 
+const GROK_BOT_HELP: &str = "\
+clankers grok-bot — Ask configured Grok Bots headlessly and inspect responses
+
+USAGE:
+  clankers grok-bot <subcommand> [options]
+
+SUBCOMMANDS:
+  list      List configured Grok Bots [--json]
+  ask       Ask a Grok Bot <bot> <prompt> [--payload <json>] [--trigger-bot <persona-id>] [--no-wait] [--timeout <secs>] [--json]
+  status    Inspect a Grok Bot request <request-id> [--json]
+  requests  List recent Grok Bot requests [--limit <n>] [--json]
+
+Run `clankers grok-bot <subcommand> --help` for details.
+";
+
+const GROK_BOT_LIST_HELP: &str = "\
+USAGE:
+  clankers grok-bot list [--json]
+
+OPTIONS:
+  --json          Output pretty JSON
+  -h, --help      Show this help
+";
+
+const GROK_BOT_ASK_HELP: &str = "\
+USAGE:
+  clankers grok-bot ask <bot> <prompt> [options]
+
+OPTIONS:
+  --payload <json>            Optional JSON payload sent to the Grok Bot
+  --trigger-bot <persona-id>  Internal Clankers persona to trigger on reply
+  --no-wait                   Return immediately without waiting for the reply
+  --timeout <secs>            Wait timeout in seconds (default: 120; ignored with --no-wait)
+  --json                      Output pretty JSON
+  -h, --help                  Show this help
+";
+
+const GROK_BOT_STATUS_HELP: &str = "\
+USAGE:
+  clankers grok-bot status <request-id> [--json]
+
+OPTIONS:
+  --json          Output pretty JSON
+  -h, --help      Show this help
+";
+
+const GROK_BOT_REQUESTS_HELP: &str = "\
+USAGE:
+  clankers grok-bot requests [--limit <n>] [--json]
+
+OPTIONS:
+  --limit <n>     Maximum number of requests to return (default: 20)
+  --json          Output pretty JSON
+  -h, --help      Show this help
+";
+
 const BROWSER_HELP: &str = "\
 clankers browser — Browser capture commands
 
@@ -368,6 +425,26 @@ enum Command {
         channel: String,
         text: String,
         thread: Option<String>,
+        json: bool,
+    },
+    GrokBotList {
+        json: bool,
+    },
+    GrokBotAsk {
+        bot: String,
+        prompt: String,
+        payload: Option<String>,
+        trigger_bot: Option<String>,
+        wait: bool,
+        timeout: u64,
+        json: bool,
+    },
+    GrokBotStatus {
+        request_id: String,
+        json: bool,
+    },
+    GrokBotRequests {
+        limit: usize,
         json: bool,
     },
     BrowserCapture {
@@ -680,6 +757,7 @@ fn parse_args(raw_args: &[String], default_chat_id: Option<String>) -> Result<Ac
         "-V" | "--version" => Ok(Action::Version),
         "linear" => parse_linear(&raw_args[1..]),
         "slack" => parse_slack(&raw_args[1..]),
+        "grok-bot" => parse_grok_bot(&raw_args[1..]),
         "browser" => parse_browser(&raw_args[1..], default_chat_id),
         "clank" | "swarm" => parse_swarm(&raw_args[1..], default_chat_id),
         "trigger" => parse_trigger(&raw_args[1..]),
@@ -1024,6 +1102,178 @@ fn parse_slack(args: &[String]) -> Result<Action, String> {
         }
         other => Err(format!(
             "Unknown slack subcommand `{other}`. Run `clankers slack --help`."
+        )),
+    }
+}
+
+fn parse_grok_bot(args: &[String]) -> Result<Action, String> {
+    if args.is_empty() || is_help_flag(&args[0]) || args[0] == "help" {
+        return Ok(Action::Help(GROK_BOT_HELP));
+    }
+    let sub = args[0].as_str();
+    let rest = &args[1..];
+    match sub {
+        "list" => {
+            if has_help_flag(rest) {
+                return Ok(Action::Help(GROK_BOT_LIST_HELP));
+            }
+            let mut json = false;
+            for arg in rest {
+                if arg == "--json" {
+                    json = true;
+                } else {
+                    return Err(format!(
+                        "Unexpected argument `{arg}` for `clankers grok-bot list`. Run `clankers grok-bot list --help`."
+                    ));
+                }
+            }
+            Ok(Action::Run(Command::GrokBotList { json }))
+        }
+        "ask" => {
+            if has_help_flag(rest) {
+                return Ok(Action::Help(GROK_BOT_ASK_HELP));
+            }
+            let mut bot: Option<String> = None;
+            let mut prompt: Option<String> = None;
+            let mut payload: Option<String> = None;
+            let mut trigger_bot: Option<String> = None;
+            let mut wait = true;
+            let mut timeout = 120u64;
+            let mut json = false;
+            let mut after_dd = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let arg = &rest[i];
+                if !after_dd && arg == "--" {
+                    after_dd = true;
+                    i += 1;
+                    continue;
+                }
+                if !after_dd && arg.starts_with('-') {
+                    let (flag, inline) = split_flag(arg);
+                    match flag {
+                        "--payload" => {
+                            let val = next_flag_value(rest, &mut i, "--payload", inline)?;
+                            serde_json::from_str::<Value>(&val)
+                                .map_err(|e| format!("Invalid --payload JSON: {e}"))?;
+                            payload = Some(val);
+                        }
+                        "--trigger-bot" => {
+                            let val = next_flag_value(rest, &mut i, "--trigger-bot", inline)?;
+                            if val.trim().is_empty() {
+                                return Err(
+                                    "Invalid --trigger-bot: persona ID cannot be empty."
+                                        .to_string(),
+                                );
+                            }
+                            trigger_bot = Some(val);
+                        }
+                        "--no-wait" if inline.is_none() => wait = false,
+                        "--timeout" => {
+                            let val = next_flag_value(rest, &mut i, "--timeout", inline)?;
+                            timeout = parse_positive_u64(&val, "--timeout")?;
+                        }
+                        "--json" if inline.is_none() => json = true,
+                        other => {
+                            return Err(format!(
+                                "Unknown option `{other}` for `clankers grok-bot ask`. Run `clankers grok-bot ask --help`."
+                            ));
+                        }
+                    }
+                } else if bot.is_none() {
+                    bot = Some(arg.clone());
+                } else if prompt.is_none() {
+                    prompt = Some(arg.clone());
+                } else {
+                    return Err(format!(
+                        "Unexpected positional argument `{arg}` for `clankers grok-bot ask`."
+                    ));
+                }
+                i += 1;
+            }
+            let bot = bot
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    "Missing required <bot>. Usage: clankers grok-bot ask <bot> <prompt> [--payload <json>] [--trigger-bot <persona-id>] [--no-wait] [--timeout <secs>] [--json]"
+                        .to_string()
+                })?;
+            let prompt = prompt
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    "Missing required <prompt>. Usage: clankers grok-bot ask <bot> <prompt> [--payload <json>] [--trigger-bot <persona-id>] [--no-wait] [--timeout <secs>] [--json]"
+                        .to_string()
+                })?;
+            Ok(Action::Run(Command::GrokBotAsk {
+                bot,
+                prompt,
+                payload,
+                trigger_bot,
+                wait,
+                timeout,
+                json,
+            }))
+        }
+        "status" => {
+            if has_help_flag(rest) {
+                return Ok(Action::Help(GROK_BOT_STATUS_HELP));
+            }
+            let mut request_id: Option<String> = None;
+            let mut json = false;
+            let mut after_dd = false;
+            for arg in rest {
+                if !after_dd && arg == "--" {
+                    after_dd = true;
+                    continue;
+                }
+                if !after_dd && arg == "--json" {
+                    json = true;
+                } else if !after_dd && arg.starts_with('-') {
+                    return Err(format!(
+                        "Unknown option `{arg}` for `clankers grok-bot status`. Run `clankers grok-bot status --help`."
+                    ));
+                } else if request_id.is_none() {
+                    request_id = Some(arg.clone());
+                } else {
+                    return Err(format!(
+                        "Unexpected positional argument `{arg}` for `clankers grok-bot status`."
+                    ));
+                }
+            }
+            let request_id = request_id
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    "Missing required <request-id>. Usage: clankers grok-bot status <request-id> [--json]"
+                        .to_string()
+                })?;
+            Ok(Action::Run(Command::GrokBotStatus { request_id, json }))
+        }
+        "requests" => {
+            if has_help_flag(rest) {
+                return Ok(Action::Help(GROK_BOT_REQUESTS_HELP));
+            }
+            let mut limit = 20usize;
+            let mut json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let (flag, inline) = split_flag(&rest[i]);
+                match flag {
+                    "--limit" | "-n" => {
+                        let val = next_flag_value(rest, &mut i, "--limit", inline)?;
+                        limit = parse_positive_usize(&val, "--limit")?;
+                    }
+                    "--json" if inline.is_none() => json = true,
+                    other => {
+                        return Err(format!(
+                            "Unknown option `{other}` for `clankers grok-bot requests`. Run `clankers grok-bot requests --help`."
+                        ));
+                    }
+                }
+                i += 1;
+            }
+            Ok(Action::Run(Command::GrokBotRequests { limit, json }))
+        }
+        other => Err(format!(
+            "Unknown grok-bot subcommand `{other}`. Run `clankers grok-bot --help`."
         )),
     }
 }
@@ -3076,6 +3326,96 @@ fn format_human_output(cmd: &Command, val: &Value) -> String {
                 format!("Posted to {channel}{ts_part}{suffix}: {text}")
             }
         }
+        Command::GrokBotList { .. } => {
+            let items = val
+                .get("bots")
+                .and_then(Value::as_array)
+                .or_else(|| val.as_array());
+            let Some(bots) = items else {
+                return serde_json::to_string_pretty(val).unwrap_or_default();
+            };
+            if bots.is_empty() {
+                return "No Grok Bots configured.".to_string();
+            }
+            let mut lines = Vec::with_capacity(bots.len() + 1);
+            lines.push(format!(
+                "{:<18} {:<16} {:<20} {:<18} {}",
+                "SLUG", "ID", "NAME", "DEFAULT TRIGGER", "ROLE"
+            ));
+            for bot in bots {
+                let slug = val_str(bot, &["slug"]);
+                let id = val_str(bot, &["id"]);
+                let name = val_str(bot, &["name"]);
+                let role = val_str(bot, &["role"]);
+                let trigger = val_str(bot, &["default_target_persona_id"]);
+                let trigger_display = if trigger.is_empty() { "-" } else { trigger };
+                let role_display = if role.is_empty() { "-" } else { role };
+                lines.push(format!(
+                    "{:<18} {:<16} {:<20} {:<18} {}",
+                    slug, id, name, trigger_display, role_display
+                ));
+            }
+            lines.join("\n")
+        }
+        Command::GrokBotAsk { .. } | Command::GrokBotStatus { .. } => {
+            format_grok_bot_request(val)
+        }
+        Command::GrokBotRequests { .. } => {
+            let items = val
+                .get("requests")
+                .and_then(Value::as_array)
+                .or_else(|| val.as_array());
+            let Some(requests) = items else {
+                return serde_json::to_string_pretty(val).unwrap_or_default();
+            };
+            if requests.is_empty() {
+                return "No Grok Bot requests found.".to_string();
+            }
+            requests
+                .iter()
+                .map(|r| {
+                    let id = val_str(r, &["id"]);
+                    let status = val_str(r, &["status"]);
+                    let bot = {
+                        let name = val_str(r, &["bot_name"]);
+                        if name.is_empty() {
+                            val_str(r, &["bot_id"])
+                        } else {
+                            name
+                        }
+                    };
+                    let created_at = val_str(r, &["created_at"]);
+                    let triggered = val_str(r, &["triggered_id"]);
+                    let triggered_part = if triggered.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" triggered={triggered}")
+                    };
+                    let preview_raw = {
+                        let s = val_str(r, &["summary"]);
+                        if !s.is_empty() {
+                            s
+                        } else {
+                            let e = val_str(r, &["error"]);
+                            if !e.is_empty() {
+                                e
+                            } else {
+                                val_str(r, &["prompt"])
+                            }
+                        }
+                    };
+                    let preview_line = preview_raw.lines().next().unwrap_or("");
+                    let preview: String = if preview_line.chars().count() > 80 {
+                        let truncated: String = preview_line.chars().take(77).collect();
+                        format!("{truncated}...")
+                    } else {
+                        preview_line.to_string()
+                    };
+                    format!("{id} [{status}] {bot} at={created_at}{triggered_part} — {preview}")
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
         Command::BrowserCapture { .. } => {
             let shot = val.get("screenshot").unwrap_or(val);
             let id = val_str(shot, &["id"]);
@@ -3752,6 +4092,71 @@ fn format_human_output(cmd: &Command, val: &Value) -> String {
     }
 }
 
+fn format_grok_bot_request(val: &Value) -> String {
+    let id = val_str(val, &["id"]);
+    let bot_name = {
+        let name = val_str(val, &["bot_name"]);
+        if name.is_empty() {
+            val_str(val, &["bot_id"])
+        } else {
+            name
+        }
+    };
+    let status = val_str(val, &["status"]);
+    let summary = val_str(val, &["summary"]);
+    let answer = val_str(val, &["answer"]);
+    let error = val_str(val, &["error"]);
+    let target_persona = val_str(val, &["target_persona_id"]);
+    let triggered_id = val_str(val, &["triggered_id"]);
+
+    let mut out = Vec::new();
+    if !id.is_empty() {
+        out.push(format!("Request:   {id}"));
+    }
+    if !bot_name.is_empty() {
+        out.push(format!("Bot:       {bot_name}"));
+    }
+    if !status.is_empty() {
+        out.push(format!("Status:    {status}"));
+    }
+    if !triggered_id.is_empty() {
+        if target_persona.is_empty() {
+            out.push(format!("Triggered: {triggered_id}"));
+        } else {
+            out.push(format!("Triggered: {triggered_id} (persona: {target_persona})"));
+        }
+    }
+    if !error.is_empty() {
+        out.push(format!("Error:     {error}"));
+    }
+    if !summary.is_empty() {
+        out.push(format!("Summary:   {summary}"));
+    }
+    if !answer.is_empty() {
+        if !out.is_empty() {
+            out.push(String::new());
+        }
+        out.push(answer.to_string());
+    } else if summary.is_empty() {
+        if let Some(resp_data) = val.get("response_data").filter(|v| !v.is_null()) {
+            if let Ok(pretty) = serde_json::to_string_pretty(resp_data) {
+                if !out.is_empty() {
+                    out.push(String::new());
+                }
+                out.push(format!("Response data:\n{pretty}"));
+            }
+        }
+    }
+    if status == "pending" && !id.is_empty() {
+        out.push(format!("Check status with: clankers grok-bot status {id}"));
+    }
+    if out.is_empty() {
+        serde_json::to_string_pretty(val).unwrap_or_default()
+    } else {
+        out.join("\n")
+    }
+}
+
 fn read_all_stdin() -> Result<String, String> {
     let mut s = String::new();
     std::io::stdin()
@@ -3989,12 +4394,7 @@ async fn resolve_swarm_id(
     Err("No active clank found for this directory; create one with `clankers clank init` or pass `--clank <id>`.".to_string())
 }
 
-async fn execute(cmd: Command) -> Result<String, CliError> {
-    let raw_api_url = non_empty_env("CLANKERS_API_URL")
-        .unwrap_or_else(|| DEFAULT_API_URL.to_string());
-    let base_url = validate_api_url(&raw_api_url, allow_remote_api_enabled())?;
-    let token = resolve_token();
-
+fn command_http_timeout(cmd: &Command) -> Duration {
     let is_mutating = matches!(
         cmd,
         Command::LinearComment { .. }
@@ -4002,14 +4402,26 @@ async fn execute(cmd: Command) -> Result<String, CliError> {
             | Command::SlackPost { .. }
             | Command::BrowserCapture { .. }
     );
-    let is_long_wait = matches!(cmd, Command::SwarmWait { .. });
-    let timeout = if let Command::SwarmWait { timeout, .. } = cmd {
-        Duration::from_secs(timeout.saturating_add(15))
-    } else if is_mutating || is_long_wait {
-        Duration::from_secs(MUTATION_TIMEOUT_SECS)
-    } else {
-        Duration::from_secs(READ_TIMEOUT_SECS)
-    };
+    match cmd {
+        Command::SwarmWait { timeout, .. } => Duration::from_secs(timeout.saturating_add(15)),
+        Command::GrokBotAsk {
+            wait: true,
+            timeout,
+            ..
+        } => Duration::from_secs(timeout.saturating_add(30).max(60)),
+        Command::GrokBotAsk { wait: false, .. } => Duration::from_secs(60),
+        _ if is_mutating => Duration::from_secs(MUTATION_TIMEOUT_SECS),
+        _ => Duration::from_secs(READ_TIMEOUT_SECS),
+    }
+}
+
+async fn execute(cmd: Command) -> Result<String, CliError> {
+    let raw_api_url = non_empty_env("CLANKERS_API_URL")
+        .unwrap_or_else(|| DEFAULT_API_URL.to_string());
+    let base_url = validate_api_url(&raw_api_url, allow_remote_api_enabled())?;
+    let token = resolve_token();
+
+    let timeout = command_http_timeout(&cmd);
 
     let client = reqwest::Client::builder()
         .timeout(timeout)
@@ -4353,6 +4765,49 @@ async fn execute(cmd: Command) -> Result<String, CliError> {
                 payload.insert("thread_ts".to_string(), Value::String(ts.clone()));
             }
             (*json, client.post(url).json(&Value::Object(payload)))
+        }
+        Command::GrokBotList { json } => {
+            let url = format!("{base_url}/api/integrations/grok-bot/bots");
+            (*json, client.get(url))
+        }
+        Command::GrokBotAsk {
+            bot,
+            prompt,
+            payload,
+            trigger_bot,
+            wait,
+            timeout: wait_timeout,
+            json,
+        } => {
+            let bot_enc = encode_path_segment(bot);
+            let url = format!("{base_url}/api/integrations/grok-bot/bots/{bot_enc}/ask");
+            let mut body = Map::new();
+            body.insert("prompt".to_string(), Value::String(prompt.clone()));
+            if let Some(raw_payload) = payload {
+                let parsed: Value = serde_json::from_str(raw_payload)
+                    .map_err(|e| format!("Invalid --payload JSON: {e}"))?;
+                body.insert("payload".to_string(), parsed);
+            }
+            if let Some(persona_id) = trigger_bot {
+                body.insert(
+                    "target_persona_id".to_string(),
+                    Value::String(persona_id.clone()),
+                );
+            }
+            body.insert("wait".to_string(), Value::Bool(*wait));
+            if *wait {
+                body.insert("timeout_secs".to_string(), json!(wait_timeout));
+            }
+            (*json, client.post(url).json(&Value::Object(body)))
+        }
+        Command::GrokBotStatus { request_id, json } => {
+            let id_enc = encode_path_segment(request_id);
+            let url = format!("{base_url}/api/integrations/grok-bot/requests/{id_enc}");
+            (*json, client.get(url))
+        }
+        Command::GrokBotRequests { limit, json } => {
+            let url = format!("{base_url}/api/integrations/grok-bot/requests");
+            (*json, client.get(url).query(&[("limit", limit.to_string())]))
         }
         Command::BrowserCapture {
             url: page_url,
@@ -5653,9 +6108,309 @@ mod tests {
                 swarm: Some("abc123".into()),
                 include_killed: false,
                 set: Some("Integrating reviewed commits".into()),
-                as_member: "coordinator".into(),
+                as_member: default_swarm_member(),
                 json: true,
             })
         );
+    }
+
+    #[test]
+    fn parses_grok_bot_commands() {
+        assert_eq!(
+            parse_args(&s(&["grok-bot", "list"]), None).unwrap(),
+            Action::Run(Command::GrokBotList { json: false })
+        );
+        assert_eq!(
+            parse_args(&s(&["grok-bot", "list", "--json"]), None).unwrap(),
+            Action::Run(Command::GrokBotList { json: true })
+        );
+        assert!(parse_args(&s(&["grok-bot", "list", "extra"]), None).is_err());
+
+        // ask with defaults
+        assert_eq!(
+            parse_args(&s(&["grok-bot", "ask", "pm-bot", "What is the launch plan?"]), None).unwrap(),
+            Action::Run(Command::GrokBotAsk {
+                bot: "pm-bot".into(),
+                prompt: "What is the launch plan?".into(),
+                payload: None,
+                trigger_bot: None,
+                wait: true,
+                timeout: 120,
+                json: false,
+            })
+        );
+
+        // ask with all flags
+        assert_eq!(
+            parse_args(
+                &s(&[
+                    "grok-bot",
+                    "ask",
+                    "qa-bot",
+                    "Run smoke check",
+                    "--payload",
+                    r#"{"branch":"main","pr":42}"#,
+                    "--trigger-bot",
+                    "eng",
+                    "--no-wait",
+                    "--timeout",
+                    "45",
+                    "--json"
+                ]),
+                None
+            )
+            .unwrap(),
+            Action::Run(Command::GrokBotAsk {
+                bot: "qa-bot".into(),
+                prompt: "Run smoke check".into(),
+                payload: Some(r#"{"branch":"main","pr":42}"#.into()),
+                trigger_bot: Some("eng".into()),
+                wait: false,
+                timeout: 45,
+                json: true,
+            })
+        );
+
+        // ask with inline = syntax and `--` positional separator
+        assert_eq!(
+            parse_args(
+                &s(&[
+                    "grok-bot",
+                    "ask",
+                    "--payload=[1,2,3]",
+                    "--trigger-bot=pm",
+                    "--timeout=90",
+                    "--",
+                    "pm-bot",
+                    "--leading-dash prompt"
+                ]),
+                None
+            )
+            .unwrap(),
+            Action::Run(Command::GrokBotAsk {
+                bot: "pm-bot".into(),
+                prompt: "--leading-dash prompt".into(),
+                payload: Some("[1,2,3]".into()),
+                trigger_bot: Some("pm".into()),
+                wait: true,
+                timeout: 90,
+                json: false,
+            })
+        );
+
+        // status
+        assert_eq!(
+            parse_args(&s(&["grok-bot", "status", "gbr_123", "--json"]), None).unwrap(),
+            Action::Run(Command::GrokBotStatus {
+                request_id: "gbr_123".into(),
+                json: true,
+            })
+        );
+
+        // requests with default and custom limit
+        assert_eq!(
+            parse_args(&s(&["grok-bot", "requests"]), None).unwrap(),
+            Action::Run(Command::GrokBotRequests {
+                limit: 20,
+                json: false,
+            })
+        );
+        assert_eq!(
+            parse_args(&s(&["grok-bot", "requests", "--limit", "5", "--json"]), None).unwrap(),
+            Action::Run(Command::GrokBotRequests {
+                limit: 5,
+                json: true,
+            })
+        );
+        assert_eq!(
+            parse_args(&s(&["grok-bot", "requests", "-n", "10"]), None).unwrap(),
+            Action::Run(Command::GrokBotRequests {
+                limit: 10,
+                json: false,
+            })
+        );
+    }
+
+    #[test]
+    fn validates_grok_bot_errors_and_help() {
+        // Help screens
+        assert_eq!(
+            parse_args(&s(&["grok-bot"]), None).unwrap(),
+            Action::Help(GROK_BOT_HELP)
+        );
+        assert_eq!(
+            parse_args(&s(&["grok-bot", "--help"]), None).unwrap(),
+            Action::Help(GROK_BOT_HELP)
+        );
+        assert_eq!(
+            parse_args(&s(&["grok-bot", "list", "--help"]), None).unwrap(),
+            Action::Help(GROK_BOT_LIST_HELP)
+        );
+        assert_eq!(
+            parse_args(&s(&["grok-bot", "ask", "--help"]), None).unwrap(),
+            Action::Help(GROK_BOT_ASK_HELP)
+        );
+        assert_eq!(
+            parse_args(&s(&["grok-bot", "status", "--help"]), None).unwrap(),
+            Action::Help(GROK_BOT_STATUS_HELP)
+        );
+        assert_eq!(
+            parse_args(&s(&["grok-bot", "requests", "--help"]), None).unwrap(),
+            Action::Help(GROK_BOT_REQUESTS_HELP)
+        );
+
+        // Invalid JSON payload
+        let err = parse_args(
+            &s(&["grok-bot", "ask", "pm", "hi", "--payload", "{not-json}"]),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("Invalid --payload JSON"), "got: {err}");
+
+        // Missing args
+        assert!(parse_args(&s(&["grok-bot", "ask"]), None).is_err());
+        assert!(parse_args(&s(&["grok-bot", "ask", "pm"]), None).is_err());
+        assert!(parse_args(&s(&["grok-bot", "ask", "   ", "hello"]), None).is_err());
+        assert!(parse_args(&s(&["grok-bot", "ask", "pm", "   "]), None).is_err());
+        assert!(parse_args(&s(&["grok-bot", "ask", "pm", "hi", "extra"]), None).is_err());
+        assert!(parse_args(&s(&["grok-bot", "ask", "pm", "hi", "--trigger-bot", ""]), None).is_err());
+        assert!(parse_args(&s(&["grok-bot", "ask", "pm", "hi", "--timeout", "0"]), None).is_err());
+        assert!(parse_args(&s(&["grok-bot", "ask", "pm", "hi", "--timeout", "abc"]), None).is_err());
+        assert!(parse_args(&s(&["grok-bot", "ask", "pm", "hi", "--bogus"]), None).is_err());
+        assert!(parse_args(&s(&["grok-bot", "status"]), None).is_err());
+        assert!(parse_args(&s(&["grok-bot", "status", "gbr_1", "extra"]), None).is_err());
+        assert!(parse_args(&s(&["grok-bot", "requests", "--limit", "0"]), None).is_err());
+        assert!(parse_args(&s(&["grok-bot", "requests", "--limit", "nope"]), None).is_err());
+        assert!(parse_args(&s(&["grok-bot", "unknown"]), None).is_err());
+    }
+
+    #[test]
+    fn grok_bot_http_timeout_exceeds_wait_timeout() {
+        let cmd_default = Command::GrokBotAsk {
+            bot: "pm".into(),
+            prompt: "hi".into(),
+            payload: None,
+            trigger_bot: None,
+            wait: true,
+            timeout: 120,
+            json: false,
+        };
+        assert_eq!(command_http_timeout(&cmd_default), Duration::from_secs(150));
+
+        let cmd_long = Command::GrokBotAsk {
+            bot: "pm".into(),
+            prompt: "hi".into(),
+            payload: None,
+            trigger_bot: None,
+            wait: true,
+            timeout: 300,
+            json: false,
+        };
+        assert_eq!(command_http_timeout(&cmd_long), Duration::from_secs(330));
+
+        let cmd_short = Command::GrokBotAsk {
+            bot: "pm".into(),
+            prompt: "hi".into(),
+            payload: None,
+            trigger_bot: None,
+            wait: true,
+            timeout: 10,
+            json: false,
+        };
+        assert!(command_http_timeout(&cmd_short) >= Duration::from_secs(60));
+
+        let cmd_async = Command::GrokBotAsk {
+            bot: "pm".into(),
+            prompt: "hi".into(),
+            payload: None,
+            trigger_bot: None,
+            wait: false,
+            timeout: 120,
+            json: false,
+        };
+        assert_eq!(command_http_timeout(&cmd_async), Duration::from_secs(60));
+    }
+
+    #[test]
+    fn formats_grok_bot_human_outputs() {
+        let list_cmd = Command::GrokBotList { json: false };
+        let bots = json!([
+            {
+                "id": "gb_1",
+                "name": "PM Grok",
+                "slug": "pm-grok",
+                "role": "Product triage",
+                "default_target_persona_id": "pm"
+            }
+        ]);
+        let list_out = format_human_output(&list_cmd, &bots);
+        assert!(list_out.contains("pm-grok"));
+        assert!(list_out.contains("gb_1"));
+        assert!(list_out.contains("PM Grok"));
+        assert!(list_out.contains("pm"));
+        assert!(list_out.contains("Product triage"));
+
+        let ask_cmd = Command::GrokBotAsk {
+            bot: "pm-grok".into(),
+            prompt: "Status?".into(),
+            payload: None,
+            trigger_bot: None,
+            wait: true,
+            timeout: 120,
+            json: false,
+        };
+        let completed = json!({
+            "id": "gbr_1",
+            "bot_id": "gb_1",
+            "bot_name": "PM Grok",
+            "status": "completed",
+            "summary": "All green",
+            "answer": "Detailed report here.",
+            "target_persona_id": "pm",
+            "triggered_id": "trg_42"
+        });
+        let completed_out = format_human_output(&ask_cmd, &completed);
+        assert!(completed_out.contains("gbr_1"));
+        assert!(completed_out.contains("PM Grok"));
+        assert!(completed_out.contains("completed"));
+        assert!(completed_out.contains("trg_42"));
+        assert!(completed_out.contains("All green"));
+        assert!(completed_out.contains("Detailed report here."));
+
+        let pending = json!({
+            "id": "gbr_2",
+            "bot_id": "gb_1",
+            "bot_name": "PM Grok",
+            "status": "pending"
+        });
+        let pending_out = format_human_output(&ask_cmd, &pending);
+        assert!(pending_out.contains("gbr_2"));
+        assert!(pending_out.contains("pending"));
+        assert!(pending_out.contains("clankers grok-bot status gbr_2"));
+
+        let status_cmd = Command::GrokBotStatus {
+            request_id: "gbr_3".into(),
+            json: false,
+        };
+        let failed = json!({
+            "id": "gbr_3",
+            "bot_id": "gb_1",
+            "bot_name": "PM Grok",
+            "status": "failed",
+            "error": "Webhook 502"
+        });
+        let failed_out = format_human_output(&status_cmd, &failed);
+        assert!(failed_out.contains("failed"));
+        assert!(failed_out.contains("Webhook 502"));
+
+        let reqs_cmd = Command::GrokBotRequests {
+            limit: 20,
+            json: false,
+        };
+        let reqs = json!([completed, failed]);
+        let reqs_out = format_human_output(&reqs_cmd, &reqs);
+        assert!(reqs_out.contains("gbr_1 [completed] PM Grok"));
+        assert!(reqs_out.contains("triggered=trg_42"));
+        assert!(reqs_out.contains("gbr_3 [failed] PM Grok"));
     }
 }
