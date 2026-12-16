@@ -283,32 +283,36 @@
   .bot-pills {
     display: flex;
     flex-wrap: wrap;
-    gap: 4px;
-    padding: 0 2px;
+    gap: 2px;
+    padding: 2px;
+    border-radius: 8px;
+    background: var(--bg-track);
   }
 
   .bot-pill {
     height: 22px;
     padding: 0 8px;
-    border-radius: 999px;
-    border: 1px solid var(--border-subtle);
+    border-radius: 6px;
+    border: none;
     background: transparent;
     color: var(--text-secondary);
     font-size: 11px;
     font-weight: 500;
     cursor: pointer;
-    transition: background var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out);
+    transition:
+      background-color var(--dur-fast) var(--ease-out),
+      color var(--dur-fast) var(--ease-out),
+      box-shadow var(--dur-fast) var(--ease-out);
   }
 
   .bot-pill:hover {
-    background: var(--bg-surface-hover);
     color: var(--text-primary);
   }
 
   .bot-pill.on {
-    background: var(--accent-soft);
-    border-color: var(--accent-border);
-    color: var(--accent-text);
+    background: var(--bg-track-active);
+    color: var(--text-strong);
+    box-shadow: var(--shadow-track-active);
   }
 
   .team-scroll {

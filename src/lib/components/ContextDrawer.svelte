@@ -391,8 +391,8 @@
           onSelect={selectTab}
           ariaLabel="Workspace panel tools"
           idPrefix={TAB_ID_PREFIX}
-          variant="pill"
-          compact
+          variant="segmented"
+          size="sm"
           scrollable
         />
       </div>
@@ -525,8 +525,8 @@
   }
 
   .drawer-tabs.compact :global(.ui-tab) {
-    min-width: 32px;
-    min-height: 28px;
+    min-width: 28px;
+    padding: 0 7px;
     justify-content: center;
   }
 

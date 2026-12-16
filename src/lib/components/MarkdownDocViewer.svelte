@@ -36,6 +36,8 @@
   import { resolveAttachmentUrl } from '../api';
   import { store } from '../stores/app.svelte';
   import FileContentView from './FileContentView.svelte';
+  import { SegmentedControl } from './ui';
+  import type { SegmentedOption } from './ui';
   import {
     groupCommentsByBlock,
     matchCommentToBlock,
@@ -1057,7 +1059,24 @@
   const readyLabel = $derived(
     openCount === 1 ? '1 inline comment ready' : `${openCount} inline comments ready`
   );
+  const commentFilterOptions = $derived<SegmentedOption<CommentFilter>[]>(
+    FILTERS.map((f) => ({
+      value: f.id,
+      label: f.label,
+      ariaLabel: `${f.label} comments (${filterCounts[f.id]})`,
+      badge: filterCounts[f.id] > 0 ? filterCounts[f.id] : undefined
+    }))
+  );
+
+  function setViewMode(next: ViewMode) {
+    view = next;
+    if (next === 'source') selectionPopover = null;
+    closeComposer(false);
+  }
 </script>
+
+{#snippet previewViewIcon()}<Eye size={12} aria-hidden="true" />{/snippet}
+{#snippet sourceViewIcon()}<Code size={12} aria-hidden="true" />{/snippet}
 
 {#snippet commentComposer(state: ComposerState)}
   {@const textareaId = `doc-composer-${uid}`}
@@ -1431,33 +1450,17 @@
       {#if hasPreviewToggle || file.supports_comments || kindBadge}
         <div class="topbar-row tools">
           {#if hasPreviewToggle}
-            <div class="segmented" role="group" aria-label="File view mode">
-              <button
-                type="button"
-                class="seg"
-                class:active={view === 'rendered'}
-                aria-pressed={view === 'rendered'}
-                onclick={() => {
-                  view = 'rendered';
-                  closeComposer(false);
-                }}
-              >
-                <Eye size={12} aria-hidden="true" /> {richPreviewTabLabel(viewerKind)}
-              </button>
-              <button
-                type="button"
-                class="seg"
-                class:active={view === 'source'}
-                aria-pressed={view === 'source'}
-                onclick={() => {
-                  view = 'source';
-                  selectionPopover = null;
-                  closeComposer(false);
-                }}
-              >
-                <Code size={12} aria-hidden="true" /> Source
-              </button>
-            </div>
+            <SegmentedControl
+              options={[
+                { value: 'rendered', label: richPreviewTabLabel(viewerKind), icon: previewViewIcon },
+                { value: 'source', label: 'Source', icon: sourceViewIcon }
+              ]}
+              value={view}
+              onChange={setViewMode}
+              ariaLabel="File view mode"
+              role="group"
+              size="xs"
+            />
           {:else if kindBadge}
             <span class="kind-pill">{kindBadge}</span>
           {/if}
@@ -1516,22 +1519,15 @@
           {/if}
 
           {#if file.supports_comments && (isMarkdown || view === 'source' || comments.length > 0)}
-            <div class="segmented filters" role="group" aria-label="Filter comments">
-              {#each FILTERS as f (f.id)}
-                <button
-                  type="button"
-                  class="seg"
-                  class:active={filter === f.id}
-                  aria-pressed={filter === f.id}
-                  aria-label={`${f.label} comments (${filterCounts[f.id]})`}
-                  onclick={() => (filter = f.id)}
-                >
-                  {f.label}
-                  {#if filterCounts[f.id] > 0}
-                    <span class="seg-count" aria-hidden="true">{filterCounts[f.id]}</span>
-                  {/if}
-                </button>
-              {/each}
+            <div class="filters">
+              <SegmentedControl
+                options={commentFilterOptions}
+                value={filter}
+                onChange={(next) => (filter = next)}
+                ariaLabel="Filter comments"
+                role="group"
+                size="xs"
+              />
             </div>
           {/if}
         </div>
@@ -1910,7 +1906,6 @@
   }
 
   .icon-btn:focus-visible,
-  .seg:focus-visible,
   .tool-btn:focus-visible,
   .file-switch:focus-visible,
   .doc-card:focus-visible,
@@ -2010,76 +2005,38 @@
     }
   }
 
-  .segmented {
-    display: inline-flex;
-    align-items: center;
-    padding: 2px;
-    gap: 2px;
-    border-radius: 8px;
-    background: var(--bg-elevated);
-    border: 1px solid var(--border-subtle);
+  .filters {
+    margin-left: auto;
   }
 
-  .seg,
   .tool-btn {
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    height: 22px;
+    height: 26px;
     padding: 0 8px;
-    border: none;
-    border-radius: 6px;
-    background: transparent;
+    border: 1px solid var(--border-subtle);
+    border-radius: 7px;
+    background: var(--bg-surface);
     color: var(--text-secondary);
     font: inherit;
     font-size: 11.5px;
     font-weight: 500;
     white-space: nowrap;
     cursor: pointer;
+    transition: background-color var(--dur-fast) ease, border-color var(--dur-fast) ease, color var(--dur-fast) ease;
   }
 
-  .seg:hover:not(:disabled),
   .tool-btn:hover {
-    color: var(--text-primary);
+    color: var(--text-strong);
     background: var(--bg-surface-hover);
-  }
-
-  .seg.active {
-    background: var(--bg-surface-active);
-    color: var(--text-primary);
-    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.18);
-  }
-
-  .seg:disabled {
-    opacity: 0.45;
-    cursor: not-allowed;
-  }
-
-  .seg-count {
-    font-size: 10px;
-    font-variant-numeric: tabular-nums;
-    color: var(--text-muted);
-  }
-
-  .seg.active .seg-count {
-    color: var(--accent-text);
-  }
-
-  .filters {
-    margin-left: auto;
-  }
-
-  .tool-btn {
-    height: 26px;
-    border: 1px solid var(--border-subtle);
-    border-radius: 8px;
-    background: var(--bg-elevated);
+    border-color: var(--border-medium);
   }
 
   .tool-btn.active {
-    background: var(--accent-soft);
-    border-color: var(--accent-border);
-    color: var(--accent-text);
+    background: var(--bg-surface-active);
+    border-color: var(--border-medium);
+    color: var(--text-strong);
   }
 
   .outline-wrap {
@@ -2919,8 +2876,8 @@
     padding: 2px;
     gap: 2px;
     border-radius: 7px;
-    border: 1px solid var(--border-subtle);
-    background: var(--bg-surface);
+    border: none;
+    background: var(--bg-track);
   }
 
   .layout-btn {
@@ -2932,8 +2889,9 @@
     border: none;
     border-radius: 5px;
     background: transparent;
-    color: var(--text-muted);
+    color: var(--text-secondary);
     cursor: pointer;
+    transition: background-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
   }
 
   .layout-btn:hover {
@@ -2941,8 +2899,9 @@
   }
 
   .layout-btn.active {
-    background: var(--bg-surface-active);
-    color: var(--text-primary);
+    background: var(--bg-track-active);
+    color: var(--text-strong);
+    box-shadow: var(--shadow-track-active);
   }
 
   .doc-browser {

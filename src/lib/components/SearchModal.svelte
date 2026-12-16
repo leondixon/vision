@@ -16,6 +16,8 @@
   import { store } from '../stores/app.svelte';
   import { relativeTime } from '../stores/swarm.svelte';
   import Modal from './Modal.svelte';
+  import { Button, Tabs } from './ui';
+  import type { TabItem } from './ui';
   import type { Chat, SearchResults } from '../types';
 
   const DEBOUNCE_MS = 140;
@@ -543,19 +545,14 @@
     }
   }
 
-  function handleTabKeydown(e: KeyboardEvent) {
-    const i = FILTERS.findIndex((f) => f.id === filter);
-    let next: number;
-    if (e.key === 'ArrowRight') next = (i + 1) % FILTERS.length;
-    else if (e.key === 'ArrowLeft') next = (i - 1 + FILTERS.length) % FILTERS.length;
-    else if (e.key === 'Home') next = 0;
-    else if (e.key === 'End') next = FILTERS.length - 1;
-    else return;
-    e.preventDefault();
-    const id = FILTERS[next].id;
-    setFilter(id);
-    document.getElementById(`search-tab-${id}`)?.focus();
-  }
+  const filterTabs = $derived<TabItem<Filter>[]>(
+    FILTERS.map((f) => ({
+      id: f.id,
+      label: f.label,
+      badge: counts ? counts[f.id] : undefined,
+      badgeTone: filter === f.id ? 'accent' : 'neutral'
+    }))
+  );
 
   function roleLabel(role: string | undefined): string {
     if (role === 'user') return 'You';
@@ -662,27 +659,18 @@
     />
   </div>
 
-  <div class="search-tabs" role="tablist" aria-label="Filter results">
-    {#each FILTERS as f (f.id)}
-      <button
-        type="button"
-        id="search-tab-{f.id}"
-        class="search-tab"
-        class:active={filter === f.id}
-        role="tab"
-        aria-selected={filter === f.id}
-        aria-controls={TABPANEL_ID}
-        tabindex={filter === f.id ? 0 : -1}
-        onmousedown={(e) => e.preventDefault()}
-        onclick={() => setFilter(f.id)}
-        onkeydown={handleTabKeydown}
-      >
-        {f.label}
-        {#if counts}
-          <span class="search-tab-count">{counts[f.id]}</span>
-        {/if}
-      </button>
-    {/each}
+  <div class="search-tabs">
+    <Tabs
+      tabs={filterTabs}
+      active={filter}
+      onSelect={setFilter}
+      ariaLabel="Filter results"
+      idPrefix="search"
+      controlsId={TABPANEL_ID}
+      preserveFocus
+      variant="segmented"
+      size="sm"
+    />
   </div>
 
   <div
@@ -703,10 +691,10 @@
             <strong>Search failed</strong>
             <span>{remoteError}</span>
           </div>
-          <button type="button" class="btn btn-secondary" onclick={retry}>
+          <Button size="sm" onclick={retry}>
             <RotateCw size={13} aria-hidden="true" />
             Retry
-          </button>
+          </Button>
         </div>
       {/if}
 
@@ -828,57 +816,7 @@
   }
 
   .search-tabs {
-    display: flex;
-    gap: 4px;
     margin-bottom: 10px;
-  }
-
-  .search-tab {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    height: 26px;
-    padding: 0 10px;
-    border: 1px solid transparent;
-    border-radius: 999px;
-    background: transparent;
-    color: var(--text-secondary);
-    font-size: 12.5px;
-    font-weight: 500;
-    cursor: pointer;
-  }
-
-  .search-tab:hover {
-    color: var(--text-primary);
-    background: var(--bg-surface-hover);
-  }
-
-  .search-tab.active {
-    color: var(--text-strong);
-    background: var(--bg-surface);
-    border-color: var(--border-medium);
-  }
-
-  .search-tab:focus-visible {
-    outline: 2px solid var(--accent-color);
-    outline-offset: 1px;
-  }
-
-  .search-tab-count {
-    min-width: 16px;
-    padding: 0 5px;
-    border-radius: 999px;
-    background: var(--bg-surface-hover);
-    color: var(--text-muted);
-    font-size: 10.5px;
-    line-height: 16px;
-    text-align: center;
-    font-variant-numeric: tabular-nums;
-  }
-
-  .search-tab.active .search-tab-count {
-    background: var(--accent-soft);
-    color: var(--accent-text);
   }
 
   .search-body {

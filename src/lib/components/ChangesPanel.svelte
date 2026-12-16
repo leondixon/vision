@@ -38,15 +38,26 @@
   } from '../changeGuide';
   import ChangeGuideView from './ChangeGuideView.svelte';
   import GitDiffView from './GitDiffView.svelte';
+  import { Button, IconButton, SegmentedControl, Tabs } from './ui';
+  import type { SegmentedOption, TabItem } from './ui';
   import { matchesTurnFile } from '../turnDiffFilter';
 
   const ATTACH_SNIPPET_BYTES = 6000;
   const OPTIONS_POPOVER_ID = 'changes-display-options';
 
-  const VIEWS: { id: ChangesView; label: string }[] = [
+  const VIEWS: TabItem<ChangesView>[] = [
     { id: 'guide', label: 'Guide' },
     { id: 'diff', label: 'Diff' }
   ];
+
+  const SCOPE_OPTIONS = $derived<SegmentedOption<(typeof CHANGE_GUIDE_SCOPES)[number]['id']>[]>(
+    CHANGE_GUIDE_SCOPES.map((s) => ({
+      value: s.id,
+      label: s.label,
+      title: s.hint,
+      disabled: !store.activeChatId
+    }))
+  );
 
   const DISPLAY_OPTIONS: { key: keyof GuideDisplayOptions; label: string; hint: string }[] = [
     { key: 'minimizeTests', label: 'Minimize tests', hint: 'Collapse test files until opened' },
@@ -58,7 +69,6 @@
     }
   ];
 
-  let viewTablistEl = $state<HTMLDivElement | null>(null);
   let optionsBtnEl = $state<HTMLButtonElement | null>(null);
   let optionsPopoverEl = $state<HTMLDivElement | null>(null);
   let optionsOpen = $state(false);
@@ -195,18 +205,6 @@
     }
   }
 
-  function handleViewKeydown(e: KeyboardEvent, idx: number) {
-    let next = idx;
-    if (e.key === 'ArrowRight') next = (idx + 1) % VIEWS.length;
-    else if (e.key === 'ArrowLeft') next = (idx - 1 + VIEWS.length) % VIEWS.length;
-    else if (e.key === 'Home') next = 0;
-    else if (e.key === 'End') next = VIEWS.length - 1;
-    else return;
-    e.preventDefault();
-    selectView(VIEWS[next].id);
-    viewTablistEl?.querySelectorAll<HTMLButtonElement>('[role="tab"]')[next]?.focus();
-  }
-
   function refresh() {
     void store.refreshActiveDiff();
   }
@@ -265,54 +263,40 @@
         Filtered to {turnFilter.label || 'turn'} ·
         {turnFiles.length} {turnFiles.length === 1 ? 'file' : 'files'}
       </span>
-      <button type="button" class="cp-btn" onclick={() => store.clearDiffTurnFilter()}>
+      <Button size="xs" onclick={() => store.clearDiffTurnFilter()}>
         Show all changes
-      </button>
+      </Button>
     </div>
   {/if}
   <div class="cp-toolbar">
     <div class="cp-row">
-      <div
-        bind:this={viewTablistEl}
-        class="cp-segment"
-        role="tablist"
-        aria-label="Changes view"
-      >
-        {#each VIEWS as option, idx (option.id)}
-          {@const selected = view === option.id}
-          <button
-            type="button"
-            role="tab"
-            id={`changes-tab-${option.id}`}
-            aria-selected={selected}
-            aria-controls={`changes-panel-${option.id}`}
-            tabindex={selected ? 0 : -1}
-            class="cp-seg-btn"
-            class:active={selected}
-            onclick={() => selectView(option.id)}
-            onkeydown={(e) => handleViewKeydown(e, idx)}
-          >
-            {option.label}
-          </button>
-        {/each}
+      <div class="cp-segment-wrap">
+        <Tabs
+          tabs={VIEWS}
+          active={view}
+          onSelect={selectView}
+          ariaLabel="Changes view"
+          idPrefix="changes"
+          variant="segmented"
+          size="sm"
+        />
       </div>
 
       <div class="cp-actions">
         <div class="cp-options-wrap">
-          <button
-            bind:this={optionsBtnEl}
-            type="button"
-            class="cp-icon-btn"
-            class:active={optionsOpen}
+          <IconButton
+            bind:el={optionsBtnEl}
+            size="xs"
+            active={optionsOpen}
             aria-haspopup="dialog"
             aria-expanded={optionsOpen}
             aria-controls={OPTIONS_POPOVER_ID}
-            aria-label="Display options"
+            ariaLabel="Display options"
             title="Display options"
             onclick={toggleOptions}
           >
             <SlidersHorizontal size={13} />
-          </button>
+          </IconButton>
           {#if optionsOpen}
             <div
               bind:this={optionsPopoverEl}
@@ -337,50 +321,42 @@
           {/if}
         </div>
         {#if canAttach}
-          <button
-            type="button"
-            class="cp-btn"
+          <Button
+            size="xs"
             onclick={attachGitDiff}
             title={`Attach the ${diffSource?.scopeLabel ?? ''} diff shown here to chat`}
           >
             <Paperclip size={12} />
             <span>Attach</span>
-          </button>
+          </Button>
         {/if}
-        <button
-          type="button"
-          class="cp-icon-btn"
-          class:spinning={busy}
+        <IconButton
+          size="xs"
+          class={busy ? 'cp-spinning' : undefined}
           onclick={refresh}
           disabled={busy || !store.activeChatId}
-          aria-label="Refresh changes"
+          ariaLabel="Refresh changes"
           title="Refresh"
         >
           <RefreshCw size={13} />
-        </button>
+        </IconButton>
       </div>
     </div>
 
     <div class="cp-row">
-      <div class="cp-scope" role="group" aria-label="Diff scope">
-        {#each CHANGE_GUIDE_SCOPES as scope (scope.id)}
-          <button
-            type="button"
-            class="cp-scope-btn"
-            class:active={store.changeGuideScope === scope.id}
-            aria-pressed={store.changeGuideScope === scope.id}
-            title={scope.hint}
-            disabled={!store.activeChatId}
-            onclick={() => void store.refreshActiveGuide(scope.id)}
-          >
-            {scope.label}
-          </button>
-        {/each}
+      <div class="cp-scope-wrap">
+        <SegmentedControl
+          options={SCOPE_OPTIONS}
+          value={store.changeGuideScope}
+          onChange={(scope) => void store.refreshActiveGuide(scope)}
+          ariaLabel="Diff scope"
+          role="group"
+          size="xs"
+        />
       </div>
-      <button
-        type="button"
-        class="cp-btn cp-generate"
-        class:loading={store.generatingChangeGuide}
+      <Button
+        size="xs"
+        class={['cp-generate', store.generatingChangeGuide && 'loading'].filter(Boolean).join(' ')}
         onclick={() => void store.generateActiveGuide()}
         disabled={!store.activeChatId ||
           store.generatingChangeGuide ||
@@ -401,7 +377,7 @@
               ? 'Regenerate'
               : 'Generate AI Guide'}
         </span>
-      </button>
+      </Button>
     </div>
     {#if store.activeChatId && diffSource?.truncated}
       <p class="cp-truncated" role="status">
@@ -576,56 +552,9 @@
     min-width: 0;
   }
 
-  .cp-row > .cp-segment,
-  .cp-row > .cp-scope {
+  .cp-row > .cp-segment-wrap,
+  .cp-row > .cp-scope-wrap {
     flex-shrink: 0;
-  }
-
-  .cp-segment,
-  .cp-scope {
-    display: inline-flex;
-    padding: 2px;
-    gap: 2px;
-    border-radius: 7px;
-    background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
-    min-width: 0;
-  }
-
-  .cp-seg-btn,
-  .cp-scope-btn {
-    padding: 3px 10px;
-    border-radius: 5px;
-    font-size: 12px;
-    font-weight: 500;
-    color: var(--text-secondary);
-    white-space: nowrap;
-    transition: background 120ms ease, color 120ms ease;
-  }
-
-  .cp-scope-btn {
-    padding: 2px 8px;
-    font-size: 11px;
-  }
-
-  .cp-seg-btn:hover,
-  .cp-scope-btn:hover:not(:disabled) {
-    color: var(--text-primary);
-  }
-
-  .cp-seg-btn.active,
-  .cp-scope-btn.active {
-    background: var(--bg-surface-hover);
-    color: var(--text-strong);
-    box-shadow: 0 0 0 1px var(--border-medium) inset;
-  }
-
-  .cp-seg-btn:focus-visible,
-  .cp-scope-btn:focus-visible,
-  .cp-icon-btn:focus-visible,
-  .cp-btn:focus-visible {
-    outline: 2px solid var(--focus-ring);
-    outline-offset: 1px;
   }
 
   .cp-actions {
@@ -636,59 +565,15 @@
     margin-left: auto;
   }
 
-  .cp-icon-btn {
-    width: 26px;
-    height: 26px;
-    border-radius: 6px;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    color: var(--text-secondary);
-  }
-
-  .cp-icon-btn:hover:not(:disabled),
-  .cp-icon-btn.active {
-    background: var(--bg-surface-hover);
-    color: var(--text-primary);
-  }
-
-  .cp-icon-btn:disabled {
-    opacity: 0.5;
-  }
-
-  .cp-icon-btn.spinning :global(svg) {
+  .cp-actions :global(.cp-spinning svg) {
     animation: cp-spin 900ms linear infinite;
   }
 
-  .cp-btn {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    padding: 4px 8px;
-    border-radius: 6px;
-    background: var(--bg-surface);
-    border: 1px solid var(--border-medium);
-    color: var(--text-primary);
-    font-size: 11px;
-    font-weight: 500;
-    white-space: nowrap;
-    flex-shrink: 0;
-  }
-
-  .cp-btn:hover:not(:disabled) {
-    background: var(--bg-surface-hover);
-  }
-
-  .cp-btn:disabled {
-    opacity: 0.55;
-    cursor: default;
-  }
-
-  .cp-generate :global(svg) {
+  .cp-row :global(.cp-generate svg) {
     color: var(--accent-text);
   }
 
-  .cp-generate.loading :global(svg) {
+  .cp-row :global(.cp-generate.loading svg) {
     animation: cp-pulse 1.1s ease-in-out infinite;
   }
 
@@ -880,8 +765,8 @@
   }
 
   @media (prefers-reduced-motion: reduce) {
-    .cp-icon-btn.spinning :global(svg),
-    .cp-generate.loading :global(svg),
+    .cp-actions :global(.cp-spinning svg),
+    .cp-row :global(.cp-generate.loading svg),
     .sk {
       animation: none;
     }

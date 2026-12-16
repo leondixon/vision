@@ -28,7 +28,15 @@
   import { store } from '../stores/app.svelte';
   import { filterByTurnFiles } from '../turnDiffFilter';
   import DiffFileBody from './DiffFileBody.svelte';
+  import { SegmentedControl } from './ui';
+  import type { SegmentedOption } from './ui';
   import type { ChangeGuideFile, GitDiffFile } from '../types';
+
+  const TIER_FILTER_OPTIONS: SegmentedOption<DiffTierFilter>[] = DIFF_TIER_FILTERS.map((o) => ({
+    value: o.id,
+    label: o.label,
+    title: o.hint
+  }));
 
   interface Props {
     rawDiff: string;
@@ -293,20 +301,14 @@
 >
   {#if hasMeta}
     <div class="gh-filter-bar">
-      <div class="gh-filter-group" role="group" aria-label="Filter files by review priority">
-        {#each DIFF_TIER_FILTERS as option (option.id)}
-          <button
-            type="button"
-            class="gh-filter-btn"
-            class:active={tierFilter === option.id}
-            aria-pressed={tierFilter === option.id}
-            title={option.hint}
-            onclick={() => (tierFilter = option.id)}
-          >
-            {option.label}
-          </button>
-        {/each}
-      </div>
+      <SegmentedControl
+        options={TIER_FILTER_OPTIONS}
+        value={tierFilter}
+        onChange={(v) => (tierFilter = v)}
+        ariaLabel="Filter files by review priority"
+        role="group"
+        size="xs"
+      />
       {#if hiddenCount > 0}
         <span class="gh-filter-hidden" aria-live="polite">{hiddenCount} hidden</span>
       {/if}
@@ -587,39 +589,6 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-  }
-
-  .gh-filter-group {
-    display: inline-flex;
-    padding: 2px;
-    gap: 2px;
-    border-radius: 7px;
-    background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
-  }
-
-  .gh-filter-btn {
-    padding: 3px 8px;
-    border-radius: 5px;
-    font-size: 11px;
-    font-weight: 500;
-    color: var(--text-secondary);
-    transition: background 120ms ease, color 120ms ease;
-  }
-
-  .gh-filter-btn:hover {
-    color: var(--text-primary);
-  }
-
-  .gh-filter-btn.active {
-    background: var(--bg-surface-hover);
-    color: var(--text-strong);
-    box-shadow: 0 0 0 1px var(--border-medium) inset;
-  }
-
-  .gh-filter-btn:focus-visible {
-    outline: 2px solid var(--focus-ring);
-    outline-offset: 1px;
   }
 
   .gh-filter-hidden {

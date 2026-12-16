@@ -9,9 +9,16 @@
     ariaLabel: string;
     /** Tab buttons get `${idPrefix}-tab-${id}`; give panels `tabPanelId(idPrefix, id)`. */
     idPrefix: string;
+    size?: 'xs' | 'sm' | 'md';
     compact?: boolean;
+    fill?: boolean;
     scrollable?: boolean;
-    variant?: 'underline' | 'pill';
+    /** Keep focus on the currently focused control (e.g. a search input) when clicking a tab. */
+    preserveFocus?: boolean;
+    /** Override `aria-controls` when every tab controls the same shared panel element. */
+    controlsId?: string;
+    variant?: 'segmented' | 'pill' | 'underline';
+    el?: HTMLDivElement | null;
   }
 
   let {
@@ -20,13 +27,19 @@
     onSelect,
     ariaLabel,
     idPrefix,
+    size,
     compact = false,
+    fill = false,
     scrollable = false,
-    variant = 'underline'
+    preserveFocus = false,
+    controlsId,
+    variant = 'segmented',
+    el = $bindable(null)
   }: Props = $props();
 
+  const resolvedSize = $derived<'xs' | 'sm' | 'md'>(size ?? (compact ? 'xs' : 'sm'));
+
   const buttons: (HTMLButtonElement | null)[] = $state([]);
-  let listEl = $state<HTMLDivElement | null>(null);
 
   const activeIndex = $derived(tabs.findIndex((t) => t.id === active));
   const tabStopIndex = $derived(activeIndex === -1 ? 0 : activeIndex);
@@ -41,11 +54,11 @@
   // Scroll only the tablist itself; scrollIntoView would also scroll every scrollable ancestor.
   $effect(() => {
     const btn = buttons[activeIndex];
-    if (!scrollable || !listEl || !btn) return;
+    if (!scrollable || !el || !btn) return;
     const start = btn.offsetLeft;
     const end = start + btn.offsetWidth;
-    if (start < listEl.scrollLeft) listEl.scrollLeft = start;
-    else if (end > listEl.scrollLeft + listEl.clientWidth) listEl.scrollLeft = end - listEl.clientWidth;
+    if (start < el.scrollLeft) el.scrollLeft = start;
+    else if (end > el.scrollLeft + el.clientWidth) el.scrollLeft = end - el.clientWidth;
   });
 
   function handleKeydown(e: KeyboardEvent, index: number) {
@@ -63,8 +76,8 @@
 </script>
 
 <div
-  bind:this={listEl}
-  class={['ui-tabs', `ui-tabs-${variant}`, { compact, scrollable }]}
+  bind:this={el}
+  class={['ui-tabs', `ui-tabs-${variant}`, `ui-tabs-${resolvedSize}`, { compact, fill, scrollable }]}
   role="tablist"
   aria-label={ariaLabel}
 >
@@ -78,9 +91,10 @@
       class="ui-tab"
       class:selected
       aria-selected={selected}
-      aria-controls={selected ? tabPanelId(idPrefix, tab.id) : undefined}
+      aria-controls={controlsId ?? (selected ? tabPanelId(idPrefix, tab.id) : undefined)}
       tabindex={index === tabStopIndex ? 0 : -1}
       title={tab.title}
+      onmousedown={preserveFocus ? (e) => e.preventDefault() : undefined}
       onclick={() => {
         if (!selected) onSelect(tab.id);
       }}
@@ -97,7 +111,7 @@
         </Badge>
       {/if}
       {#if tab.dot}
-        <span class="ui-tab-dot" aria-hidden="true"></span>
+        <span class="ui-tab-dot" data-tone={tab.dotTone ?? 'accent'} aria-hidden="true"></span>
         <span class="sr-only">(updated)</span>
       {/if}
     </button>
@@ -106,14 +120,21 @@
 
 <style>
   .ui-tabs {
-    display: flex;
+    display: inline-flex;
     align-items: stretch;
     gap: 2px;
+    max-width: 100%;
     min-width: 0;
+  }
+
+  .ui-tabs.fill {
+    display: flex;
+    width: 100%;
   }
 
   .ui-tabs.scrollable {
     position: relative;
+    display: flex;
     overflow-x: auto;
     overflow-y: hidden;
     scrollbar-width: none;
@@ -123,7 +144,22 @@
     display: none;
   }
 
+  .ui-tabs-segmented {
+    padding: 2px;
+    border-radius: 9px;
+    background: var(--bg-track);
+  }
+
+  .ui-tabs-segmented.ui-tabs-xs {
+    border-radius: 7px;
+  }
+
+  .ui-tabs-segmented.ui-tabs-md {
+    border-radius: 10px;
+  }
+
   .ui-tabs-underline {
+    display: flex;
     gap: 4px;
     border-bottom: 1px solid var(--border-subtle);
   }
@@ -132,27 +168,44 @@
     position: relative;
     display: inline-flex;
     align-items: center;
-    gap: 6px;
+    justify-content: center;
+    gap: 5px;
     flex: none;
     min-width: 0;
-    height: 30px;
+    height: 26px;
     padding: 0 10px;
-    border: 1px solid transparent;
+    border: none;
+    border-radius: 7px;
+    background: transparent;
     color: var(--text-secondary);
-    font-size: var(--text-base);
+    font-size: var(--text-sm);
     font-weight: 500;
     white-space: nowrap;
     cursor: pointer;
     transition:
-      background-color var(--dur-fast) ease,
-      color var(--dur-fast) ease;
+      background-color var(--dur-fast) var(--ease-out, ease),
+      color var(--dur-fast) var(--ease-out, ease),
+      box-shadow var(--dur-fast) var(--ease-out, ease);
   }
 
-  .ui-tabs.compact .ui-tab {
-    height: 24px;
+  .ui-tabs.fill .ui-tab {
+    flex: 1;
+  }
+
+  .ui-tabs-xs .ui-tab {
+    height: 22px;
     padding: 0 8px;
     gap: 4px;
-    font-size: var(--text-sm);
+    border-radius: 5px;
+    font-size: var(--text-xs);
+  }
+
+  .ui-tabs-md .ui-tab {
+    height: 30px;
+    padding: 0 12px;
+    gap: 6px;
+    border-radius: 8px;
+    font-size: var(--text-base);
   }
 
   .ui-tab:hover {
@@ -168,9 +221,26 @@
     outline-offset: -2px;
   }
 
+  .ui-tabs-segmented .ui-tab.selected {
+    background: var(--bg-track-active);
+    box-shadow: var(--shadow-track-active);
+  }
+
+  .ui-tabs-pill .ui-tab:hover:not(.selected) {
+    background: var(--bg-surface-hover);
+  }
+
+  .ui-tabs-pill .ui-tab.selected {
+    background: var(--bg-track-active);
+    box-shadow: var(--shadow-track-active);
+  }
+
   .ui-tabs-underline .ui-tab {
+    height: 30px;
     padding: 0 4px;
+    border-radius: 0;
     margin-bottom: -1px;
+    font-size: var(--text-base);
   }
 
   .ui-tabs-underline .ui-tab::after {
@@ -189,19 +259,6 @@
     background: var(--accent-color);
   }
 
-  .ui-tabs-pill .ui-tab {
-    border-radius: var(--radius-sm);
-  }
-
-  .ui-tabs-pill .ui-tab:hover:not(.selected) {
-    background: var(--bg-surface-hover);
-  }
-
-  .ui-tabs-pill .ui-tab.selected {
-    background: var(--bg-surface-active);
-    border-color: var(--border-subtle);
-  }
-
   .ui-tab-icon {
     display: inline-flex;
     flex: none;
@@ -213,11 +270,19 @@
   }
 
   .ui-tab-dot {
-    width: 6px;
-    height: 6px;
+    width: 5px;
+    height: 5px;
     flex: none;
     border-radius: 50%;
     background: var(--unread-dot);
+  }
+
+  .ui-tab-dot[data-tone='warning'] {
+    background: var(--warning);
+  }
+
+  .ui-tab-dot[data-tone='danger'] {
+    background: var(--danger);
   }
 
   @media (prefers-reduced-motion: reduce) {

@@ -15,6 +15,8 @@
   import ConfirmBar from './ui/ConfirmBar.svelte';
   import Badge from './ui/Badge.svelte';
   import Button from './ui/Button.svelte';
+  import Tabs from './ui/Tabs.svelte';
+  import { tabId, tabPanelId, type TabItem } from './ui/types';
 
   interface Props {
     placement?: 'up' | 'down';
@@ -30,15 +32,11 @@
   let resetting = $state(false);
   let popoverEl = $state<HTMLDivElement | null>(null);
   let activeTab = $state<'context' | 'usage'>('context');
-  let contextTabEl = $state<HTMLButtonElement | null>(null);
-  let usageTabEl = $state<HTMLButtonElement | null>(null);
+  let tabsEl = $state<HTMLDivElement | null>(null);
 
   const uid = Math.random().toString(36).slice(2, 8);
   const popoverKey = `context-window-popover-${uid}`;
-  const contextTabId = `ctx-win-tab-context-${uid}`;
-  const usageTabId = `ctx-win-tab-usage-${uid}`;
-  const contextPanelId = `ctx-win-panel-context-${uid}`;
-  const usagePanelId = `ctx-win-panel-usage-${uid}`;
+  const tabsIdPrefix = `ctx-win-${uid}`;
 
   const POPOVER_WIDTH = 'min(304px, calc(100vw - 20px))';
   const RING_R = 5.5;
@@ -105,33 +103,34 @@
 
   const strokeColor = $derived(severityColor(resolved.severity));
 
+  const popoverTabs = $derived<TabItem<'context' | 'usage'>[]>([
+    {
+      id: 'context',
+      label: 'Context',
+      dot: resolved.severity !== 'normal',
+      dotTone: resolved.severity === 'critical' ? 'danger' : 'warning'
+    },
+    {
+      id: 'usage',
+      label: 'Usage',
+      dot: usageSeverity !== 'normal',
+      dotTone: usageSeverity === 'critical' ? 'danger' : 'warning'
+    }
+  ]);
+
   function togglePopover() {
     open = !open;
     if (open) {
       activeTab = usageSeverity !== 'normal' && resolved.severity === 'normal' ? 'usage' : 'context';
-      requestAnimationFrame(() => (activeTab === 'usage' ? usageTabEl : contextTabEl)?.focus());
+      requestAnimationFrame(() =>
+        tabsEl?.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="true"]')?.focus()
+      );
     }
   }
 
-  async function selectTab(tab: 'context' | 'usage', focus = false) {
+  function selectTab(tab: 'context' | 'usage') {
     if (tab !== 'context') confirmingReset = false;
     activeTab = tab;
-    await tick();
-    if (focus) (tab === 'usage' ? usageTabEl : contextTabEl)?.focus();
-  }
-
-  function handleTabKeydown(e: KeyboardEvent) {
-    let next: 'context' | 'usage' | null = null;
-    if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
-      next = activeTab === 'context' ? 'usage' : 'context';
-    } else if (e.key === 'Home') {
-      next = 'context';
-    } else if (e.key === 'End') {
-      next = 'usage';
-    }
-    if (!next) return;
-    e.preventDefault();
-    void selectTab(next, true);
   }
 
   function closePopover(restoreFocus = false) {
@@ -260,59 +259,33 @@
     bind:panelEl={popoverEl}
   >
     <div class="ctx-win-body">
-      <div class="ctx-win-tabs" role="tablist" aria-label="Context and usage">
-        <button
-          bind:this={contextTabEl}
-          id={contextTabId}
-          type="button"
-          class="ctx-win-tab"
-          role="tab"
-          aria-selected={activeTab === 'context'}
-          aria-controls={contextPanelId}
-          tabindex={activeTab === 'context' ? 0 : -1}
-          onclick={() => void selectTab('context')}
-          onkeydown={handleTabKeydown}
-        >
-          Context
-          {#if resolved.severity !== 'normal'}
-            <span class="ctx-win-tab-flag" class:critical={resolved.severity === 'critical'} aria-hidden="true"></span>
-          {/if}
-        </button>
-        <button
-          bind:this={usageTabEl}
-          id={usageTabId}
-          type="button"
-          class="ctx-win-tab"
-          role="tab"
-          aria-selected={activeTab === 'usage'}
-          aria-controls={usagePanelId}
-          tabindex={activeTab === 'usage' ? 0 : -1}
-          onclick={() => void selectTab('usage')}
-          onkeydown={handleTabKeydown}
-        >
-          Usage
-          {#if usageSeverity !== 'normal'}
-            <span class="ctx-win-tab-flag" class:critical={usageSeverity === 'critical'} aria-hidden="true"></span>
-          {/if}
-        </button>
-      </div>
+      <Tabs
+        bind:el={tabsEl}
+        tabs={popoverTabs}
+        active={activeTab}
+        onSelect={selectTab}
+        ariaLabel="Context and usage"
+        idPrefix={tabsIdPrefix}
+        variant="segmented"
+        fill
+      />
 
       {#if activeTab === 'usage'}
         <div
-          id={usagePanelId}
+          id={tabPanelId(tabsIdPrefix, 'usage')}
           class="ctx-win-panel"
           role="tabpanel"
-          aria-labelledby={usageTabId}
+          aria-labelledby={tabId(tabsIdPrefix, 'usage')}
           tabindex="0"
         >
           <UsagePopover embedded />
         </div>
       {:else}
       <div
-        id={contextPanelId}
+        id={tabPanelId(tabsIdPrefix, 'context')}
         class="ctx-win-panel"
         role="tabpanel"
-        aria-labelledby={contextTabId}
+        aria-labelledby={tabId(tabsIdPrefix, 'context')}
         tabindex="0"
       >
       <div class="ctx-win-hdr">
@@ -520,59 +493,6 @@
   }
 
   .ctx-win-usage-dot.critical {
-    background: var(--danger);
-  }
-
-  .ctx-win-tabs {
-    display: flex;
-    gap: 2px;
-    padding: 2px;
-    border-radius: 9px;
-    background: var(--bg-surface);
-  }
-
-  .ctx-win-tab {
-    flex: 1;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: 5px;
-    height: 26px;
-    border: none;
-    border-radius: 7px;
-    background: transparent;
-    color: var(--text-secondary);
-    font-size: 12px;
-    font-weight: 500;
-    font-family: inherit;
-    cursor: pointer;
-    transition:
-      background var(--dur-fast, 100ms) var(--ease-out, ease),
-      color var(--dur-fast, 100ms) var(--ease-out, ease);
-  }
-
-  .ctx-win-tab:hover {
-    color: var(--text-primary);
-  }
-
-  .ctx-win-tab[aria-selected='true'] {
-    background: var(--bg-surface-active);
-    color: var(--text-strong);
-  }
-
-  .ctx-win-tab:focus-visible {
-    outline: 2px solid var(--focus-ring);
-    outline-offset: 1px;
-  }
-
-  .ctx-win-tab-flag {
-    width: 5px;
-    height: 5px;
-    border-radius: 50%;
-    background: var(--warning);
-  }
-
-  .ctx-win-tab-flag.critical {
     background: var(--danger);
   }
 

@@ -576,8 +576,8 @@
         onSelect={selectSidebarTab}
         ariaLabel="Sidebar sections"
         idPrefix={TABS_ID_PREFIX}
-        variant="pill"
-        compact
+        variant="segmented"
+        fill
       />
     </div>
     <IconButton
@@ -849,16 +849,6 @@
   .sb-tabs {
     flex: 1;
     min-width: 0;
-    padding: 2px;
-    border-radius: 8px;
-    background: var(--sidebar-row-hover);
-    border: 1px solid var(--border-subtle);
-  }
-
-  /* Two equal-width tabs filling the segmented track. */
-  .sb-tabs :global(.ui-tab) {
-    flex: 1;
-    justify-content: center;
   }
 
   .sb-panel {

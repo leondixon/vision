@@ -10,6 +10,9 @@
   --bg-surface: #16171b;
   --bg-surface-hover: #1e2026;
   --bg-surface-active: #252730;
+  --bg-track: var(--bg-surface);
+  --bg-track-active: var(--bg-surface-active);
+  --shadow-track-active: none;
   --user-bubble-bg: #1c1d22;
   --user-bubble-border: rgba(255, 255, 255, 0.08);
   --bg-selected: rgba(255, 255, 255, 0.065);
@@ -129,6 +132,9 @@
   --bg-surface: #f7f8f9;
   --bg-surface-hover: #eeeff1;
   --bg-surface-active: #e4e6ea;
+  --bg-track: #eceef2;
+  --bg-track-active: #ffffff;
+  --shadow-track-active: 0 1px 2px rgba(0, 0, 0, 0.08);
   --user-bubble-bg: #eef0f4;
   --user-bubble-border: rgba(0, 0, 0, 0.08);
   --bg-selected: rgba(0, 0, 0, 0.055);
@@ -485,12 +491,14 @@ summary:focus-visible,
 
 .btn.btn-secondary {
   background: var(--bg-surface);
-  border-color: var(--border-medium);
+  border-color: var(--border-subtle);
   color: var(--text-primary);
 }
 
 .btn.btn-secondary:hover:not(:disabled, [aria-disabled="true"]) {
   background: var(--bg-surface-hover);
+  border-color: var(--border-medium);
+  color: var(--text-strong);
 }
 
 .btn.btn-danger {

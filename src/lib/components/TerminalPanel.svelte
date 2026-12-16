@@ -187,7 +187,7 @@
     flex-direction: column;
     height: 100%;
     min-height: 0;
-    background: var(--bg-0);
+    background: var(--bg-chat);
   }
 
   .term-panel-bar {
@@ -196,15 +196,18 @@
     justify-content: space-between;
     gap: 8px;
     padding: 6px 8px;
-    border-bottom: 1px solid var(--border);
-    background: var(--bg-1);
+    border-bottom: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
     flex-shrink: 0;
   }
 
   .term-tabs {
     display: flex;
     align-items: center;
-    gap: 4px;
+    gap: 2px;
+    padding: 2px;
+    border-radius: 8px;
+    background: var(--bg-track);
     min-width: 0;
     overflow-x: auto;
     scrollbar-width: none;
@@ -218,15 +221,18 @@
     display: inline-flex;
     align-items: center;
     border-radius: 6px;
-    border: 1px solid transparent;
+    border: none;
     background: transparent;
     max-width: 170px;
     flex-shrink: 0;
+    transition:
+      background-color var(--dur-fast) var(--ease-out),
+      box-shadow var(--dur-fast) var(--ease-out);
   }
 
   .term-tab-wrap.active {
-    background: var(--bg-0);
-    border-color: var(--border);
+    background: var(--bg-track-active);
+    box-shadow: var(--shadow-track-active);
   }
 
   .term-tab {
@@ -243,7 +249,7 @@
   }
 
   .term-tab-wrap.active .term-tab {
-    color: var(--text-primary);
+    color: var(--text-strong);
     font-weight: 500;
   }
 
@@ -286,7 +292,7 @@
   }
 
   .term-tab-close:hover {
-    background: var(--bg-2);
+    background: var(--bg-surface-hover);
     color: var(--text-primary);
   }
 
@@ -299,13 +305,13 @@
     border-radius: 6px;
     color: var(--text-secondary);
     background: transparent;
-    border: 1px solid transparent;
+    border: none;
     cursor: pointer;
     flex-shrink: 0;
   }
 
   .term-new-btn:hover {
-    background: var(--bg-2);
+    background: var(--bg-surface-hover);
     color: var(--text-primary);
   }
 
@@ -335,16 +341,17 @@
     border-radius: 6px;
     font-size: 11.5px;
     font-weight: 500;
-    color: var(--text-secondary);
-    background: var(--bg-0);
-    border: 1px solid var(--border);
+    color: var(--text-primary);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
     cursor: pointer;
-    transition: background 0.12s ease, color 0.12s ease;
+    transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
   }
 
   .term-act-btn:hover {
-    background: var(--bg-2);
-    color: var(--text-primary);
+    background: var(--bg-surface-hover);
+    border-color: var(--border-medium);
+    color: var(--text-strong);
   }
 
   .term-panel-viewport {
@@ -371,8 +378,8 @@
     width: 40px;
     height: 40px;
     border-radius: 10px;
-    background: var(--bg-1);
-    border: 1px solid var(--border);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
     color: var(--text-secondary);
   }
 
@@ -399,13 +406,13 @@
     border-radius: 8px;
     font-size: 12px;
     font-weight: 500;
-    background: var(--accent);
-    color: #ffffff;
+    background: var(--accent-color);
+    color: var(--text-on-accent);
     border: none;
     cursor: pointer;
   }
 
   .term-empty-cta:hover {
-    opacity: 0.92;
+    background: var(--accent-hover);
   }
 </style>

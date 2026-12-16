@@ -7,6 +7,8 @@
   import { getAnimationDelayOffset } from '../../chatStatus';
   import ChatStatusIcon from '../ChatStatusIcon.svelte';
   import RobotAvatar from '../RobotAvatar.svelte';
+  import { SegmentedControl } from '../ui';
+  import type { SegmentedOption } from '../ui';
   import {
     swarmStore,
     relativeTime,
@@ -29,6 +31,11 @@
   // Same 8-tooth gear geometry as ChatStatusIcon so working graph nodes match the chat cog.
   const GEAR_PATH =
     'M6.72 2.65 L7.01 0.67 L8.99 0.67 L9.28 2.65 A5.5 5.5 0 0 1 10.87 3.31 L12.49 2.12 L13.88 3.51 L12.69 5.13 A5.5 5.5 0 0 1 13.35 6.72 L15.33 7.01 L15.33 8.99 L13.35 9.28 A5.5 5.5 0 0 1 12.69 10.87 L13.88 12.49 L12.49 13.88 L10.87 12.69 A5.5 5.5 0 0 1 9.28 13.35 L8.99 15.33 L7.01 15.33 L6.72 13.35 A5.5 5.5 0 0 1 5.13 12.69 L3.51 13.88 L2.12 12.49 L3.31 10.87 A5.5 5.5 0 0 1 2.65 9.28 L0.67 8.99 L0.67 7.01 L2.65 6.72 A5.5 5.5 0 0 1 3.31 5.13 L2.12 3.51 L3.51 2.12 L5.13 3.31 A5.5 5.5 0 0 1 6.72 2.65Z M10.1 8 A2.1 2.1 0 1 0 5.9 8 A2.1 2.1 0 1 0 10.1 8Z';
+
+  const VIEW_OPTIONS: SegmentedOption<'graph' | 'list'>[] = [
+    { value: 'graph', label: 'Graph' },
+    { value: 'list', label: 'List' }
+  ];
 
   // Layout constants (SVG user units).
   const NW = 140; // node width
@@ -777,14 +784,14 @@
     <p class="empty">No members in this clank yet.</p>
   {:else}
     <div class="toolbar" role="group" aria-label="Graph view controls">
-      <div class="seg" role="group" aria-label="View as">
-        <button type="button" class="seg-btn" aria-pressed={view === 'graph'} onclick={() => (view = 'graph')}>
-          Graph
-        </button>
-        <button type="button" class="seg-btn" aria-pressed={view === 'list'} onclick={() => (view = 'list')}>
-          List
-        </button>
-      </div>
+      <SegmentedControl
+        options={VIEW_OPTIONS}
+        value={view}
+        onChange={(v) => (view = v)}
+        ariaLabel="View as"
+        role="group"
+        size="xs"
+      />
       {#if view === 'graph'}
         <div class="seg" role="group" aria-label="Zoom">
           <button
@@ -1211,41 +1218,36 @@
 
   .seg {
     display: inline-flex;
-    border: 1px solid var(--border-subtle);
+    padding: 2px;
+    gap: 2px;
+    border: none;
     border-radius: 7px;
-    overflow: hidden;
+    background: var(--bg-track);
   }
 
   .seg-btn {
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    height: 24px;
-    padding: 0 9px;
+    height: 22px;
+    padding: 0 8px;
     border: none;
+    border-radius: 5px;
     background: transparent;
     color: var(--text-secondary);
-    font-size: 11.5px;
+    font-size: 11px;
     font-weight: 500;
     cursor: pointer;
-  }
-
-  .seg-btn + .seg-btn {
-    border-left: 1px solid var(--border-subtle);
+    transition: background-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
   }
 
   .seg-btn.icon {
-    padding: 0 7px;
+    padding: 0 6px;
   }
 
   .seg-btn:hover:not(:disabled) {
     background: var(--bg-surface-hover);
     color: var(--text-primary);
-  }
-
-  .seg-btn[aria-pressed='true'] {
-    background: var(--accent-soft);
-    color: var(--accent-text);
   }
 
   .seg-btn:disabled {

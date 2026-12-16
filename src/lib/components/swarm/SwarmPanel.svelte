@@ -590,6 +590,8 @@
         onSelect={selectSubTabByUser}
         ariaLabel="Clank views"
         idPrefix="swarm"
+        variant="segmented"
+        size="sm"
         scrollable
       />
     </div>
@@ -882,13 +884,9 @@
   }
 
   .sub-tabs {
-    padding: 0 10px;
+    padding: 6px 12px 8px;
     border-bottom: 1px solid var(--border-subtle);
     flex-shrink: 0;
-  }
-
-  .sub-tabs :global(.ui-tabs-underline) {
-    border-bottom: none;
   }
 
   .swarm-scroll {

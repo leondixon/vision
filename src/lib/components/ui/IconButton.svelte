@@ -65,12 +65,13 @@
   .ui-icon-btn-xs {
     width: 22px;
     height: 22px;
-    border-radius: 5px;
+    border-radius: var(--radius-sm);
   }
 
   .ui-icon-btn-sm {
     width: 28px;
     height: 28px;
+    border-radius: 7px;
   }
 
   .ui-icon-btn-md {
@@ -95,28 +96,31 @@
   }
 
   .ui-icon-btn-ghost.active {
-    background: var(--bg-selected);
+    background: var(--bg-surface-active);
     color: var(--text-strong);
   }
 
   .ui-icon-btn-surface {
     background: var(--bg-surface);
-    border-color: var(--border-medium);
+    border-color: var(--border-subtle);
     color: var(--text-primary);
   }
 
   .ui-icon-btn-surface:hover:not(:disabled, [aria-disabled='true']) {
     background: var(--bg-surface-hover);
+    border-color: var(--border-medium);
+    color: var(--text-strong);
   }
 
   .ui-icon-btn-surface.active {
     background: var(--bg-surface-active);
+    border-color: var(--border-medium);
     color: var(--text-strong);
   }
 
   .ui-icon-btn-subtle {
-    background: var(--bg-selected);
-    border-color: var(--border-subtle);
+    background: var(--bg-track);
+    border-color: transparent;
   }
 
   .ui-icon-btn-subtle:hover:not(:disabled, [aria-disabled='true']) {
@@ -125,9 +129,9 @@
   }
 
   .ui-icon-btn-subtle.active {
-    background: var(--accent-soft);
-    border-color: var(--accent-border);
-    color: var(--accent-text);
+    background: var(--bg-track-active);
+    color: var(--text-strong);
+    box-shadow: var(--shadow-track-active);
   }
 
   .ui-icon-btn-danger {

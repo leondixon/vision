@@ -7,12 +7,15 @@ export interface SegmentedOption<T extends string = string> {
   label: string;
   /** Any CSS color/background value, e.g. `var(--accent-color)`. */
   swatch?: string;
+  icon?: Snippet;
+  ariaLabel?: string;
   title?: string;
   badge?: string | number;
   disabled?: boolean;
 }
 
 export type TabBadgeTone = 'neutral' | 'accent' | 'danger' | 'live';
+export type TabDotTone = 'accent' | 'warning' | 'danger';
 
 export interface TabItem<T extends string = string> {
   id: T;
@@ -21,6 +24,7 @@ export interface TabItem<T extends string = string> {
   badge?: string | number;
   badgeTone?: TabBadgeTone;
   dot?: boolean;
+  dotTone?: TabDotTone;
   icon?: Snippet;
 }
 

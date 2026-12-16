@@ -9,6 +9,7 @@
     ariaLabelledBy?: string;
     ariaDescribedBy?: string;
     size?: 'xs' | 'sm' | 'md';
+    fill?: boolean;
     /** `radiogroup` for single-choice settings (arrows select); `group` for toolbar toggles (arrows only move focus). */
     role?: 'radiogroup' | 'group';
   }
@@ -21,6 +22,7 @@
     ariaLabelledBy,
     ariaDescribedBy,
     size = 'sm',
+    fill = false,
     role = 'radiogroup'
   }: Props = $props();
 
@@ -68,7 +70,7 @@
 </script>
 
 <div
-  class={['ui-segmented', `ui-segmented-${size}`]}
+  class={['ui-segmented', `ui-segmented-${size}`, { fill }]}
   {role}
   aria-label={ariaLabelledBy ? undefined : ariaLabel}
   aria-labelledby={ariaLabelledBy}
@@ -85,6 +87,7 @@
       role={role === 'radiogroup' ? 'radio' : undefined}
       aria-checked={role === 'radiogroup' ? checked : undefined}
       aria-pressed={role === 'group' ? checked : undefined}
+      aria-label={option.ariaLabel}
       tabindex={index === tabStopIndex ? 0 : -1}
       title={option.title}
       disabled={option.disabled}
@@ -94,6 +97,9 @@
     >
       {#if option.swatch}
         <span class="ui-segment-swatch" style:background={option.swatch} aria-hidden="true"></span>
+      {/if}
+      {#if option.icon}
+        <span class="ui-segment-icon" aria-hidden="true">{@render option.icon()}</span>
       {/if}
       <span class="ui-segment-label">{option.label}</span>
       {#if option.badge !== undefined && option.badge !== ''}
@@ -106,49 +112,71 @@
 <style>
   .ui-segmented {
     display: inline-flex;
+    align-items: stretch;
     max-width: 100%;
     padding: 2px;
     gap: 2px;
-    border: 1px solid var(--border-medium);
-    border-radius: var(--radius-md);
-    background: var(--bg-surface);
+    border: none;
+    border-radius: 9px;
+    background: var(--bg-track);
+  }
+
+  .ui-segmented.fill {
+    display: flex;
+    width: 100%;
+  }
+
+  .ui-segmented-xs {
+    border-radius: 7px;
+  }
+
+  .ui-segmented-md {
+    border-radius: 10px;
   }
 
   .ui-segment {
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    gap: 6px;
+    gap: 5px;
     min-width: 0;
     border: none;
-    border-radius: var(--radius-sm);
+    border-radius: 7px;
     background: transparent;
     color: var(--text-secondary);
     font-weight: 500;
     white-space: nowrap;
     cursor: pointer;
     transition:
-      background-color var(--dur-fast) ease,
-      color var(--dur-fast) ease;
+      background-color var(--dur-fast) var(--ease-out, ease),
+      color var(--dur-fast) var(--ease-out, ease),
+      box-shadow var(--dur-fast) var(--ease-out, ease);
+  }
+
+  .ui-segmented.fill .ui-segment {
+    flex: 1;
   }
 
   .ui-segmented-xs .ui-segment {
-    height: 20px;
-    padding: 0 7px;
+    height: 22px;
+    padding: 0 8px;
     gap: 4px;
-    border-radius: 4px;
+    border-radius: 5px;
     font-size: var(--text-xs);
   }
 
   .ui-segmented-sm .ui-segment {
-    height: 24px;
-    padding: 0 9px;
+    height: 26px;
+    padding: 0 10px;
+    border-radius: 7px;
     font-size: var(--text-sm);
   }
 
   .ui-segmented-md .ui-segment {
-    height: 28px;
+    height: 30px;
     padding: 0 12px;
+    gap: 6px;
+    border-radius: 8px;
     font-size: var(--text-base);
   }
 
@@ -157,18 +185,24 @@
   }
 
   .ui-segment.checked {
-    background: var(--bg-surface-active);
+    background: var(--bg-track-active);
     color: var(--text-strong);
+    box-shadow: var(--shadow-track-active);
   }
 
   .ui-segment:focus-visible {
     outline: 2px solid var(--focus-ring);
-    outline-offset: 0;
+    outline-offset: -2px;
   }
 
   .ui-segment:disabled {
     opacity: 0.45;
     cursor: not-allowed;
+  }
+
+  .ui-segment-icon {
+    display: inline-flex;
+    flex: none;
   }
 
   .ui-segment-label {

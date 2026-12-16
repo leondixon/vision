@@ -14,5 +14,5 @@ export { default as Tabs } from './Tabs.svelte';
 export { default as Modal } from '../Modal.svelte';
 
 export { tabId, tabPanelId } from './types';
-export type { BadgeTone, SegmentedOption, TabBadgeTone, TabItem } from './types';
+export type { BadgeTone, SegmentedOption, TabBadgeTone, TabDotTone, TabItem } from './types';
 export type { FloatingAlign, FloatingPlacement } from '../../floating';
