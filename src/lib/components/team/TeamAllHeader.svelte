@@ -1,8 +1,10 @@
 <script lang="ts">
-  import { Cloud, Laptop, MessageSquare, Play, RotateCcw, SlidersHorizontal, UserPlus } from 'lucide-svelte';
+  import { Cloud, Laptop, MessageSquare, Play, RotateCcw, Sparkles, SlidersHorizontal, UserPlus } from 'lucide-svelte';
   import { store } from '../../stores/app.svelte';
+  import { grokBotStore } from '../../stores/grokBot.svelte';
   import { teamStore } from '../../stores/team.svelte';
   import { Button, ConfirmBar, IconButton } from '../ui';
+  import GrokBotAskPopover from './GrokBotAskPopover.svelte';
   import { errorMessage } from './teamPanelFormat';
 
   interface Props {
@@ -15,6 +17,8 @@
 
   let confirmingReset = $state(false);
   let resetting = $state(false);
+  let askOpen = $state(false);
+  let askButtonEl = $state<HTMLButtonElement | null>(null);
 
   const pendingTotal = $derived(teamStore.pendingCount);
   const isRemote = $derived(teamStore.brainConfig.mode === 'remote');
@@ -47,6 +51,11 @@
     } catch (err) {
       store.showToast(errorMessage(err, 'Bot check failed'), { variant: 'error' });
     }
+  }
+
+  function closeAsk(restoreFocus?: boolean) {
+    askOpen = false;
+    if (restoreFocus) askButtonEl?.focus();
   }
 
   function cancelReset() {
@@ -106,6 +115,21 @@
       <UserPlus size={12} aria-hidden="true" />
       <span>New bot</span>
     </Button>
+    {#if grokBotStore.bots.length > 0}
+      <Button
+        size="sm"
+        bind:el={askButtonEl}
+        active={askOpen}
+        aria-haspopup="dialog"
+        aria-expanded={askOpen}
+        aria-controls={askOpen ? 'grok-ask-popover' : undefined}
+        title="Ask a headless Grok Bot routine"
+        onclick={() => (askOpen = !askOpen)}
+      >
+        <Sparkles size={12} aria-hidden="true" />
+        <span>Ask Grok Bot</span>
+      </Button>
+    {/if}
     <Button
       variant="primary"
       size="sm"
@@ -143,6 +167,8 @@
     </IconButton>
   </div>
 </header>
+
+<GrokBotAskPopover open={askOpen} anchorEl={askButtonEl} onClose={closeAsk} />
 
 {#if confirmingReset}
   <div id="team-reset-confirm">

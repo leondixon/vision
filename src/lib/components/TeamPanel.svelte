@@ -3,6 +3,7 @@
   import { onMount, tick, untrack } from 'svelte';
   import { createStickToBottomController, type StickToBottomController } from '../stickToBottom';
   import { store } from '../stores/app.svelte';
+  import { grokBotStore } from '../stores/grokBot.svelte';
   import { teamStore } from '../stores/team.svelte';
   import { formatDayLabel, messageDayKey } from '../teamDisplay';
   import type { PersonaBuilderDraft, TeamMessage } from '../teamTypes';
@@ -75,6 +76,8 @@
   const feedSize = $derived(teamStore.filteredMessages.length + teamPermissions.length);
 
   onMount(() => {
+    // Optional integration: backends without Grok Bot (older builds, remote brains) 404 here.
+    void grokBotStore.loadBots().catch(() => {});
     const timer = setInterval(() => (nowMs = Date.now()), CLOCK_TICK_MS);
     return () => clearInterval(timer);
   });
