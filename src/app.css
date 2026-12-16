@@ -713,49 +713,61 @@ summary:focus-visible,
   text-decoration: underline;
 }
 
-/* Clickable .md references open in the Docs viewer; dotted underline + doc tint sets them apart from web links. */
+/* Clickable file references render as compact inline file pills with a document icon. */
 .md-content a.md-file-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 0 6px 0 5px;
+  margin: 0 1px;
+  border-radius: 5px;
+  border: 1px solid color-mix(in srgb, var(--accent-color) 28%, transparent);
+  background: var(--accent-soft);
   color: var(--accent-text);
-  text-decoration: underline dotted;
-  text-decoration-color: var(--accent-border);
-  text-underline-offset: 3px;
-  border-radius: 4px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.45;
+  vertical-align: -2px;
+  text-decoration: none;
   cursor: pointer;
-  transition: background-color 120ms ease, text-decoration-color 120ms ease;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
 }
 .md-content a.md-file-link:hover {
-  background: var(--accent-soft);
-  text-decoration: underline solid;
-  text-decoration-color: currentColor;
+  background: color-mix(in srgb, var(--accent-color) 24%, transparent);
+  border-color: var(--accent-border);
+  text-decoration: none;
 }
 .md-content a.md-file-link:focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: 1px;
 }
-.md-content a.md-file-link--code {
-  text-decoration: none;
+.md-content a.md-file-link .md-file-link-ico {
+  flex-shrink: 0;
+  opacity: 0.85;
 }
-.md-content a.md-file-link--code code {
-  color: var(--accent-text);
-  background: var(--accent-soft);
-  box-shadow: inset 0 0 0 1px var(--accent-border);
-  transition: background-color 120ms ease, box-shadow 120ms ease;
+.md-content a.md-file-link .md-file-link-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
-.md-content a.md-file-link--code:hover {
+.md-content a.md-file-link code {
   background: transparent;
-  text-decoration: none;
+  padding: 0;
+  border-radius: 0;
+  color: inherit;
+  font-size: inherit;
+  font-family: inherit;
 }
-.md-content a.md-file-link--code:hover code {
-  box-shadow: inset 0 0 0 1px var(--accent-color);
-  background: color-mix(in srgb, var(--accent-color) 22%, transparent);
-}
-/* Light theme's `.md-content code` rule out-specifies the base, so restate the link treatment. */
-:root[data-theme="light"] .md-content a.md-file-link--code code {
-  color: var(--accent-text);
-  background: var(--accent-soft);
-}
-:root[data-theme="light"] .md-content a.md-file-link--code:hover code {
+:root[data-theme="light"] .md-content a.md-file-link:hover {
   background: color-mix(in srgb, var(--accent-color) 18%, transparent);
+}
+/* Light theme's `.md-content code` rule out-specifies the base, so restate the transparent inner code reset. */
+:root[data-theme="light"] .md-content a.md-file-link code {
+  background: transparent;
+  color: inherit;
 }
 
 .md-content .mention-pill {

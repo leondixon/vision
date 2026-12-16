@@ -1,6 +1,7 @@
 import {
   isMarkdownFilePath,
   parseFileLinkHref,
+  parseMarkdownFileHref,
   parseMarkdownPathRef,
   splitMarkdownIntoBlocks,
   stripMarkdownForPlainText,
@@ -269,12 +270,39 @@ function markdownPathFromToken(rawToken: string): string | null {
   return parsed.filePath;
 }
 
+const MD_LINK_TARGET_RE = /\[[^\]]+\]\((?:<([^>\n]+)>|((?:[^()\n]|\([^()\n]*\))+))\)/g;
+
+function addMarkdownPath(path: string | null, into: Set<string>, skipInternal: boolean): void {
+  if (!path) return;
+  if (skipInternal && isInternalAgentMarkdownPath(path)) return;
+  into.add(path);
+}
+
 function collectMarkdownPaths(text: string, into: Set<string>, skipInternal: boolean): void {
-  for (const token of text.split(TOKEN_SPLIT_RE)) {
-    const path = markdownPathFromToken(token);
-    if (!path) continue;
-    if (skipInternal && isInternalAgentMarkdownPath(path)) continue;
-    into.add(path);
+  let cursor = 0;
+  MD_LINK_TARGET_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = MD_LINK_TARGET_RE.exec(text)) !== null) {
+    if (match.index > cursor) {
+      for (const token of text.slice(cursor, match.index).split(TOKEN_SPLIT_RE)) {
+        addMarkdownPath(markdownPathFromToken(token), into, skipInternal);
+      }
+    }
+    const target = (match[1] ?? match[2] ?? '').trim();
+    if (target && !/^https?:\/\//i.test(target)) {
+      const parsed = /^file:\/\//i.test(target)
+        ? parseFileLinkHref(target)
+        : parseMarkdownFileHref(target);
+      if (parsed && isMarkdownFilePath(parsed.filePath)) {
+        addMarkdownPath(parsed.filePath, into, skipInternal);
+      }
+    }
+    cursor = match.index + match[0].length;
+  }
+  if (cursor < text.length) {
+    for (const token of text.slice(cursor).split(TOKEN_SPLIT_RE)) {
+      addMarkdownPath(markdownPathFromToken(token), into, skipInternal);
+    }
   }
 }
 

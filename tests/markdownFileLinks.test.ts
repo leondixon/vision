@@ -8,6 +8,8 @@ import {
   renderMarkdown,
   renderThreadMarkdown
 } from '../src/lib/markdown';
+import { extractMessageMarkdownPaths } from '../src/lib/docComments';
+import type { ChatMessage } from '../src/lib/types';
 
 describe('file:// hyperlinks in markdown', () => {
   test('renders markdown file:// link with line range and clean basename label', () => {
@@ -25,7 +27,8 @@ describe('file:// hyperlinks in markdown', () => {
     expect(html).toContain(
       'title="/Users/leon/Documents/coding/clankers/backend/src/routes.rs:753-774"'
     );
-    expect(html).toContain('>routes.rs</a>');
+    expect(html).toContain('class="md-file-link-ico"');
+    expect(html).toContain('<span class="md-file-link-label">routes.rs</span></a>');
   });
 
   test('renders single-line #L42 file:// link without data-line-end', () => {
@@ -36,7 +39,7 @@ describe('file:// hyperlinks in markdown', () => {
     expect(html).toContain('data-line-start="42"');
     expect(html).not.toContain('data-line-end=');
     expect(html).toContain('title="/repo/src/lib/stores/app.svelte.ts:42"');
-    expect(html).toContain('>app.svelte.ts</a>');
+    expect(html).toContain('<span class="md-file-link-label">app.svelte.ts</span></a>');
   });
 
   test('renders file:// link without line numbers', () => {
@@ -47,7 +50,7 @@ describe('file:// hyperlinks in markdown', () => {
     expect(html).not.toContain('data-line-start=');
     expect(html).not.toContain('data-line-end=');
     expect(html).toContain('title="/Users/leon/project/README.md"');
-    expect(html).toContain('>README.md</a>');
+    expect(html).toContain('<span class="md-file-link-label">README.md</span></a>');
   });
 
   test('renders bare file:/// URLs as clean basename links', () => {
@@ -62,7 +65,7 @@ describe('file:// hyperlinks in markdown', () => {
     );
     expect(html).toContain('data-line-start="10"');
     expect(html).toContain('data-line-end="25"');
-    expect(html).toContain('>routes.rs</a>.');
+    expect(html).toContain('<span class="md-file-link-label">routes.rs</span></a>.');
   });
 
   test('URL-decodes percent-encoded spaces and characters in data-file-path and basename', () => {
@@ -73,25 +76,29 @@ describe('file:// hyperlinks in markdown', () => {
     expect(html).toContain('data-file-path="/Users/leon/My Projects/design notes.md"');
     expect(html).toContain('data-line-start="12"');
     expect(html).toContain('title="/Users/leon/My Projects/design notes.md:12"');
-    expect(html).toContain('>design notes.md</a>');
+    expect(html).toContain('<span class="md-file-link-label">design notes.md</span></a>');
   });
 
   test('shortens full-path and file:// markdown labels to basename', () => {
     const absLabelHtml = renderMarkdown(
       '[/Users/leon/Documents/coding/clankers/src/lib/markdown.ts](file:///Users/leon/Documents/coding/clankers/src/lib/markdown.ts#L5)'
     );
-    expect(absLabelHtml).toContain('>markdown.ts</a>');
+    expect(absLabelHtml).toContain('<span class="md-file-link-label">markdown.ts</span></a>');
     expect(absLabelHtml).not.toContain('>/Users/leon/');
 
     const inlineCodeAbsLabelHtml = renderMarkdown(
       '[`/Users/leon/Documents/coding/clankers/src/lib/markdown.ts`](file:///Users/leon/Documents/coding/clankers/src/lib/markdown.ts#L5)'
     );
-    expect(inlineCodeAbsLabelHtml).toContain('>markdown.ts</a>');
+    expect(inlineCodeAbsLabelHtml).toContain(
+      '<span class="md-file-link-label">markdown.ts</span></a>'
+    );
 
     const fileSchemeLabelHtml = renderThreadMarkdown(
       '[file:///Users/leon/repo/ViewerPane.svelte](file:///Users/leon/repo/ViewerPane.svelte)'
     );
-    expect(fileSchemeLabelHtml).toContain('>ViewerPane.svelte</a>');
+    expect(fileSchemeLabelHtml).toContain(
+      '<span class="md-file-link-label">ViewerPane.svelte</span></a>'
+    );
   });
 
   test('preserves existing https:// links and bare https URLs intact', () => {
@@ -183,7 +190,7 @@ describe('markdown file (.md/.markdown/.mdx) links', () => {
     expect(html).toContain('data-md-file="true"');
     expect(html).toContain('data-file-path="docs/spec-audit.md"');
     expect(html).not.toContain('data-line-start=');
-    expect(html).toContain('>Spec Audit</a>');
+    expect(html).toContain('<span class="md-file-link-label">Spec Audit</span></a>');
   });
 
   test('relative links parse #L12-L24, #L5 and parent-directory paths', () => {
@@ -191,7 +198,7 @@ describe('markdown file (.md/.markdown/.mdx) links', () => {
     expect(range).toContain('data-file-path="./SPEC.md"');
     expect(range).toContain('data-line-start="12"');
     expect(range).toContain('data-line-end="24"');
-    expect(range).toContain('>SPEC</a>');
+    expect(range).toContain('<span class="md-file-link-label">SPEC</span></a>');
 
     const single = renderMarkdown('[notes](../specs/audit.md#L5)');
     expect(single).toContain('data-file-path="../specs/audit.md"');
@@ -211,7 +218,7 @@ describe('markdown file (.md/.markdown/.mdx) links', () => {
   test('absolute-path labels on relative links shorten to the basename', () => {
     const html = renderMarkdown('[/Users/foo/specs/audit.md](/Users/foo/specs/audit.md)');
     expect(html).toContain('data-file-path="/Users/foo/specs/audit.md"');
-    expect(html).toContain('>audit.md</a>');
+    expect(html).toContain('<span class="md-file-link-label">audit.md</span></a>');
   });
 
   test('http(s), mailto, anchor, ftp and non-path relative links are not file links', () => {
@@ -267,8 +274,8 @@ describe('markdown file (.md/.markdown/.mdx) links', () => {
     expect(html).toContain('data-line-start="10"');
     expect(html).toContain('data-line-end="20"');
     expect(html).toContain('data-file-path="/Users/foo/specs/audit.md"');
-    expect(html).toContain('>./SPEC.md#L10-L20</a>');
-    expect(html).toContain('audit.md</a>.');
+    expect(html).toContain('<span class="md-file-link-label">./SPEC.md#L10-L20</span></a>');
+    expect(html).toContain('audit.md</span></a>.');
   });
 
   test('bare filenames and colon line ranges are clickable inside bold text', () => {
@@ -290,12 +297,16 @@ describe('markdown file (.md/.markdown/.mdx) links', () => {
   test('inline-code .md paths are wrapped in a code link variant', () => {
     const html = renderMarkdown('Open `docs/spec-audit.md`, `SPEC_AUDIT.md` or `/Users/foo/audit.md#L12`.');
     expect(html).toContain(
-      '<a href="docs/spec-audit.md" class="md-file-link md-file-link--code" data-md-file="true" data-file-path="docs/spec-audit.md" title="docs/spec-audit.md"><code>docs/spec-audit.md</code></a>'
+      '<a href="docs/spec-audit.md" class="md-file-link md-file-link--code" data-md-file="true" data-file-path="docs/spec-audit.md" title="docs/spec-audit.md">'
     );
+    expect(html).toContain('class="md-file-link-ico"');
+    expect(html).toContain('<span class="md-file-link-label"><code>docs/spec-audit.md</code></span></a>');
     expect(html).toContain('data-file-path="SPEC_AUDIT.md"');
     expect(html).toContain('data-file-path="/Users/foo/audit.md"');
     expect(html).toContain('data-line-start="12"');
-    expect(html).toContain('<code>/Users/foo/audit.md#L12</code></a>');
+    expect(html).toContain(
+      '<span class="md-file-link-label"><code>/Users/foo/audit.md#L12</code></span></a>'
+    );
   });
 
   test('inline code that is not strictly a markdown path stays plain code', () => {
@@ -366,6 +377,87 @@ describe('markdown file link hardening', () => {
 
     const lt = renderMarkdown('[x](docs/<img src=x onerror=1>.md)');
     expect(lt).not.toContain('<img');
+  });
+});
+
+describe('file links with spaces and parentheses in paths', () => {
+  test('renders markdown file:// links under macOS Application Support worktree paths cleanly', () => {
+    const schemaPath =
+      '/Users/ldixon/Library/Application Support/Clankers/worktrees/monorepo/so-on-the-address-page-we-actually-n-ecb1f5/apps/credit-angel-frontend/app/onboarding/schemas/address.schema.ts';
+    const pagePath =
+      '/Users/ldixon/Library/Application Support/Clankers/worktrees/monorepo/so-on-the-address-page-we-actually-n-ecb1f5/apps/credit-angel-frontend/app/onboarding/address/page.tsx';
+    const analyticsPath =
+      '/Users/ldixon/Library/Application Support/Clankers/worktrees/monorepo/so-on-the-address-page-we-actually-n-ecb1f5/packages/analytics/src/catalog/onboarding.ts';
+
+    const md = [
+      `- **Schema** ([address.schema.ts](file://${schemaPath})): Added optional \`noPreviousAddress?: boolean\`.`,
+      `- **Submission** ([page.tsx](file://${pagePath}), [onboarding.ts](file://${analyticsPath})): Submits only the current address.`
+    ].join('\n');
+
+    const html = renderMarkdown(md);
+
+    expect(html).not.toContain('](file://');
+    expect(html).not.toContain('Support/Clankers/worktrees/monorepo/so-on-the-address-page-we-actually-n-ecb1f5/apps/credit-angel-frontend/app/onboarding/schemas/address.schema.ts))');
+    expect(html).toContain(`data-file-path="${schemaPath}"`);
+    expect(html).toContain(`data-file-path="${pagePath}"`);
+    expect(html).toContain(`data-file-path="${analyticsPath}"`);
+    expect(html).toContain('<span class="md-file-link-label">address.schema.ts</span></a>');
+    expect(html).toContain('<span class="md-file-link-label">page.tsx</span></a>');
+    expect(html).toContain('<span class="md-file-link-label">onboarding.ts</span></a>');
+    expect(html.match(/data-md-file="true"/g)?.length).toBe(3);
+  });
+
+  test('supports absolute paths with spaces, angle-bracketed destinations, and Next.js route-group parens', () => {
+    const absPath =
+      '/Users/ldixon/Library/Application Support/Clankers/worktrees/web/app/(onboarding)/address/page.tsx';
+    const md = [
+      `Direct: [page.tsx](${absPath}#L15-L30)`,
+      `Angle: [page.tsx](<file://${absPath}>)`,
+      `Colon: [page.tsx](file://${absPath}:42)`
+    ].join('\n\n');
+
+    const html = renderMarkdown(md);
+    expect(html.match(/data-md-file="true"/g)?.length).toBe(3);
+    expect(html).toContain(`data-file-path="${absPath}"`);
+    expect(html).toContain('data-line-start="15"');
+    expect(html).toContain('data-line-end="30"');
+    expect(html).toContain('data-line-start="42"');
+    expect(html).not.toContain('](file://');
+    expect(html).not.toContain('](/Users/');
+  });
+
+  test('renders bare file:/// URLs containing spaces without swallowing adjacent text or links', () => {
+    const fullPath =
+      '/Users/ldixon/Library/Application Support/Clankers/worktrees/monorepo/apps/web/address-step.tsx';
+    const html = renderMarkdown(
+      `Updated file://${fullPath}#L12 and file:///repo/other.ts plus docs/spec.md.`
+    );
+
+    expect(html).toContain(`data-file-path="${fullPath}"`);
+    expect(html).toContain('data-line-start="12"');
+    expect(html).toContain('<span class="md-file-link-label">address-step.tsx</span></a>');
+    expect(html).toContain('data-file-path="/repo/other.ts"');
+    expect(html).toContain('data-file-path="docs/spec.md"');
+    expect(html.match(/data-md-file="true"/g)?.length).toBe(3);
+  });
+
+  test('does not turn non-file parenthetical text with spaces or numeric versions into file links', () => {
+    const html = renderMarkdown('[note](see v1.2) and [item](plain words here)');
+    expect(html).not.toContain('data-md-file="true"');
+  });
+
+  test('extractMessageMarkdownPaths preserves space-containing markdown link targets', () => {
+    const docPath =
+      '/Users/ldixon/Library/Application Support/Clankers/worktrees/monorepo/docs/onboarding-spec.md';
+    const msg = {
+      id: 'm1',
+      chat_id: 'c1',
+      role: 'assistant',
+      content: `See [onboarding-spec.md](file://${docPath}) for details.`,
+      created_at: new Date().toISOString()
+    } as ChatMessage;
+
+    expect(extractMessageMarkdownPaths(msg)).toEqual([docPath]);
   });
 });
 

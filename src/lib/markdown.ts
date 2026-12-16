@@ -65,6 +65,7 @@ export interface ParsedFileLink {
 export function parseFileLinkHref(rawHref: string): ParsedFileLink | null {
   const cleanHref = unescapeBasicEntities(rawHref).trim();
   if (!/^file:\/\//i.test(cleanHref)) return null;
+  if (CONTROL_CHARS_RE.test(cleanHref) || /[<>]/.test(cleanHref)) return null;
 
   const hashIdx = cleanHref.indexOf('#');
   const beforeHash = hashIdx >= 0 ? cleanHref.slice(0, hashIdx) : cleanHref;
@@ -79,30 +80,24 @@ export function parseFileLinkHref(rawHref: string): ParsedFileLink | null {
   }
   if (!pathPart || !pathPart.startsWith('/')) return null;
 
+  let colonRange: { lineStart?: number; lineEnd?: number } = {};
+  const colonMatch = pathPart.match(/^(.+\.[a-z0-9_+-]{1,16}):(\d+(?:-\d+)?)$/i);
+  if (colonMatch) {
+    pathPart = colonMatch[1];
+    colonRange = parseLineRange(colonMatch[2]);
+  }
+
   let decodedPath = pathPart;
   try {
     decodedPath = decodeURIComponent(pathPart);
   } catch {
     decodedPath = pathPart;
   }
+  if (!decodedPath || CONTROL_CHARS_RE.test(decodedPath) || /[<>]/.test(decodedPath)) return null;
 
-  let lineStart: number | undefined;
-  let lineEnd: number | undefined;
-  if (fragment) {
-    const lineMatch = fragment.match(/^L?(\d+)(?:-L?(\d+))?$/i);
-    if (lineMatch) {
-      const start = Number.parseInt(lineMatch[1], 10);
-      const end = lineMatch[2] ? Number.parseInt(lineMatch[2], 10) : undefined;
-      if (Number.isFinite(start) && start > 0) {
-        if (end !== undefined && Number.isFinite(end) && end > 0) {
-          lineStart = Math.min(start, end);
-          lineEnd = Math.max(start, end);
-        } else {
-          lineStart = start;
-        }
-      }
-    }
-  }
+  const fragmentRange = parseLineRange(fragment);
+  const { lineStart, lineEnd } =
+    fragmentRange.lineStart !== undefined ? fragmentRange : colonRange;
 
   const segments = decodedPath.split(/[\\/]/).filter(Boolean);
   const basename = segments[segments.length - 1] || decodedPath;
@@ -217,7 +212,7 @@ function looksLikeFilePath(path: string): boolean {
   const dotIdx = base.lastIndexOf('.');
   if (dotIdx > 0 && dotIdx < base.length - 1) {
     const ext = base.slice(dotIdx + 1);
-    if (/^[a-z0-9_+-]{1,16}$/i.test(ext)) return true;
+    if (/^[a-z0-9_+-]{1,16}$/i.test(ext) && /[a-z]/i.test(ext)) return true;
   }
   if (base.startsWith('.') && base.length > 1 && !base.startsWith('..')) {
     return true;
@@ -243,7 +238,7 @@ function looksLikeFilePath(path: string): boolean {
  */
 export function parseRelativeFileHref(rawHref: string): ParsedFileLink | null {
   const clean = unescapeBasicEntities(rawHref).trim();
-  if (!clean || CONTROL_CHARS_RE.test(clean)) return null;
+  if (!clean || CONTROL_CHARS_RE.test(clean) || /[<>]/.test(clean)) return null;
   if (clean.startsWith('#') || clean.startsWith('//') || clean.startsWith('?')) return null;
 
   const hashIdx = clean.indexOf('#');
@@ -268,7 +263,12 @@ export function parseRelativeFileHref(rawHref: string): ParsedFileLink | null {
     decodedPath = rawPathPart;
   }
 
-  if (!decodedPath || CONTROL_CHARS_RE.test(decodedPath) || HAS_URL_SCHEME_RE.test(decodedPath)) {
+  if (
+    !decodedPath ||
+    CONTROL_CHARS_RE.test(decodedPath) ||
+    /[<>]/.test(decodedPath) ||
+    HAS_URL_SCHEME_RE.test(decodedPath)
+  ) {
     return null;
   }
   if (decodedPath.startsWith('//')) return null;
@@ -311,6 +311,9 @@ function formatFileLinkLabel(
   return rawLabel;
 }
 
+const FILE_LINK_ICON_SVG =
+  '<svg class="md-file-link-ico" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M10 9H8"/><path d="M16 13H8"/><path d="M16 17H8"/></svg>';
+
 function buildFileLinkHtml(
   parsed: ParsedFileLink,
   displayHtml: string,
@@ -320,7 +323,7 @@ function buildFileLinkHtml(
     parsed.lineStart !== undefined ? ` data-line-start="${parsed.lineStart}"` : '';
   const lineEndAttr =
     parsed.lineEnd !== undefined ? ` data-line-end="${parsed.lineEnd}"` : '';
-  return `<a href="${escapeAttr(parsed.href)}" class="md-file-link${extraClass}" data-md-file="true" data-file-path="${escapeAttr(parsed.filePath)}"${lineStartAttr}${lineEndAttr} title="${escapeAttr(parsed.title)}">${displayHtml}</a>`;
+  return `<a href="${escapeAttr(parsed.href)}" class="md-file-link${extraClass}" data-md-file="true" data-file-path="${escapeAttr(parsed.filePath)}"${lineStartAttr}${lineEndAttr} title="${escapeAttr(parsed.title)}">${FILE_LINK_ICON_SVG}<span class="md-file-link-label">${displayHtml}</span></a>`;
 }
 
 const MD_CACHE_MAX = 512;
@@ -471,6 +474,73 @@ function buildDomainChipHtml(href: string, domain: string): string {
   return `<a href="${escapeAttr(href)}" target="_blank" rel="noopener noreferrer" data-md-link="true" class="md-domain-chip" title="${escapeAttr(href)}">${escapeHtml(domain)}</a>`;
 }
 
+const BARE_FILE_EXT_END_RE =
+  /\.[a-z][a-z0-9_+-]{0,15}(?:#L?\d+(?:-L?\d+)?|:\d+(?:-\d+)?)?$/i;
+const BARE_FILE_START_RE = /(^|[\s(>])(file:\/\/\/)/gi;
+const BARE_FILE_DELIM_RE = /[\s<>"'()]/;
+const BARE_FILE_TRAILING_PUNCT_RE = /[.,;:!?]+$/;
+
+function replaceBareFileUrls(
+  text: string,
+  onMatch: (rawUrl: string) => string | null
+): string {
+  if (!text.toLowerCase().includes('file:///')) return text;
+
+  let out = '';
+  let cursor = 0;
+  BARE_FILE_START_RE.lastIndex = 0;
+
+  let match: RegExpExecArray | null;
+  while ((match = BARE_FILE_START_RE.exec(text)) !== null) {
+    const prefix = match[1];
+    const urlStart = match.index + prefix.length;
+    if (urlStart < cursor) continue;
+
+    // Read initial non-delimiter chunk after `file:///`
+    let end = urlStart + match[2].length;
+    while (end < text.length && !BARE_FILE_DELIM_RE.test(text[end])) {
+      end += 1;
+    }
+
+    // Continue across single spaces when the path so far hasn't ended in a file extension
+    // and the next token clearly continues a file path (contains `/` or ends in a file extension),
+    // e.g. macOS `.../Library/Application Support/Clankers/worktrees/.../file.ts`.
+    while (end < text.length && text[end] === ' ') {
+      const currentTrimmed = text.slice(urlStart, end).replace(BARE_FILE_TRAILING_PUNCT_RE, '');
+      if (BARE_FILE_EXT_END_RE.test(currentTrimmed)) break;
+
+      let nextEnd = end + 1;
+      while (nextEnd < text.length && !BARE_FILE_DELIM_RE.test(text[nextEnd])) {
+        nextEnd += 1;
+      }
+      const nextChunkRaw = text.slice(end + 1, nextEnd);
+      const nextChunk = nextChunkRaw.replace(BARE_FILE_TRAILING_PUNCT_RE, '');
+      if (!nextChunk || HAS_URL_SCHEME_RE.test(nextChunk)) break;
+      if (!nextChunk.includes('/') && !BARE_FILE_EXT_END_RE.test(nextChunk)) break;
+
+      end = nextEnd;
+      if (nextChunkRaw !== nextChunk) break;
+    }
+
+    let rawUrl = text.slice(urlStart, end);
+    const trimmedUrl = rawUrl.replace(BARE_FILE_TRAILING_PUNCT_RE, '');
+    end -= rawUrl.length - trimmedUrl.length;
+    rawUrl = trimmedUrl;
+
+    const replacement = rawUrl.length > 'file:///'.length ? onMatch(rawUrl) : null;
+    if (replacement !== null) {
+      out += text.slice(cursor, urlStart) + replacement;
+      cursor = end;
+      BARE_FILE_START_RE.lastIndex = end;
+    }
+  }
+
+  return cursor === 0 ? text : out + text.slice(cursor);
+}
+
+const MARKDOWN_LINK_RE =
+  /\[([^\]]+)\]\((?:&lt;((?:(?!&lt;|&gt;)[^\n])+)&gt;|((?:file:\/\/|(?:\/(?!\/)|~\/|\.\.?\/))(?:[^()\n]|\([^()\n]*\))+|https?:\/\/(?:[^()\s]|\([^()\s]*\))+|mailto:[^\s)]+|#[A-Za-z0-9_-]+|(?![a-z][a-z0-9+.-]*:(?!\d)|\/\/)(?:[^()\n]|\([^()\n]*\))+))\)/gi;
+
 function formatInline(text: string, imageBaseUrl?: string, inlineCodeRaw?: string[]): string {
   let out = text;
   const linkPlaceholders: string[] = [];
@@ -487,9 +557,12 @@ function formatInline(text: string, imageBaseUrl?: string, inlineCodeRaw?: strin
   });
 
   // Markdown links: file://, http(s)://, mailto:, same-doc #anchor, or any relative/local file path
+  // Supports angle-bracketed destinations (`<...>`) as well as spaces and balanced parens in file paths.
   out = out.replace(
-    /\[([^\]]+)\]\(((?:https?|file):\/\/[^\s)]+|mailto:[^\s)]+|#[A-Za-z0-9_-]+|(?![a-z][a-z0-9+.-]*:(?!\d)|\/\/)[^\s)]+)\)/gi,
-    (full, label: string, href: string) => {
+    MARKDOWN_LINK_RE,
+    (full, label: string, bracketHref: string | undefined, rawHref: string | undefined) => {
+      const href = (bracketHref ?? rawHref ?? '').trim();
+      if (!href) return full;
       if (href.startsWith('#')) {
         const idx = linkPlaceholders.length;
         linkPlaceholders.push(`<a href="${escapeAttr(href)}" data-md-anchor="true">${label}</a>`);
@@ -525,16 +598,13 @@ function formatInline(text: string, imageBaseUrl?: string, inlineCodeRaw?: strin
   );
 
   // Bare file:/// URLs outside existing links
-  out = out.replace(
-    /(^|[\s(>])((?:file:\/\/\/)[^\s<>"'()]*[^\s<>"'().,;:!?])/gi,
-    (full, prefix: string, rawUrl: string) => {
-      const parsed = parseFileLinkHref(rawUrl);
-      if (!parsed) return full;
-      const idx = linkPlaceholders.length;
-      linkPlaceholders.push(buildFileLinkHtml(parsed, escapeHtml(parsed.basename)));
-      return `${prefix}@@MDLINK_${idx}@@`;
-    }
-  );
+  out = replaceBareFileUrls(out, (rawUrl) => {
+    const parsed = parseFileLinkHref(rawUrl);
+    if (!parsed) return null;
+    const idx = linkPlaceholders.length;
+    linkPlaceholders.push(buildFileLinkHtml(parsed, escapeHtml(parsed.basename)));
+    return `@@MDLINK_${idx}@@`;
+  });
 
   // Bare http(s) URLs outside existing links
   out = out.replace(
