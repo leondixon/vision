@@ -712,9 +712,13 @@
 
   function handleQuoteSelection() {
     if (!activeSelection) return;
-    const { text, sourceMessageId } = activeSelection;
+    const { text } = activeSelection;
     clearSelectionToolbar(true);
-    store.quoteSelectionToComposer(text, sourceMessageId);
+    if (composerRef) {
+      composerRef.insertQuote(text);
+    } else {
+      store.quoteSelectionToComposer(text, targetChatId);
+    }
   }
 
   function handleStartSideChatFromSelection() {

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Check, Ticket } from 'lucide-svelte';
+  import { Check, Quote, Ticket } from 'lucide-svelte';
   import {
     extractLinearPreviewFromContextItem,
     issueCode,
@@ -80,7 +80,7 @@
           onfocus={props.onfocus}
           onblur={props.onblur}
           onclick={props.onclick}
-        ><Ticket size={11} aria-hidden="true" /><span>{seg.text}</span></button>{/snippet}</LinearIssueHoverPreview>{:else}{seg.text}{/if}{/each}</div>
+        ><Ticket size={11} aria-hidden="true" /><span>{seg.text}</span></button>{/snippet}</LinearIssueHoverPreview>{:else if seg.quote}<span class="inline-quote-token"><Quote size={11} class="inline-quote-icon" aria-hidden="true" /><span>{seg.quote}</span></span>{:else}{seg.text}{/if}{/each}</div>
 {/if}
 
 <style>
@@ -179,6 +179,26 @@
   .skill-token {
     color: var(--skill-blue);
     font-weight: 500;
+  }
+
+  .inline-quote-token {
+    display: inline;
+    padding: 1px 6px;
+    border-radius: 5px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface-hover);
+    color: var(--text-secondary);
+    font-size: 12.5px;
+    line-height: 1.45;
+    box-decoration-break: clone;
+    -webkit-box-decoration-break: clone;
+  }
+
+  .inline-quote-token :global(.inline-quote-icon) {
+    display: inline;
+    vertical-align: -1.5px;
+    margin-right: 4px;
+    opacity: 0.7;
   }
 
   .linear-mention-token {

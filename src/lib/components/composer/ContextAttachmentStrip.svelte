@@ -22,6 +22,7 @@
   import type { ComposerAttachment } from './types';
 
   interface Props {
+    chatId?: string | null;
     contextItems: AttachedContextItem[];
     attachments: ComposerAttachment[];
     onRemoveContextItem?: (id: string) => void;
@@ -30,6 +31,7 @@
   }
 
   let {
+    chatId = null,
     contextItems,
     attachments,
     onRemoveContextItem,
@@ -44,11 +46,20 @@
 
   let flashIds = $state<Record<string, boolean>>({});
   let knownIds: Set<string> | null = null;
+  let lastChatKey: string | null | undefined = undefined;
   const flashTimers = new Set<ReturnType<typeof setTimeout>>();
 
   // Flash context pills added from elsewhere (e.g. side chat "Quote as outcome") so the user sees where it went.
+  // Reset tracking when switching chats so returning to a chat does not flash its existing pills.
   $effect(() => {
+    const currentChatKey = chatId ?? '__new__';
     const ids = contextItems.map((item) => item.id);
+    if (lastChatKey !== currentChatKey) {
+      lastChatKey = currentChatKey;
+      knownIds = new Set(ids);
+      flashIds = {};
+      return;
+    }
     if (knownIds) {
       const added = ids.filter((id) => !knownIds!.has(id));
       if (added.length > 0) {

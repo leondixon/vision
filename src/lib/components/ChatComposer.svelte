@@ -30,8 +30,14 @@
     filterSlashSkills,
     matchSlashTrigger
   } from '../slashSkills';
+  import { insertInlineQuote } from '../sideChat';
   import { store } from '../stores/app.svelte';
-  import { clearComposerDraft, loadComposerDraft, saveComposerDraft } from '../uiState';
+  import {
+    clearComposerDraft,
+    getComposerDraftKey,
+    loadComposerDraft,
+    saveComposerDraft
+  } from '../uiState';
   import type { AttachedContextItem, Attachment, LinearIssue, SkillInfo } from '../types';
 
   interface Props {
@@ -49,9 +55,8 @@
   const isPaneComposer = $derived(Boolean(chatId) && chatId !== store.activeChatId);
 
   let draftChatId = $state<string | null>(untrack(() => chatId ?? store.activeChatId));
+  let lastNewChatVersion = $state(untrack(() => store.newChatSessionVersion));
   let draft = $state(loadComposerDraft(untrack(() => chatId ?? store.activeChatId)));
-  let pendingItems = $state<ComposerAttachment[]>([]);
-  let paneLocalContextItems = $state<AttachedContextItem[]>([]);
   let picking = $state(false);
   let submitting = $state(false);
   let shellEl = $state<HTMLDivElement | null>(null);
@@ -60,6 +65,7 @@
   let highlightBackdropEl = $state<HTMLDivElement | null>(null);
   let fileInputEl = $state<HTMLInputElement | null>(null);
   let slashCursorPos = $state(0);
+  let composerSelection: { start: number; end: number } | null = null;
   let slashSelectedIndex = $state(0);
   let slashDismissedKey = $state<string | null>(null);
   let wasSlashMenuOpen = false;
@@ -91,6 +97,7 @@
   const attachShortcutLabel = isMac ? '⌘U' : 'Ctrl+U';
   const attachKeyShortcuts = isMac ? 'Meta+U' : 'Control+U';
 
+  const pendingItems = $derived(store.getPendingAttachments(targetChatId));
   const uploading = $derived(pendingItems.some((item) => item.uploading));
   const readyAttachments = $derived(
     pendingItems
@@ -100,8 +107,7 @@
   const isStreaming = $derived(store.isChatStreaming(targetChatId));
   const isCreating = $derived(!targetChatId && store.creatingChat);
   const isBusy = $derived(isCreating || submitting);
-  // Pending context pills are global for the active chat; split-view panes keep their own local pills.
-  const paneContextItems = $derived(isPaneComposer ? paneLocalContextItems : store.pendingContextItems);
+  const paneContextItems = $derived(store.getPendingContextItems(targetChatId));
   const hasContent = $derived(
     draft.trim().length > 0 ||
       readyAttachments.length > 0 ||
@@ -173,13 +179,10 @@
   );
   const hasUsedSkills = $derived(draftSegments.some((seg) => Boolean(seg.skill)));
   const hasRichHighlights = $derived(
-    draftSegments.some((seg) => Boolean(seg.skill || seg.linear))
+    draftSegments.some((seg) => Boolean(seg.skill || seg.linear || seg.quote))
   );
 
   onDestroy(() => {
-    for (const item of pendingItems) {
-      if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
-    }
     if (stopArmTimer) clearTimeout(stopArmTimer);
   });
 
@@ -223,8 +226,18 @@
       if (isPaneComposer) return;
       requestAnimationFrame(() => textareaEl?.focus());
     };
+    const onInsertQuote = (e: Event) => {
+      const detail = (e as CustomEvent<{ text?: string; chatId?: string | null }>).detail;
+      if (!detail?.text) return;
+      if (getComposerDraftKey(detail.chatId) !== getComposerDraftKey(targetChatId)) return;
+      insertQuote(detail.text);
+    };
     window.addEventListener('clankers:focus-composer', onFocusComposer);
-    return () => window.removeEventListener('clankers:focus-composer', onFocusComposer);
+    window.addEventListener('clankers:insert-quote', onInsertQuote);
+    return () => {
+      window.removeEventListener('clankers:focus-composer', onFocusComposer);
+      window.removeEventListener('clankers:insert-quote', onInsertQuote);
+    };
   });
 
   $effect(() => {
@@ -281,6 +294,8 @@
     if (text === null) return;
     draftChatId = untrack(() => targetChatId);
     draft = text;
+    slashCursorPos = text.length;
+    composerSelection = { start: text.length, end: text.length };
     slashDismissedKey = null;
     requestAnimationFrame(() => {
       autoResize();
@@ -292,12 +307,24 @@
 
   $effect(() => {
     const nextChatId = targetChatId;
-    if (nextChatId !== draftChatId) {
+    const nextNewChatVersion = store.newChatSessionVersion;
+    const resetNewChat =
+      nextChatId === null &&
+      draftChatId === null &&
+      nextNewChatVersion !== lastNewChatVersion;
+    lastNewChatVersion = nextNewChatVersion;
+    if (nextChatId !== draftChatId || resetNewChat) {
       // The first send creates the chat mid-submit: keep whatever is in the box rather than
       // loading the (empty) stored draft for the brand-new chat id.
-      const createdBySubmit = draftChatId === null && untrack(() => submitting);
+      const createdBySubmit = draftChatId === null && nextChatId !== null && untrack(() => submitting);
       draftChatId = nextChatId;
-      if (!createdBySubmit) draft = loadComposerDraft(nextChatId);
+      if (!createdBySubmit) {
+        draft = loadComposerDraft(nextChatId);
+        composerSelection = null;
+        slashCursorPos = draft.length;
+        slashDismissedKey = null;
+        atDismissedKey = null;
+      }
     }
     if (textareaEl) {
       requestAnimationFrame(() => autoResize());
@@ -340,7 +367,28 @@
 
   function syncSlashCursor() {
     if (!textareaEl) return;
-    slashCursorPos = textareaEl.selectionStart ?? draft.length;
+    const start = textareaEl.selectionStart ?? draft.length;
+    const end = textareaEl.selectionEnd ?? start;
+    slashCursorPos = start;
+    composerSelection = { start, end };
+  }
+
+  export function insertQuote(quotedText: string) {
+    const sel = composerSelection;
+    const applied = insertInlineQuote(draft, quotedText, sel?.start, sel?.end);
+    if (!applied.inserted) return;
+    draft = applied.text;
+    slashCursorPos = applied.cursorPos;
+    composerSelection = { start: applied.cursorPos, end: applied.cursorPos };
+    slashDismissedKey = null;
+    atDismissedKey = null;
+    saveComposerDraft(targetChatId, draft);
+    requestAnimationFrame(() => {
+      autoResize();
+      if (!textareaEl) return;
+      textareaEl.focus();
+      textareaEl.setSelectionRange(applied.cursorPos, applied.cursorPos);
+    });
   }
 
   function handleInput() {
@@ -356,6 +404,7 @@
     const applied = applySlashSkillSelection(draft, slashMatch, skill.name);
     draft = applied.text;
     slashCursorPos = applied.cursorPos;
+    composerSelection = { start: applied.cursorPos, end: applied.cursorPos };
     slashDismissedKey = null;
     saveComposerDraft(targetChatId, draft);
     requestAnimationFrame(() => {
@@ -373,18 +422,12 @@
     const applied = applyLinearMentionSelection(draft, atMatch, code);
     draft = applied.text;
     slashCursorPos = applied.cursorPos;
+    composerSelection = { start: applied.cursorPos, end: applied.cursorPos };
     atDismissedKey = null;
     saveComposerDraft(targetChatId, draft);
 
     const ctxItem = buildLinearContextItem(issue);
-    if (isPaneComposer) {
-      const exists = paneLocalContextItems.some(
-        (c) => c.id === ctxItem.id || (c.kind === ctxItem.kind && c.ref_id === ctxItem.ref_id)
-      );
-      if (!exists) paneLocalContextItems = [...paneLocalContextItems, ctxItem];
-    } else {
-      store.attachContextItem(ctxItem, { silent: true });
-    }
+    store.attachContextItem(ctxItem, { silent: true, chatId: targetChatId });
 
     requestAnimationFrame(() => {
       autoResize();
@@ -396,11 +439,7 @@
   }
 
   function removeContextItem(id: string) {
-    if (isPaneComposer) {
-      paneLocalContextItems = paneLocalContextItems.filter((c) => c.id !== id);
-    } else {
-      store.removeContextItem(id);
-    }
+    store.removeContextItem(id, targetChatId);
   }
 
   function nextAttachmentKey(): string {
@@ -408,53 +447,58 @@
     return `att-pending-${Date.now()}-${nextAttSeq}`;
   }
 
-  function finishPendingUpload(key: string, uploaded: Attachment) {
-    const exists = pendingItems.some((item) => item.key === key);
-    if (!exists) {
+  function finishPendingUpload(uploadChatId: string | null, key: string, uploaded: Attachment) {
+    if (!store.hasPendingAttachment(uploadChatId, key)) {
       void api.deleteAttachment(uploaded.filename).catch(() => {});
       return;
     }
-    pendingItems = pendingItems.map((item) =>
-      item.key === key
-        ? {
-            ...item,
-            name: uploaded.original_name || item.name,
-            isImage: uploaded.is_image,
-            uploading: false,
-            attachment: uploaded
-          }
-        : item
-    );
+    store.updatePendingAttachment(uploadChatId, key, (item) => ({
+      ...item,
+      name: uploaded.original_name || item.name,
+      isImage: uploaded.is_image,
+      uploading: false,
+      attachment: uploaded
+    }));
   }
 
-  function failPendingUpload(key: string, message: string) {
-    pendingItems = pendingItems.map((item) =>
-      item.key === key ? { ...item, uploading: false, error: message } : item
-    );
+  function failPendingUpload(uploadChatId: string | null, key: string, message: string) {
+    store.updatePendingAttachment(uploadChatId, key, (item) => ({
+      ...item,
+      uploading: false,
+      error: message
+    }));
     store.showToast(message, { variant: 'error' });
   }
 
-  async function runUpload(key: string, upload: () => Promise<Attachment>) {
+  async function runUpload(
+    uploadChatId: string | null,
+    key: string,
+    upload: () => Promise<Attachment>
+  ) {
     try {
-      finishPendingUpload(key, await upload());
+      finishPendingUpload(uploadChatId, key, await upload());
     } catch (e: any) {
-      failPendingUpload(key, e?.message || 'Upload failed');
+      failPendingUpload(uploadChatId, key, e?.message || 'Upload failed');
     }
   }
 
   function retryAttachment(key: string) {
-    const target = pendingItems.find((item) => item.key === key);
+    const uploadChatId = targetChatId;
+    const target = store.getPendingAttachments(uploadChatId).find((item) => item.key === key);
     if (!target?.upload || target.uploading) return;
     const upload = target.upload;
-    pendingItems = pendingItems.map((item) =>
-      item.key === key ? { ...item, uploading: true, error: undefined } : item
-    );
-    void runUpload(key, upload);
+    store.updatePendingAttachment(uploadChatId, key, (item) => ({
+      ...item,
+      uploading: true,
+      error: undefined
+    }));
+    void runUpload(uploadChatId, key, upload);
   }
 
   export async function addFiles(files: FileList | File[]) {
     const list = Array.from(files);
     if (list.length === 0) return;
+    const uploadChatId = targetChatId;
 
     const entries = list.map((file) => {
       const isImage = file.type.startsWith('image/');
@@ -474,13 +518,17 @@
       };
     });
 
-    pendingItems = [...pendingItems, ...entries.map((e) => e.item)];
+    store.addPendingAttachments(
+      uploadChatId,
+      entries.map((e) => e.item)
+    );
 
-    await Promise.all(entries.map(({ item }) => runUpload(item.key, item.upload)));
+    await Promise.all(entries.map(({ item }) => runUpload(uploadChatId, item.key, item.upload)));
   }
 
   async function handleAttachClick() {
     if (picking) return;
+    const uploadChatId = targetChatId;
 
     if (window.clankers?.pickFileRefs && window.clankers?.uploadPickedFile) {
       picking = true;
@@ -507,9 +555,12 @@
         } satisfies ComposerAttachment
       }));
 
-      pendingItems = [...pendingItems, ...entries.map((e) => e.item)];
+      store.addPendingAttachments(
+        uploadChatId,
+        entries.map((e) => e.item)
+      );
 
-      await Promise.all(entries.map(({ item }) => runUpload(item.key, item.upload)));
+      await Promise.all(entries.map(({ item }) => runUpload(uploadChatId, item.key, item.upload)));
       return;
     }
 
@@ -537,9 +588,12 @@
           upload: () => store.uploadAttachment({ name: f.name, mime: f.mime, base64: f.base64 })
         } satisfies ComposerAttachment
       }));
-      pendingItems = [...pendingItems, ...entries.map((e) => e.item)];
+      store.addPendingAttachments(
+        uploadChatId,
+        entries.map((e) => e.item)
+      );
 
-      await Promise.all(entries.map(({ item }) => runUpload(item.key, item.upload)));
+      await Promise.all(entries.map(({ item }) => runUpload(uploadChatId, item.key, item.upload)));
       return;
     }
 
@@ -573,9 +627,7 @@
   }
 
   function removeAttachment(key: string) {
-    const target = pendingItems.find((item) => item.key === key);
-    if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl);
-    pendingItems = pendingItems.filter((item) => item.key !== key);
+    store.removePendingAttachment(targetChatId, key);
   }
 
   function editQueuedMessage(item: QueuedMessage) {
@@ -593,10 +645,10 @@
         uploading: false,
         attachment: att
       }));
-      pendingItems = [...pendingItems, ...restored];
+      store.addPendingAttachments(targetChatId, restored);
     }
     if (removed.contextItems.length > 0) {
-      store.restoreContextItems(removed.contextItems);
+      store.restoreContextItems(removed.contextItems, targetChatId);
     }
     requestAnimationFrame(() => {
       autoResize();
@@ -604,11 +656,7 @@
     });
   }
 
-  function sendForTarget(
-    text: string,
-    atts: Attachment[],
-    localContext?: AttachedContextItem[]
-  ): Promise<unknown> {
+  function sendForTarget(text: string, atts: Attachment[]): Promise<unknown> {
     if (!isPaneComposer) return store.sendMessage(text, atts);
     // Split-view pane: must never fall back to sendMessage, which targets the active chat.
     const sendToChat = (store as any).sendMessageToChat as
@@ -623,7 +671,7 @@
       store.showToast('Sending from this pane is not available yet', { variant: 'error' });
       return Promise.resolve(null);
     }
-    return sendToChat.call(store, chatId, text, atts, localContext);
+    return sendToChat.call(store, chatId, text, atts);
   }
 
   async function submit() {
@@ -632,16 +680,12 @@
     const text = draft;
     const itemsSnapshot = [...pendingItems];
     const atts = [...readyAttachments];
-    const localCtxSnapshot = isPaneComposer ? [...paneLocalContextItems] : undefined;
     submitting = true;
     try {
-      const started = await sendForTarget(text, atts, localCtxSnapshot);
+      const started = await sendForTarget(text, atts);
       if (started) {
         onSent?.();
         const sentKeys = new Set(itemsSnapshot.map((item) => item.key));
-        for (const item of itemsSnapshot) {
-          if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
-        }
         clearComposerDraft(submitChatId);
         draftChatId = targetChatId;
         // Slow createChat: keep anything typed after the snapshot instead of wiping it.
@@ -649,14 +693,11 @@
           draft === text ? '' : draft.startsWith(text) ? draft.slice(text.length).trimStart() : draft;
         draft = remaining;
         if (remaining) saveComposerDraft(targetChatId, remaining);
+        composerSelection = null;
         slashCursorPos = 0;
         slashDismissedKey = null;
         atDismissedKey = null;
-        pendingItems = pendingItems.filter((item) => !sentKeys.has(item.key));
-        if (localCtxSnapshot && localCtxSnapshot.length > 0) {
-          const sentCtxIds = new Set(localCtxSnapshot.map((c) => c.id));
-          paneLocalContextItems = paneLocalContextItems.filter((c) => !sentCtxIds.has(c.id));
-        }
+        store.clearPendingAttachments(submitChatId, sentKeys);
         requestAnimationFrame(() => autoResize());
       }
     } finally {
@@ -679,6 +720,7 @@
     draft = before + insert + draft.slice(end);
     const cursor = start + insert.length;
     slashCursorPos = cursor;
+    composerSelection = { start: cursor, end: cursor };
     slashDismissedKey = null;
     saveComposerDraft(targetChatId, draft);
     requestAnimationFrame(() => {
@@ -699,6 +741,7 @@
     draft = before + insert + draft.slice(end);
     const cursor = start + insert.length;
     slashCursorPos = cursor;
+    composerSelection = { start: cursor, end: cursor };
     atDismissedKey = null;
     saveComposerDraft(targetChatId, draft);
     requestAnimationFrame(() => {
@@ -854,6 +897,7 @@
   class:has-skill={hasUsedSkills}
 >
   <ContextAttachmentStrip
+    chatId={targetChatId}
     contextItems={paneContextItems}
     attachments={pendingItems}
     onRemoveContextItem={removeContextItem}
@@ -902,7 +946,7 @@
         bind:this={highlightBackdropEl}
         class="composer-highlight-backdrop"
         aria-hidden="true"
-      >{#each draftSegments as seg}{#if seg.skill}<mark class="composer-skill-mark">{seg.text}</mark>{:else if seg.linear}<mark class="composer-linear-mark">{seg.text}</mark>{:else}{seg.text}{/if}{/each}{'​'}</div>
+      >{#each draftSegments as seg}{#if seg.skill}<mark class="composer-skill-mark">{seg.text}</mark>{:else if seg.linear}<mark class="composer-linear-mark">{seg.text}</mark>{:else if seg.quote}<mark class="composer-quote-mark">{seg.text}</mark>{:else}{seg.text}{/if}{/each}{'​'}</div>
     {/if}
 
     <textarea
@@ -928,10 +972,15 @@
       onclick={() => {
         syncSlashCursor();
       }}
+      onselect={() => {
+        syncSlashCursor();
+      }}
       onkeyup={(e) => {
         if (
           e.key === 'ArrowLeft' ||
           e.key === 'ArrowRight' ||
+          e.key === 'ArrowUp' ||
+          e.key === 'ArrowDown' ||
           e.key === 'Home' ||
           e.key === 'End'
         ) {
@@ -1160,6 +1209,12 @@
   .composer-linear-mark {
     background: transparent;
     color: var(--accent-text);
+  }
+
+  .composer-quote-mark {
+    background: var(--bg-surface-hover);
+    color: var(--text-secondary);
+    border-radius: 3px;
   }
 
   .composer-input {

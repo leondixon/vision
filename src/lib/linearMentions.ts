@@ -288,12 +288,14 @@ export interface RichComposerSegment {
   text: string;
   skill?: SkillInfo;
   linear?: LinearIssuePreviewData;
+  quote?: string;
 }
 
 /**
- * Tokenize message text into plain text, matched `/skill` tokens, and matched
- * `@CODE` Linear issue mentions so both the composer backdrop and sent message
- * bubbles can highlight skills and Linear mentions together without conflict.
+ * Tokenize message text into plain text, inline `“...”` quotes, matched
+ * `/skill` tokens, and matched `@CODE` Linear issue mentions so both the
+ * composer backdrop and sent message bubbles can highlight them together
+ * without conflict.
  */
 export function tokenizeComposerRichText(
   text: string,
@@ -301,7 +303,6 @@ export function tokenizeComposerRichText(
   linearPreviews: Map<string, LinearIssuePreviewData>
 ): RichComposerSegment[] {
   if (!text) return [];
-  if (skills.length === 0 && linearPreviews.size === 0) return [{ text }];
 
   const skillMap = new Map<string, SkillInfo>();
   for (const skill of skills) {
@@ -315,68 +316,90 @@ export function tokenizeComposerRichText(
     if (!normalizedLinear.has(lower)) normalizedLinear.set(lower, preview);
   }
 
-  const segments: RichComposerSegment[] = [];
-  const tokenRe = /(^|\s)((?:\/[^\s/]+)|(?:@[^\s@]+))/g;
-  let lastIndex = 0;
-  let m: RegExpExecArray | null;
-
-  while ((m = tokenRe.exec(text)) !== null) {
-    const prefix = m[1];
-    const rawToken = m[2];
-    const tokenStart = m.index + prefix.length;
-    const rawEnd = tokenStart + rawToken.length;
-
-    if (rawToken.startsWith('/')) {
-      if (text[rawEnd] === '/' || skillMap.size === 0) continue;
-      const rawName = rawToken.slice(1);
-      let matchedSkill = skillMap.get(rawName.toLowerCase());
-      let matchedToken = rawToken;
-
-      if (!matchedSkill) {
-        const trimmedName = rawName.replace(/[.,!?;:)\]]+$/, '');
-        if (trimmedName && trimmedName !== rawName) {
-          const candidate = skillMap.get(trimmedName.toLowerCase());
-          if (candidate) {
-            matchedSkill = candidate;
-            matchedToken = `/${trimmedName}`;
-          }
-        }
-      }
-      if (!matchedSkill) continue;
-
-      if (tokenStart > lastIndex) {
-        segments.push({ text: text.slice(lastIndex, tokenStart) });
-      }
-      segments.push({ text: matchedToken, skill: matchedSkill });
-      lastIndex = tokenStart + matchedToken.length;
-    } else if (rawToken.startsWith('@')) {
-      if (normalizedLinear.size === 0) continue;
-      const rawCode = rawToken.slice(1);
-      let matchedLinear = normalizedLinear.get(rawCode.toLowerCase());
-      let matchedToken = rawToken;
-
-      if (!matchedLinear) {
-        const trimmedCode = rawCode.replace(/[.,!?;:)\]]+$/, '');
-        if (trimmedCode && trimmedCode !== rawCode) {
-          const candidate = normalizedLinear.get(trimmedCode.toLowerCase());
-          if (candidate) {
-            matchedLinear = candidate;
-            matchedToken = `@${trimmedCode}`;
-          }
-        }
-      }
-      if (!matchedLinear) continue;
-
-      if (tokenStart > lastIndex) {
-        segments.push({ text: text.slice(lastIndex, tokenStart) });
-      }
-      segments.push({ text: matchedToken, linear: matchedLinear });
-      lastIndex = tokenStart + matchedToken.length;
+  const pushPlainAndTokens = (slice: string, out: RichComposerSegment[]) => {
+    if (!slice) return;
+    if (skillMap.size === 0 && normalizedLinear.size === 0) {
+      out.push({ text: slice });
+      return;
     }
-  }
 
-  if (lastIndex < text.length) {
-    segments.push({ text: text.slice(lastIndex) });
+    const tokenRe = /(^|\s)((?:\/[^\s/]+)|(?:@[^\s@]+))/g;
+    let lastIndex = 0;
+    let m: RegExpExecArray | null;
+
+    while ((m = tokenRe.exec(slice)) !== null) {
+      const prefix = m[1];
+      const rawToken = m[2];
+      const tokenStart = m.index + prefix.length;
+      const rawEnd = tokenStart + rawToken.length;
+
+      if (rawToken.startsWith('/')) {
+        if (slice[rawEnd] === '/' || skillMap.size === 0) continue;
+        const rawName = rawToken.slice(1);
+        let matchedSkill = skillMap.get(rawName.toLowerCase());
+        let matchedToken = rawToken;
+
+        if (!matchedSkill) {
+          const trimmedName = rawName.replace(/[.,!?;:)\]]+$/, '');
+          if (trimmedName && trimmedName !== rawName) {
+            const candidate = skillMap.get(trimmedName.toLowerCase());
+            if (candidate) {
+              matchedSkill = candidate;
+              matchedToken = `/${trimmedName}`;
+            }
+          }
+        }
+        if (!matchedSkill) continue;
+
+        if (tokenStart > lastIndex) {
+          out.push({ text: slice.slice(lastIndex, tokenStart) });
+        }
+        out.push({ text: matchedToken, skill: matchedSkill });
+        lastIndex = tokenStart + matchedToken.length;
+      } else if (rawToken.startsWith('@')) {
+        if (normalizedLinear.size === 0) continue;
+        const rawCode = rawToken.slice(1);
+        let matchedLinear = normalizedLinear.get(rawCode.toLowerCase());
+        let matchedToken = rawToken;
+
+        if (!matchedLinear) {
+          const trimmedCode = rawCode.replace(/[.,!?;:)\]]+$/, '');
+          if (trimmedCode && trimmedCode !== rawCode) {
+            const candidate = normalizedLinear.get(trimmedCode.toLowerCase());
+            if (candidate) {
+              matchedLinear = candidate;
+              matchedToken = `@${trimmedCode}`;
+            }
+          }
+        }
+        if (!matchedLinear) continue;
+
+        if (tokenStart > lastIndex) {
+          out.push({ text: slice.slice(lastIndex, tokenStart) });
+        }
+        out.push({ text: matchedToken, linear: matchedLinear });
+        lastIndex = tokenStart + matchedToken.length;
+      }
+    }
+
+    if (lastIndex < slice.length) {
+      out.push({ text: slice.slice(lastIndex) });
+    }
+  };
+
+  const segments: RichComposerSegment[] = [];
+  const quoteRe = /“([^”\n]+)”/g;
+  let cursor = 0;
+  let qm: RegExpExecArray | null;
+  while ((qm = quoteRe.exec(text)) !== null) {
+    if (qm.index > cursor) {
+      pushPlainAndTokens(text.slice(cursor, qm.index), segments);
+    }
+    segments.push({ text: qm[0], quote: qm[1] });
+    cursor = qm.index + qm[0].length;
+  }
+  if (cursor < text.length) {
+    pushPlainAndTokens(text.slice(cursor), segments);
   }
 
   return segments.length > 0 ? segments : [{ text }];

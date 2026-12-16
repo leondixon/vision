@@ -212,4 +212,31 @@ describe('tokenizeComposerRichText', () => {
       { text: '.' }
     ]);
   });
+
+  test('tokenizes inline curly quotes without misparsing skills or mentions inside them', () => {
+    const previews = new Map([['ENG-101', issueToPreviewData(SAMPLE_ISSUES[0])]]);
+    const segments = tokenizeComposerRichText(
+      '“Run /plan on @ENG-101…” agree, check @ENG-101\n“Second quote” /plan it',
+      SAMPLE_SKILLS,
+      previews
+    );
+    expect(segments).toEqual([
+      { text: '“Run /plan on @ENG-101…”', quote: 'Run /plan on @ENG-101…' },
+      { text: ' agree, check ' },
+      { text: '@ENG-101', linear: previews.get('ENG-101') },
+      { text: '\n' },
+      { text: '“Second quote”', quote: 'Second quote' },
+      { text: ' ' },
+      { text: '/plan', skill: SAMPLE_SKILLS[0] },
+      { text: ' it' }
+    ]);
+  });
+
+  test('tokenizes inline curly quotes even when no skills or Linear previews are loaded', () => {
+    const segments = tokenizeComposerRichText('“Truncated passage…” Correct', [], new Map());
+    expect(segments).toEqual([
+      { text: '“Truncated passage…”', quote: 'Truncated passage…' },
+      { text: ' Correct' }
+    ]);
+  });
 });

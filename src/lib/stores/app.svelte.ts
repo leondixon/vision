@@ -99,8 +99,21 @@ import {
   type WorkspaceView
 } from '../uiState';
 import {
+  addChatAttachments,
+  attachChatContextItem,
+  clearChatContextItems,
+  getChatAttachments,
+  getChatContextItems,
+  removeChatAttachments,
+  removeChatContextItem,
+  removeChatContextItemsByIds,
+  restoreChatContextItems,
+  updateChatAttachment,
+  upsertChatContextItem,
+  type ComposerAttachment
+} from '../composerAttachments';
+import {
   buildQuestionSideChatQuote,
-  buildQuoteContextItem,
   buildSideChatOutcomeContextItem,
   buildSideChatSeedContextItem,
   buildSideChatTitle,
@@ -287,7 +300,9 @@ class AppStore {
 
   pendingPermissions = $state<PermissionRequestEvent[]>([]);
   pendingApprovals = $state<ApprovalRequestRecord[]>([]);
-  pendingContextItems = $state<AttachedContextItem[]>([]);
+  /** Pending context items and file attachments are scoped per chat key (`chatId ?? NEW_CHAT_DRAFT_KEY`). */
+  pendingContextItemsByChat = $state<Record<string, AttachedContextItem[]>>({});
+  pendingAttachmentsByChat = $state<Record<string, ComposerAttachment[]>>({});
   activeGitDiff = $state<GitDiffResponse | null>(null);
   loadingGitDiff = $state(false);
 
@@ -1427,6 +1442,7 @@ class AppStore {
     }
     this.activeChatId = null;
     this.diffTurnFilter = null;
+    this.resetNewChatComposerState();
     this.resetNewChatDrawerState();
     this.syncSideChatForActiveChat();
     void swarmStore.syncForChat(this.activeChatId);
@@ -1860,6 +1876,7 @@ class AppStore {
         }
         this.saveCurrentDrawerState();
         this.activeChatId = null;
+        this.resetNewChatComposerState();
         this.resetNewChatDrawerState();
         void swarmStore.syncForChat(this.activeChatId);
         this.persistUiState();
@@ -1907,6 +1924,8 @@ class AppStore {
       await api.deleteChat(chatId);
       clearComposerDraft(chatId);
       clearChatDrawerState(chatId);
+      this.clearContextItems(chatId);
+      this.clearPendingAttachments(chatId);
       this.clearSendFailure(chatId);
       if (this.splitChatId === chatId) this.closeSplitView();
       swarmStore.clearChatViewState(chatId);
@@ -1932,6 +1951,7 @@ class AppStore {
           this.applyPendingDefaults(inherited);
         }
         this.activeChatId = null;
+        this.resetNewChatComposerState();
         this.resetNewChatDrawerState();
         void swarmStore.syncForChat(this.activeChatId);
         this.persistUiState();
@@ -1986,48 +2006,112 @@ class AppStore {
     }
   }
 
-  // Context items attached to the next prompt
-  attachContextItem(item: AttachedContextItem, opts?: { silent?: boolean }) {
-    const existingIdx = this.pendingContextItems.findIndex(
-      (c) => c.id === item.id || (c.kind === item.kind && c.ref_id === item.ref_id)
-    );
-    if (existingIdx >= 0) {
-      if (item.kind === 'diff') {
-        this.pendingContextItems = [
-          ...this.pendingContextItems.slice(0, existingIdx),
-          item,
-          ...this.pendingContextItems.slice(existingIdx + 1)
-        ];
-        if (!opts?.silent) this.showToast(`Updated ${item.title}`);
-        return;
-      }
+  private resetNewChatComposerState() {
+    clearComposerDraft(null);
+    this.clearContextItems(null);
+    this.clearPendingAttachments(null);
+  }
+
+  private revokeAttachmentPreviews(items: ComposerAttachment[]) {
+    if (typeof URL === 'undefined' || typeof URL.revokeObjectURL !== 'function') return;
+    for (const item of items) {
+      if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+    }
+  }
+
+  get pendingContextItems(): AttachedContextItem[] {
+    return getChatContextItems(this.pendingContextItemsByChat, this.activeChatId);
+  }
+
+  getPendingContextItems(chatId?: string | null): AttachedContextItem[] {
+    const target = chatId === undefined ? this.activeChatId : chatId;
+    return getChatContextItems(this.pendingContextItemsByChat, target);
+  }
+
+  // Context items attached to the next prompt for a specific chat (defaults to activeChatId)
+  attachContextItem(
+    item: AttachedContextItem,
+    opts?: { silent?: boolean; chatId?: string | null }
+  ) {
+    const target = opts && 'chatId' in opts ? opts.chatId : this.activeChatId;
+    const res = attachChatContextItem(this.pendingContextItemsByChat, target, item);
+    if (res.status === 'duplicate') {
       if (!opts?.silent) this.showToast(`"${item.title}" is already attached`);
       return;
     }
-    this.pendingContextItems = [...this.pendingContextItems, item];
-    if (!opts?.silent) this.showToast(`Attached ${item.title}`);
-  }
-
-  removeContextItem(id: string) {
-    this.pendingContextItems = this.pendingContextItems.filter((c) => c.id !== id);
-  }
-
-  clearContextItems() {
-    this.pendingContextItems = [];
-  }
-
-  restoreContextItems(items: AttachedContextItem[]) {
-    if (items.length === 0) return;
-    const merged = [...this.pendingContextItems];
-    for (const item of items) {
-      const exists = merged.some(
-        (c) => c.id === item.id || (c.kind === item.kind && c.ref_id === item.ref_id)
-      );
-      if (!exists) {
-        merged.push(item);
-      }
+    this.pendingContextItemsByChat = res.byChat;
+    if (!opts?.silent) {
+      this.showToast(res.status === 'updated' ? `Updated ${item.title}` : `Attached ${item.title}`);
     }
-    this.pendingContextItems = merged;
+  }
+
+  removeContextItem(id: string, chatId?: string | null) {
+    const target = chatId === undefined ? this.activeChatId : chatId;
+    this.pendingContextItemsByChat = removeChatContextItem(
+      this.pendingContextItemsByChat,
+      target,
+      id
+    );
+  }
+
+  clearContextItems(chatId?: string | null) {
+    const target = chatId === undefined ? this.activeChatId : chatId;
+    this.pendingContextItemsByChat = clearChatContextItems(this.pendingContextItemsByChat, target);
+  }
+
+  restoreContextItems(items: AttachedContextItem[], chatId?: string | null) {
+    if (items.length === 0) return;
+    const target = chatId === undefined ? this.activeChatId : chatId;
+    this.pendingContextItemsByChat = restoreChatContextItems(
+      this.pendingContextItemsByChat,
+      target,
+      items
+    );
+  }
+
+  getPendingAttachments(chatId?: string | null): ComposerAttachment[] {
+    const target = chatId === undefined ? this.activeChatId : chatId;
+    return getChatAttachments(this.pendingAttachmentsByChat, target);
+  }
+
+  hasPendingAttachment(chatId: string | null | undefined, key: string): boolean {
+    return getChatAttachments(this.pendingAttachmentsByChat, chatId).some(
+      (item) => item.key === key
+    );
+  }
+
+  addPendingAttachments(chatId: string | null | undefined, items: ComposerAttachment[]) {
+    this.pendingAttachmentsByChat = addChatAttachments(
+      this.pendingAttachmentsByChat,
+      chatId,
+      items
+    );
+  }
+
+  updatePendingAttachment(
+    chatId: string | null | undefined,
+    key: string,
+    updater: (item: ComposerAttachment) => ComposerAttachment
+  ) {
+    this.pendingAttachmentsByChat = updateChatAttachment(
+      this.pendingAttachmentsByChat,
+      chatId,
+      key,
+      updater
+    );
+  }
+
+  removePendingAttachment(chatId: string | null | undefined, key: string) {
+    const res = removeChatAttachments(this.pendingAttachmentsByChat, chatId, new Set([key]));
+    this.pendingAttachmentsByChat = res.byChat;
+    this.revokeAttachmentPreviews(res.removed);
+  }
+
+  clearPendingAttachments(chatId?: string | null, keys?: Set<string>) {
+    const target = chatId === undefined ? this.activeChatId : chatId;
+    const res = removeChatAttachments(this.pendingAttachmentsByChat, target, keys);
+    this.pendingAttachmentsByChat = res.byChat;
+    this.revokeAttachmentPreviews(res.removed);
   }
 
   private focusMainComposer() {
@@ -2046,13 +2130,16 @@ class AppStore {
     }
   }
 
-  quoteSelectionToComposer(quotedText: string, sourceMessageId?: string | null) {
+  quoteSelectionToComposer(quotedText: string, chatId?: string | null) {
     const trimmed = quotedText.trim();
     if (!trimmed) return;
-    const item = buildQuoteContextItem(trimmed, { sourceMessageId });
-    this.pendingContextItems = [...this.pendingContextItems, item];
-    this.showToast('Quoted in reply');
-    this.focusMainComposer();
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(
+        new CustomEvent('clankers:insert-quote', {
+          detail: { text: trimmed, chatId: chatId ?? this.activeChatId }
+        })
+      );
+    }
   }
 
   startSideChat(quotedText: string, sourceMessageId?: string | null) {
@@ -2221,14 +2308,19 @@ class AppStore {
     if (!trimmedOutcome) return;
     const effectiveQuote = (quotedText ?? this.activeSideChatQuotedText).trim();
     const effectiveSideChatId = sideChatId ?? this.activeSideChatId;
+    const targetChatId =
+      (effectiveSideChatId
+        ? this.chats.find((c) => c.id === effectiveSideChatId)?.parent_chat_id
+        : null) ?? this.activeChatId;
     const item = buildSideChatOutcomeContextItem(effectiveQuote, trimmedOutcome, {
       sideChatId: effectiveSideChatId
     });
     // Replace any existing outcome from the same side chat so re-inserting updates it cleanly
-    this.pendingContextItems = [
-      ...this.pendingContextItems.filter((c) => c.id !== item.id),
+    this.pendingContextItemsByChat = upsertChatContextItem(
+      this.pendingContextItemsByChat,
+      targetChatId,
       item
-    ];
+    );
     this.showToast(opts?.toastMessage ?? 'Added side chat outcome to chat');
     if (opts?.focusComposer !== false) {
       this.focusMainComposer();
@@ -2581,7 +2673,13 @@ class AppStore {
   private draftChatFromCard(card: TeamActionCard): boolean {
     this.newChat();
     this.applyChatPreset(card);
-    this.pendingContextItems = card.contextItem ? [card.contextItem] : [];
+    if (card.contextItem) {
+      this.pendingContextItemsByChat = upsertChatContextItem(
+        this.pendingContextItemsByChat,
+        null,
+        card.contextItem
+      );
+    }
     saveComposerDraft(null, card.suggestedPrompt);
     this.composerPrefill = { text: card.suggestedPrompt, version: ++this.composerPrefillSeq };
     this.pendingTeamCardLink = { cardId: card.id, title: card.title };
@@ -2609,19 +2707,25 @@ class AppStore {
     }
 
     const trimmed = content.trim();
-    const itemsToSend = contextItems ?? [...this.pendingContextItems];
+    const submitChatId = this.activeChatId;
+    const itemsToSend = contextItems ?? [...this.getPendingContextItems(submitChatId)];
     if (!trimmed && attachments.length === 0 && itemsToSend.length === 0) return null;
 
-    let chatId = this.activeChatId;
+    let chatId = submitChatId;
     if (!chatId && this.creatingChat) return null;
 
     const model = this.activeModel;
     const agentId = this.activeAgentId;
+    const sentContextIds = !contextItems ? new Set(itemsToSend.map((c) => c.id)) : null;
 
     if (chatId && this.isChatStreaming(chatId)) {
       this.enqueueMessage(chatId, { content, attachments, contextItems: itemsToSend, model, agentId });
-      if (!contextItems) {
-        this.pendingContextItems = [];
+      if (sentContextIds) {
+        this.pendingContextItemsByChat = removeChatContextItemsByIds(
+          this.pendingContextItemsByChat,
+          submitChatId,
+          sentContextIds
+        );
       }
       return chatId;
     }
@@ -2667,8 +2771,7 @@ class AppStore {
           chatId: NEW_CHAT_DRAFT_KEY,
           prompt: content,
           attachments: [...attachments],
-          // Undefined keeps the retry on the composer's still-pending context items.
-          contextItems: contextItems ? [...contextItems] : undefined,
+          contextItems: [...itemsToSend],
           model,
           agentId,
           kind: 'send',
@@ -2683,8 +2786,12 @@ class AppStore {
 
     this.persistLastChatDefaults();
 
-    if (!contextItems) {
-      this.pendingContextItems = [];
+    if (sentContextIds) {
+      this.pendingContextItemsByChat = removeChatContextItemsByIds(
+        this.pendingContextItemsByChat,
+        submitChatId,
+        sentContextIds
+      );
     }
 
     this.startMessageStream(chatId, {
@@ -3194,7 +3301,6 @@ class AppStore {
     this.activeDocUpdatedAt = null;
     this.docComments = [];
     this.docCommentsLoading = false;
-    this.pendingContextItems = this.pendingContextItems.filter((c) => c.kind !== 'doc_comments');
   }
 
   private async fetchDocLists(chatId: string): Promise<boolean> {
@@ -3399,8 +3505,9 @@ class AppStore {
   }
 
   async sendDocCommentsToChat(comments?: DocComment[], customPrompt?: string): Promise<boolean> {
+    const chatId = this.activeChatId;
     const file = this.activeDocFile;
-    if (!this.activeChatId || !file) return false;
+    if (!chatId || !file) return false;
     const targets = this.openCommentsForActiveDoc(comments);
     if (targets.length === 0) return false;
 
@@ -3408,10 +3515,17 @@ class AppStore {
     const prompt = customPrompt?.trim() || buildDocRefinementPrompt(file.display_path, targets);
     const sent = await this.sendMessage(prompt, [], [contextItem]);
     if (!sent) return false;
-    // This send supersedes any chip previously staged for the file.
-    this.pendingContextItems = this.pendingContextItems.filter(
-      (c) => !(c.kind === 'doc_comments' && c.ref_id === file.path)
+    // This send supersedes any chip previously staged for the file in this chat.
+    const existing = this.getPendingContextItems(chatId).filter(
+      (c) => c.kind === 'doc_comments' && c.ref_id === file.path
     );
+    if (existing.length > 0) {
+      this.pendingContextItemsByChat = removeChatContextItemsByIds(
+        this.pendingContextItemsByChat,
+        chatId,
+        new Set(existing.map((c) => c.id))
+      );
+    }
     return true;
   }
 
@@ -3424,12 +3538,12 @@ class AppStore {
 
     const contextItem = buildDocCommentsContextItem(file.path, file.display_path, targets);
     // Re-staging replaces the earlier chip so newly added comments are included.
-    this.pendingContextItems = [
-      ...this.pendingContextItems.filter(
-        (c) => c.id !== contextItem.id && !(c.kind === contextItem.kind && c.ref_id === contextItem.ref_id)
-      ),
-      contextItem
-    ];
+    this.pendingContextItemsByChat = upsertChatContextItem(
+      this.pendingContextItemsByChat,
+      chatId,
+      contextItem,
+      (c) => c.id === contextItem.id || (c.kind === contextItem.kind && c.ref_id === contextItem.ref_id)
+    );
 
     const prompt = buildDocRefinementPrompt(file.display_path, targets);
     const text = upsertDocRefinementPrompt(loadComposerDraft(chatId), file.display_path, prompt);
@@ -4270,13 +4384,28 @@ class AppStore {
     }
     const chat = this.chats.find((c) => c.id === chatId);
     if (!chat) return null;
-    const items = contextItems ?? [];
+    const items = contextItems ?? [...this.getPendingContextItems(chatId)];
     if (!content.trim() && attachments.length === 0 && items.length === 0) return null;
+    const sentContextIds = !contextItems ? new Set(items.map((c) => c.id)) : null;
     const model = chat.model || this.activeModel;
     const agentId = chat.agent_id || this.activeAgentId;
     if (this.isChatStreaming(chatId)) {
       this.enqueueMessage(chatId, { content, attachments, contextItems: items, model, agentId });
+      if (sentContextIds) {
+        this.pendingContextItemsByChat = removeChatContextItemsByIds(
+          this.pendingContextItemsByChat,
+          chatId,
+          sentContextIds
+        );
+      }
       return chatId;
+    }
+    if (sentContextIds) {
+      this.pendingContextItemsByChat = removeChatContextItemsByIds(
+        this.pendingContextItemsByChat,
+        chatId,
+        sentContextIds
+      );
     }
     this.startMessageStream(chatId, { content, model, agentId, attachments, contextItems: items });
     return chatId;

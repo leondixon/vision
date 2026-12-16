@@ -48,12 +48,85 @@ function nextQuoteSeq(): number {
   return quoteSeq;
 }
 
+export const INLINE_QUOTE_MAX_CHARS = 60;
+
 /** Collapse whitespace and truncate text cleanly for pill/card headers. */
 export function formatQuotePreview(text: string, maxLen = 72): string {
   const normalized = text.replace(/\s+/g, ' ').trim();
   if (!normalized) return '';
   if (normalized.length <= maxLen) return normalized;
   return `${normalized.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`;
+}
+
+/**
+ * Format highlighted text as a compact inline quote (`“...”`) truncated on a
+ * word boundary so the user can write replies directly next to it.
+ */
+export function formatInlineQuote(text: string, maxLen = INLINE_QUOTE_MAX_CHARS): string {
+  const normalized = text.replace(/[“”]/g, '"').replace(/\s+/g, ' ').trim();
+  if (!normalized) return '';
+  if (normalized.length <= maxLen) return `“${normalized}”`;
+
+  const budget = Math.max(1, maxLen - 1);
+  let cut = normalized.slice(0, budget);
+  const lastSpace = cut.lastIndexOf(' ');
+  if (lastSpace >= Math.floor(budget * 0.5)) {
+    cut = cut.slice(0, lastSpace);
+  }
+  cut = cut.replace(/[\s,;:\-—–(]+$/, '').trimEnd();
+  if (!cut) cut = normalized.slice(0, budget).trimEnd();
+  return `“${cut}…”`;
+}
+
+export interface InlineQuoteInsertion {
+  text: string;
+  cursorPos: number;
+  inserted: boolean;
+}
+
+/**
+ * Insert a formatted inline quote into a composer draft at the given selection
+ * (or end of draft when omitted), leaving the caret right after a trailing
+ * space so the user can immediately type next to the quote.
+ */
+export function insertInlineQuote(
+  draft: string,
+  quotedText: string,
+  selectionStart?: number | null,
+  selectionEnd?: number | null,
+  maxLen = INLINE_QUOTE_MAX_CHARS
+): InlineQuoteInsertion {
+  const fallbackPos = draft.length;
+  const rawStart = typeof selectionStart === 'number' ? selectionStart : fallbackPos;
+  const rawEnd = typeof selectionEnd === 'number' ? selectionEnd : rawStart;
+  const start = Math.max(0, Math.min(draft.length, Math.min(rawStart, rawEnd)));
+  const end = Math.max(0, Math.min(draft.length, Math.max(rawStart, rawEnd)));
+
+  const token = formatInlineQuote(quotedText, maxLen);
+  if (!token) {
+    return { text: draft, cursorPos: end, inserted: false };
+  }
+
+  const before = draft.slice(0, start);
+  const after = draft.slice(end);
+  const leading = before.length > 0 && !/[\s(]$/.test(before) ? ' ' : '';
+
+  if (after.length === 0 || !/^[ \t]/.test(after)) {
+    const trailing = ' ';
+    const insertedText = `${leading}${token}${trailing}`;
+    return {
+      text: `${before}${insertedText}${after}`,
+      cursorPos: before.length + insertedText.length,
+      inserted: true
+    };
+  }
+
+  const insertedText = `${leading}${token}`;
+  return {
+    text: `${before}${insertedText}${after}`,
+    cursorPos: before.length + insertedText.length + 1,
+    inserted: true
+  };
 }
 
 /** Build a short title for a side chat from the highlighted passage. */

@@ -7,7 +7,9 @@ import {
   buildSideChatTitle,
   computeSelectionPopoverPosition,
   extractDefaultOutcome,
-  formatQuotePreview
+  formatInlineQuote,
+  formatQuotePreview,
+  insertInlineQuote
 } from '../src/lib/sideChat';
 
 describe('sideChat helpers', () => {
@@ -145,5 +147,61 @@ describe('sideChat helpers', () => {
     );
     expect(item.snippet).toContain('refine an answer to a question');
     expect(item.snippet).toContain('Main chat: Feature Design');
+  });
+});
+
+describe('inline composer quoting', () => {
+  test('formatInlineQuote collapses whitespace, sanitizes curly quotes, and truncates on word boundaries', () => {
+    expect(formatInlineQuote('  Validate\n  single-user loop  ')).toBe('“Validate single-user loop”');
+    expect(formatInlineQuote('   ')).toBe('');
+    expect(formatInlineQuote('Uses “smart” quotes inside')).toBe('“Uses "smart" quotes inside”');
+
+    const longPassage =
+      'Option A (Recommended for writing on the same line) — Inline quoted text: inserts "<quoted text>" at the cursor';
+    const formatted = formatInlineQuote(longPassage, 60);
+    expect(formatted).toBe('“Option A (Recommended for writing on the same line)…”');
+    expect(formatted.length).toBeLessThanOrEqual(62); // maxLen + 2 wrapping quotes
+  });
+
+  test('insertInlineQuote places quote inline so user can write next to it across multiple lines', () => {
+    const first = insertInlineQuote('', 'Validate single-user loop first');
+    expect(first).toEqual({
+      text: '“Validate single-user loop first” ',
+      cursorPos: '“Validate single-user loop first” '.length,
+      inserted: true
+    });
+
+    // User types a comment next to quote 1, adds a newline, and inserts quote 2
+    const afterFirstReply = `${first.text}Yes, let's do this.\n`;
+    const second = insertInlineQuote(
+      afterFirstReply,
+      'Chat A attached context should not carry over into a New Chat',
+      afterFirstReply.length,
+      afterFirstReply.length
+    );
+    expect(second.inserted).toBe(true);
+    expect(second.text).toBe(
+      '“Validate single-user loop first” Yes, let\'s do this.\n“Chat A attached context should not carry over into a New…” '
+    );
+    expect(second.cursorPos).toBe(second.text.length);
+  });
+
+  test('insertInlineQuote handles mid-text spacing before spaces and newlines cleanly', () => {
+    // Inserting right after a word before a newline adds leading and trailing space on the same line
+    const beforeNewline = insertInlineQuote('Note\nSecond line', 'Key phrase', 4, 4);
+    expect(beforeNewline.text).toBe('Note “Key phrase” \nSecond line');
+    expect(beforeNewline.cursorPos).toBe('Note “Key phrase” '.length);
+
+    // Inserting before an existing space avoids doubling spaces and moves caret past that space
+    const beforeSpace = insertInlineQuote('See  later', 'Key phrase', 4, 4);
+    expect(beforeSpace.text).toBe('See “Key phrase” later');
+    expect(beforeSpace.cursorPos).toBe('See “Key phrase” '.length);
+
+    // Empty quote is a no-op
+    expect(insertInlineQuote('hello', '   ', 2, 2)).toEqual({
+      text: 'hello',
+      cursorPos: 2,
+      inserted: false
+    });
   });
 });
