@@ -145,6 +145,7 @@ import type {
   IntegrationCheck,
   IntegrationsModelsResponse,
   IntegrationsStatusResponse,
+  LinearIssue,
   MarkdownFileContent,
   PermissionOption,
   PermissionOptionTier,
@@ -352,6 +353,13 @@ class AppStore {
   skills = $state<SkillInfo[]>([]);
   skillsLoading = $state(false);
   private skillsFetchSeq = 0;
+
+  /** Cached Linear issues for `@` composer mentions */
+  linearIssues = $state<LinearIssue[]>([]);
+  linearIssuesLoading = $state(false);
+  linearIssuesError = $state<string | null>(null);
+  linearIssuesLoadedAt = $state(0);
+  private linearIssuesFetchSeq = 0;
 
   private static loadInitialEffort(): EffortLevel {
     try {
@@ -1957,7 +1965,7 @@ class AppStore {
   }
 
   // Context items attached to the next prompt
-  attachContextItem(item: AttachedContextItem) {
+  attachContextItem(item: AttachedContextItem, opts?: { silent?: boolean }) {
     const existingIdx = this.pendingContextItems.findIndex(
       (c) => c.id === item.id || (c.kind === item.kind && c.ref_id === item.ref_id)
     );
@@ -1968,14 +1976,14 @@ class AppStore {
           item,
           ...this.pendingContextItems.slice(existingIdx + 1)
         ];
-        this.showToast(`Updated ${item.title}`);
+        if (!opts?.silent) this.showToast(`Updated ${item.title}`);
         return;
       }
-      this.showToast(`"${item.title}" is already attached`);
+      if (!opts?.silent) this.showToast(`"${item.title}" is already attached`);
       return;
     }
     this.pendingContextItems = [...this.pendingContextItems, item];
-    this.showToast(`Attached ${item.title}`);
+    if (!opts?.silent) this.showToast(`Attached ${item.title}`);
   }
 
   removeContextItem(id: string) {
@@ -3690,6 +3698,13 @@ class AppStore {
         patch.slack_bot_token !== undefined
       ) {
         this.externalConfigVersion += 1;
+        if (patch.linear_api_key !== undefined) {
+          this.linearIssuesLoadedAt = 0;
+          this.linearIssuesError = null;
+          if (!patch.linear_api_key.trim()) {
+            this.linearIssues = [];
+          }
+        }
         await this.refreshExternalStatus();
       }
     } catch (e: any) {
@@ -3710,6 +3725,41 @@ class AppStore {
       this.externalStatus = await api.getExternalStatus();
     } catch {
       // ignore background error
+    }
+  }
+
+  async refreshLinearIssues(opts?: { force?: boolean }) {
+    const force = Boolean(opts?.force);
+    const STALE_MS = 60_000;
+    if (
+      !force &&
+      this.linearIssuesLoadedAt > 0 &&
+      !this.linearIssuesError &&
+      Date.now() - this.linearIssuesLoadedAt < STALE_MS
+    ) {
+      return;
+    }
+    if (this.externalStatus && !this.externalStatus.linear.configured) {
+      this.linearIssues = [];
+      this.linearIssuesError = null;
+      this.linearIssuesLoading = false;
+      return;
+    }
+    const seq = ++this.linearIssuesFetchSeq;
+    this.linearIssuesLoading = true;
+    this.linearIssuesError = null;
+    try {
+      const res = await api.listLinearIssues();
+      if (seq !== this.linearIssuesFetchSeq) return;
+      this.linearIssues = res.issues ?? [];
+      this.linearIssuesLoadedAt = Date.now();
+    } catch (e: any) {
+      if (seq !== this.linearIssuesFetchSeq) return;
+      this.linearIssuesError = e?.message || 'Failed to load Linear issues';
+    } finally {
+      if (seq === this.linearIssuesFetchSeq) {
+        this.linearIssuesLoading = false;
+      }
     }
   }
 

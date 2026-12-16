@@ -1,6 +1,13 @@
 import { api } from '../../api';
+import {
+  buildLinearContextItem,
+  issueCode,
+  issueStateText
+} from '../../linearMentions';
 import { store } from '../../stores/app.svelte';
 import type { LinearIssue, SlackChannel, SlackMessage } from '../../types';
+
+export { issueCode, issueStateText };
 
 export interface LinearTabSnapshot {
   query: string;
@@ -12,23 +19,6 @@ export interface SlackTabSnapshot {
   selectedChannel: string;
   selectedThreadTs: string | null;
   threadMessages: SlackMessage[];
-}
-
-export function issueCode(issue: LinearIssue): string {
-  return issue.identifier || issue.id;
-}
-
-export function issueStateText(issue: LinearIssue): string {
-  if (typeof issue.status === 'string' && issue.status) return issue.status;
-  if (typeof issue.state === 'string' && issue.state) return issue.state;
-  if (issue.state && typeof issue.state === 'object' && issue.state.name) return issue.state.name;
-  return '';
-}
-
-function issueAssigneeText(issue: LinearIssue): string {
-  if (!issue.assignee) return '';
-  if (typeof issue.assignee === 'string') return issue.assignee;
-  return issue.assignee.name || '';
 }
 
 export function slackAuthor(msg: SlackMessage): string {
@@ -118,33 +108,7 @@ export class LinearTabState {
   }
 
   attach(issue: LinearIssue) {
-    const code = issueCode(issue);
-    const state = issueStateText(issue);
-    const commentsSnippet = (issue.comments ?? [])
-      .slice(-3)
-      .map((c) => `${c.author || c.user || 'User'}: ${c.body}`)
-      .join('\n');
-    const snippetParts = [
-      `${code}: ${issue.title}`,
-      state ? `Status: ${state}` : '',
-      issue.description ? issue.description : '',
-      commentsSnippet ? `Recent comments:\n${commentsSnippet}` : ''
-    ].filter(Boolean);
-
-    store.attachContextItem({
-      id: `linear:${code}`,
-      kind: 'linear',
-      ref_id: code,
-      title: `${code} ${issue.title}`,
-      subtitle: state || 'Linear issue',
-      url: issue.url ?? null,
-      snippet: snippetParts.join('\n\n'),
-      metadata: {
-        status: state,
-        priority: issue.priority_label ?? issue.priority,
-        assignee: issueAssigneeText(issue)
-      }
-    });
+    store.attachContextItem(buildLinearContextItem(issue));
   }
 }
 

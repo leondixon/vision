@@ -1,18 +1,44 @@
 <script lang="ts">
-  import { Check } from 'lucide-svelte';
+  import { Check, Ticket } from 'lucide-svelte';
+  import {
+    extractLinearPreviewFromContextItem,
+    issueCode,
+    issueToPreviewData,
+    tokenizeComposerRichText,
+    type LinearIssuePreviewData
+  } from '../../linearMentions';
   import { parseFormattedQuestionAnswers } from '../../questionOptions';
-  import { tokenizeSlashSkills } from '../../slashSkills';
+  import LinearIssueHoverPreview from '../LinearIssueHoverPreview.svelte';
   import RobotAvatar from '../RobotAvatar.svelte';
   import { store } from '../../stores/app.svelte';
+  import type { AttachedContextItem } from '../../types';
 
   interface Props {
     content: string;
+    contextItems?: AttachedContextItem[];
   }
 
-  let { content }: Props = $props();
+  let { content, contextItems = [] }: Props = $props();
 
   const parsedQaAnswers = $derived(parseFormattedQuestionAnswers(content));
-  const segments = $derived(parsedQaAnswers ? [] : tokenizeSlashSkills(content, store.skills));
+  const linearPreviews = $derived.by(() => {
+    const map = new Map<string, LinearIssuePreviewData>();
+    for (const item of contextItems) {
+      if (item.kind !== 'linear') continue;
+      const preview = extractLinearPreviewFromContextItem(item);
+      if (preview.code) map.set(preview.code, preview);
+    }
+    for (const issue of store.linearIssues) {
+      const code = issueCode(issue);
+      if (code && !map.has(code)) {
+        map.set(code, issueToPreviewData(issue));
+      }
+    }
+    return map;
+  });
+  const segments = $derived(
+    parsedQaAnswers ? [] : tokenizeComposerRichText(content, store.skills, linearPreviews)
+  );
 </script>
 
 {#if parsedQaAnswers}
@@ -44,7 +70,17 @@
       ><RobotAvatar avatar="roger" accent="#e5a928" size={16} rounded="rounded" /><span>{seg.text}</span></span>{:else if seg.skill}<span
         class="skill-token"
         title={seg.skill.description || `Skill: /${seg.skill.name}`}
-      >{seg.text}</span>{:else}{seg.text}{/if}{/each}</div>
+      >{seg.text}</span>{:else if seg.linear}{@const linear = seg.linear}<LinearIssueHoverPreview preview={linear}>{#snippet trigger(props)}<button
+          type="button"
+          class="linear-mention-token"
+          aria-label={`Preview Linear issue ${linear.code}: ${linear.title}`}
+          aria-expanded={props.open}
+          onmouseenter={props.onmouseenter}
+          onmouseleave={props.onmouseleave}
+          onfocus={props.onfocus}
+          onblur={props.onblur}
+          onclick={props.onclick}
+        ><Ticket size={11} aria-hidden="true" /><span>{seg.text}</span></button>{/snippet}</LinearIssueHoverPreview>{:else}{seg.text}{/if}{/each}</div>
 {/if}
 
 <style>
@@ -143,6 +179,34 @@
   .skill-token {
     color: var(--skill-blue);
     font-weight: 500;
+  }
+
+  .linear-mention-token {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    padding: 0 6px;
+    margin: 0 1px;
+    border-radius: 6px;
+    border: 1px solid var(--accent-border);
+    background: var(--accent-soft);
+    color: var(--accent-text);
+    font-family: var(--font-mono);
+    font-size: 12.5px;
+    font-weight: 600;
+    line-height: 1.45;
+    vertical-align: baseline;
+    cursor: pointer;
+    transition: filter var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
+  }
+
+  .linear-mention-token:hover {
+    filter: brightness(1.1);
+  }
+
+  .linear-mention-token:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 1px;
   }
 
   .clank-skill-pill {

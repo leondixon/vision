@@ -13,8 +13,10 @@
     Ticket,
     X
   } from 'lucide-svelte';
+  import LinearIssueHoverPreview from '../LinearIssueHoverPreview.svelte';
   import { Spinner } from '../ui';
   import { resolveAttachmentUrl } from '../../api';
+  import { extractLinearPreviewFromContextItem } from '../../linearMentions';
   import { store } from '../../stores/app.svelte';
   import type { AttachedContextItem } from '../../types';
   import type { ComposerAttachment } from './types';
@@ -22,11 +24,23 @@
   interface Props {
     contextItems: AttachedContextItem[];
     attachments: ComposerAttachment[];
+    onRemoveContextItem?: (id: string) => void;
     onRetryAttachment: (key: string) => void;
     onRemoveAttachment: (key: string) => void;
   }
 
-  let { contextItems, attachments, onRetryAttachment, onRemoveAttachment }: Props = $props();
+  let {
+    contextItems,
+    attachments,
+    onRemoveContextItem,
+    onRetryAttachment,
+    onRemoveAttachment
+  }: Props = $props();
+
+  function handleRemoveContextItem(id: string) {
+    if (onRemoveContextItem) onRemoveContextItem(id);
+    else store.removeContextItem(id);
+  }
 
   let flashIds = $state<Record<string, boolean>>({});
   let knownIds: Set<string> | null = null;
@@ -64,7 +78,7 @@
         class="ctx-card"
         class:ctx-wide={item.kind === 'quote' || item.kind === 'side_chat' || item.kind === 'doc_comments'}
         class:ctx-flash={flashIds[item.id]}
-        title={item.snippet}
+        title={item.kind === 'linear' ? undefined : item.snippet}
       >
         <span class="ctx-icon" aria-hidden="true">
           {#if item.kind === 'linear'}
@@ -83,7 +97,28 @@
             <FileText size={12} />
           {/if}
         </span>
-        {#if item.kind === 'doc_comments' && item.ref_id}
+        {#if item.kind === 'linear'}
+          <LinearIssueHoverPreview preview={extractLinearPreviewFromContextItem(item)}>
+            {#snippet trigger(props)}
+              <button
+                type="button"
+                class="ctx-info ctx-open"
+                aria-label={`Preview Linear issue ${item.title}`}
+                aria-expanded={props.open}
+                onmouseenter={props.onmouseenter}
+                onmouseleave={props.onmouseleave}
+                onfocus={props.onfocus}
+                onblur={props.onblur}
+                onclick={props.onclick}
+              >
+                <span class="ctx-title">{item.title}</span>
+                {#if item.subtitle}
+                  <span class="ctx-sub">{item.subtitle}</span>
+                {/if}
+              </button>
+            {/snippet}
+          </LinearIssueHoverPreview>
+        {:else if item.kind === 'doc_comments' && item.ref_id}
           <button
             type="button"
             class="ctx-info ctx-open"
@@ -107,7 +142,7 @@
         <button
           type="button"
           class="chip-remove"
-          onclick={() => store.removeContextItem(item.id)}
+          onclick={() => handleRemoveContextItem(item.id)}
           aria-label={`Remove context ${item.title}`}
         >
           <X size={12} />

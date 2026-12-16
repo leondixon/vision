@@ -24,6 +24,7 @@
     attachKeyShortcuts: string;
     onAddFiles: () => void;
     onInsertSlash: () => void;
+    onInsertAt: () => void;
     onStartSideChat: () => void;
   }
 
@@ -35,6 +36,7 @@
     attachKeyShortcuts,
     onAddFiles,
     onInsertSlash,
+    onInsertAt,
     onStartSideChat
   }: Props = $props();
 
@@ -142,6 +144,11 @@
     onInsertSlash();
   }
 
+  function insertAt() {
+    closeMenu();
+    onInsertAt();
+  }
+
   function pickPermission(modeId: string) {
     void store.setPermissionMode(modeId, store.activeAgentId);
     closeMenu(true);
@@ -200,9 +207,14 @@
     <span class="plus-item-label">Add files or photos</span>
     <Kbd size="xs" aria-hidden="true">{attachShortcutLabel}</Kbd>
   </button>
+  <button type="button" class="plus-item" role="menuitem" tabindex="-1" onclick={insertAt}>
+    <Ticket size={15} class="plus-item-ico" aria-hidden="true" />
+    <span class="plus-item-label">Mention Linear issue</span>
+    <Kbd size="xs" aria-hidden="true">@</Kbd>
+  </button>
   <button type="button" class="plus-item" role="menuitem" tabindex="-1" onclick={() => openDrawer('linear')}>
     <Ticket size={15} class="plus-item-ico" aria-hidden="true" />
-    <span class="plus-item-label">Attach Linear issue</span>
+    <span class="plus-item-label">Browse Linear issues</span>
   </button>
   <button type="button" class="plus-item" role="menuitem" tabindex="-1" onclick={() => openDrawer('slack')}>
     <Hash size={15} class="plus-item-ico" aria-hidden="true" />

@@ -6,22 +6,33 @@
   import ModelPickerMenu from './ModelPickerMenu.svelte';
   import ComposerPlusMenu from './composer/ComposerPlusMenu.svelte';
   import ContextAttachmentStrip from './composer/ContextAttachmentStrip.svelte';
+  import LinearMentionMenu from './composer/LinearMentionMenu.svelte';
   import QueuedMessagesTray from './composer/QueuedMessagesTray.svelte';
   import RepoPickerMenu from './composer/RepoPickerMenu.svelte';
   import SlashCommandMenu from './composer/SlashCommandMenu.svelte';
   import type { ComposerAttachment } from './composer/types';
   import { IconButton, Spinner } from './ui';
   import { api } from '../api';
+  import {
+    applyLinearMentionSelection,
+    buildLinearContextItem,
+    extractLinearPreviewFromContextItem,
+    filterLinearIssues,
+    issueCode,
+    issueToPreviewData,
+    matchAtTrigger,
+    tokenizeComposerRichText,
+    type LinearIssuePreviewData
+  } from '../linearMentions';
   import type { QueuedMessage } from '../messageQueue';
   import {
     applySlashSkillSelection,
     filterSlashSkills,
-    matchSlashTrigger,
-    tokenizeSlashSkills
+    matchSlashTrigger
   } from '../slashSkills';
   import { store } from '../stores/app.svelte';
   import { clearComposerDraft, loadComposerDraft, saveComposerDraft } from '../uiState';
-  import type { Attachment, SkillInfo } from '../types';
+  import type { AttachedContextItem, Attachment, LinearIssue, SkillInfo } from '../types';
 
   interface Props {
     placeholder?: string;
@@ -40,6 +51,7 @@
   let draftChatId = $state<string | null>(untrack(() => chatId ?? store.activeChatId));
   let draft = $state(loadComposerDraft(untrack(() => chatId ?? store.activeChatId)));
   let pendingItems = $state<ComposerAttachment[]>([]);
+  let paneLocalContextItems = $state<AttachedContextItem[]>([]);
   let picking = $state(false);
   let submitting = $state(false);
   let shellEl = $state<HTMLDivElement | null>(null);
@@ -51,6 +63,9 @@
   let slashSelectedIndex = $state(0);
   let slashDismissedKey = $state<string | null>(null);
   let wasSlashMenuOpen = false;
+  let atSelectedIndex = $state(0);
+  let atDismissedKey = $state<string | null>(null);
+  let wasAtMenuOpen = false;
   let nextAttSeq = 0;
   let queueAnnouncement = $state('');
   let lastQueueCount: number | null = null;
@@ -63,6 +78,9 @@
   const slashListboxId = `slash-skills-listbox-${uid}`;
   const slashOptionId = (idx: number) => `slash-skill-option-${uid}-${idx}`;
   const slashMenuKey = `slash-skills-${uid}`;
+  const atListboxId = `linear-mentions-listbox-${uid}`;
+  const atOptionId = (idx: number) => `linear-mention-option-${uid}-${idx}`;
+  const atMenuKey = `linear-mentions-${uid}`;
 
   const STOP_CONFIRM_MS = 2000;
   const LARGE_PASTE_CHARS = 2000;
@@ -82,8 +100,8 @@
   const isStreaming = $derived(store.isChatStreaming(targetChatId));
   const isCreating = $derived(!targetChatId && store.creatingChat);
   const isBusy = $derived(isCreating || submitting);
-  // Pending context pills are global and only travel with the active chat's send path.
-  const paneContextItems = $derived(isPaneComposer ? [] : store.pendingContextItems);
+  // Pending context pills are global for the active chat; split-view panes keep their own local pills.
+  const paneContextItems = $derived(isPaneComposer ? paneLocalContextItems : store.pendingContextItems);
   const hasContent = $derived(
     draft.trim().length > 0 ||
       readyAttachments.length > 0 ||
@@ -117,8 +135,46 @@
   const activeSlashSkill = $derived(
     filteredSlashSkills[slashSelectedIndex] ?? filteredSlashSkills[0] ?? null
   );
-  const draftSegments = $derived(tokenizeSlashSkills(draft, store.skills));
+
+  const atMatch = $derived(matchAtTrigger(draft, slashCursorPos));
+  const atMatchKey = $derived(atMatch ? `${atMatch.start}:${atMatch.query}` : null);
+  const atMenuOpen = $derived(!slashMenuOpen && atMatch !== null && atMatchKey !== atDismissedKey);
+  const linearNeedsSetup = $derived(
+    Boolean(
+      (store.externalStatus && !store.externalStatus.linear.configured) ||
+        (store.linearIssuesError && /not configured|LINEAR_API_KEY/i.test(store.linearIssuesError))
+    )
+  );
+  const filteredLinearIssues = $derived(
+    atMatch ? filterLinearIssues(store.linearIssues, atMatch.query) : []
+  );
+  const activeLinearIssue = $derived(
+    filteredLinearIssues[atSelectedIndex] ?? filteredLinearIssues[0] ?? null
+  );
+
+  const knownLinearPreviews = $derived.by(() => {
+    const map = new Map<string, LinearIssuePreviewData>();
+    for (const item of paneContextItems) {
+      if (item.kind !== 'linear') continue;
+      const preview = extractLinearPreviewFromContextItem(item);
+      if (preview.code) map.set(preview.code, preview);
+    }
+    for (const issue of store.linearIssues) {
+      const code = issueCode(issue);
+      if (code && !map.has(code)) {
+        map.set(code, issueToPreviewData(issue));
+      }
+    }
+    return map;
+  });
+
+  const draftSegments = $derived(
+    tokenizeComposerRichText(draft, store.skills, knownLinearPreviews)
+  );
   const hasUsedSkills = $derived(draftSegments.some((seg) => Boolean(seg.skill)));
+  const hasRichHighlights = $derived(
+    draftSegments.some((seg) => Boolean(seg.skill || seg.linear))
+  );
 
   onDestroy(() => {
     for (const item of pendingItems) {
@@ -158,6 +214,10 @@
     if (slashMatchKey) slashDismissedKey = slashMatchKey;
   }
 
+  function dismissAtMenu() {
+    if (atMatchKey) atDismissedKey = atMatchKey;
+  }
+
   $effect(() => {
     const onFocusComposer = () => {
       if (isPaneComposer) return;
@@ -185,6 +245,24 @@
   $effect(() => {
     if (slashSelectedIndex >= filteredSlashSkills.length && filteredSlashSkills.length > 0) {
       slashSelectedIndex = filteredSlashSkills.length - 1;
+    }
+  });
+
+  $effect(() => {
+    if (atMenuOpen && !wasAtMenuOpen) {
+      void store.refreshLinearIssues();
+    }
+    wasAtMenuOpen = atMenuOpen;
+  });
+
+  $effect(() => {
+    void atMatch?.query;
+    atSelectedIndex = 0;
+  });
+
+  $effect(() => {
+    if (atSelectedIndex >= filteredLinearIssues.length && filteredLinearIssues.length > 0) {
+      atSelectedIndex = filteredLinearIssues.length - 1;
     }
   });
 
@@ -267,6 +345,7 @@
 
   function handleInput() {
     slashDismissedKey = null;
+    atDismissedKey = null;
     syncSlashCursor();
     saveComposerDraft(targetChatId, draft);
     autoResize();
@@ -286,6 +365,42 @@
         textareaEl.setSelectionRange(applied.cursorPos, applied.cursorPos);
       }
     });
+  }
+
+  function selectLinearIssue(issue: LinearIssue) {
+    if (!atMatch) return;
+    const code = issueCode(issue);
+    const applied = applyLinearMentionSelection(draft, atMatch, code);
+    draft = applied.text;
+    slashCursorPos = applied.cursorPos;
+    atDismissedKey = null;
+    saveComposerDraft(targetChatId, draft);
+
+    const ctxItem = buildLinearContextItem(issue);
+    if (isPaneComposer) {
+      const exists = paneLocalContextItems.some(
+        (c) => c.id === ctxItem.id || (c.kind === ctxItem.kind && c.ref_id === ctxItem.ref_id)
+      );
+      if (!exists) paneLocalContextItems = [...paneLocalContextItems, ctxItem];
+    } else {
+      store.attachContextItem(ctxItem, { silent: true });
+    }
+
+    requestAnimationFrame(() => {
+      autoResize();
+      if (textareaEl) {
+        textareaEl.focus();
+        textareaEl.setSelectionRange(applied.cursorPos, applied.cursorPos);
+      }
+    });
+  }
+
+  function removeContextItem(id: string) {
+    if (isPaneComposer) {
+      paneLocalContextItems = paneLocalContextItems.filter((c) => c.id !== id);
+    } else {
+      store.removeContextItem(id);
+    }
   }
 
   function nextAttachmentKey(): string {
@@ -489,17 +604,26 @@
     });
   }
 
-  function sendForTarget(text: string, atts: Attachment[]): Promise<unknown> {
+  function sendForTarget(
+    text: string,
+    atts: Attachment[],
+    localContext?: AttachedContextItem[]
+  ): Promise<unknown> {
     if (!isPaneComposer) return store.sendMessage(text, atts);
     // Split-view pane: must never fall back to sendMessage, which targets the active chat.
     const sendToChat = (store as any).sendMessageToChat as
-      | ((chatId: string, content: string, attachments: Attachment[]) => Promise<unknown>)
+      | ((
+          chatId: string,
+          content: string,
+          attachments: Attachment[],
+          contextItems?: AttachedContextItem[]
+        ) => Promise<unknown>)
       | undefined;
     if (typeof sendToChat !== 'function' || !chatId) {
       store.showToast('Sending from this pane is not available yet', { variant: 'error' });
       return Promise.resolve(null);
     }
-    return sendToChat.call(store, chatId, text, atts);
+    return sendToChat.call(store, chatId, text, atts, localContext);
   }
 
   async function submit() {
@@ -508,9 +632,10 @@
     const text = draft;
     const itemsSnapshot = [...pendingItems];
     const atts = [...readyAttachments];
+    const localCtxSnapshot = isPaneComposer ? [...paneLocalContextItems] : undefined;
     submitting = true;
     try {
-      const started = await sendForTarget(text, atts);
+      const started = await sendForTarget(text, atts, localCtxSnapshot);
       if (started) {
         onSent?.();
         const sentKeys = new Set(itemsSnapshot.map((item) => item.key));
@@ -526,7 +651,12 @@
         if (remaining) saveComposerDraft(targetChatId, remaining);
         slashCursorPos = 0;
         slashDismissedKey = null;
+        atDismissedKey = null;
         pendingItems = pendingItems.filter((item) => !sentKeys.has(item.key));
+        if (localCtxSnapshot && localCtxSnapshot.length > 0) {
+          const sentCtxIds = new Set(localCtxSnapshot.map((c) => c.id));
+          paneLocalContextItems = paneLocalContextItems.filter((c) => !sentCtxIds.has(c.id));
+        }
         requestAnimationFrame(() => autoResize());
       }
     } finally {
@@ -550,6 +680,26 @@
     const cursor = start + insert.length;
     slashCursorPos = cursor;
     slashDismissedKey = null;
+    saveComposerDraft(targetChatId, draft);
+    requestAnimationFrame(() => {
+      autoResize();
+      if (!textareaEl) return;
+      textareaEl.focus();
+      textareaEl.setSelectionRange(cursor, cursor);
+    });
+  }
+
+  function insertAtTrigger() {
+    const el = textareaEl;
+    const start = el?.selectionStart ?? draft.length;
+    const end = el?.selectionEnd ?? start;
+    const before = draft.slice(0, start);
+    // matchAtTrigger only fires at line start or after whitespace.
+    const insert = before.length === 0 || /\s$/.test(before) ? '@' : ' @';
+    draft = before + insert + draft.slice(end);
+    const cursor = start + insert.length;
+    slashCursorPos = cursor;
+    atDismissedKey = null;
     saveComposerDraft(targetChatId, draft);
     requestAnimationFrame(() => {
       autoResize();
@@ -605,6 +755,29 @@
           if (activeSlashSkill) {
             e.preventDefault();
             selectSlashSkill(activeSlashSkill);
+            return;
+          }
+        }
+      }
+    }
+
+    if (atMenuOpen && !e.isComposing) {
+      if (filteredLinearIssues.length > 0) {
+        if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          atSelectedIndex = (atSelectedIndex + 1) % filteredLinearIssues.length;
+          return;
+        }
+        if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          atSelectedIndex =
+            (atSelectedIndex - 1 + filteredLinearIssues.length) % filteredLinearIssues.length;
+          return;
+        }
+        if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey && !e.metaKey && !e.ctrlKey)) {
+          if (activeLinearIssue) {
+            e.preventDefault();
+            selectLinearIssue(activeLinearIssue);
             return;
           }
         }
@@ -683,6 +856,7 @@
   <ContextAttachmentStrip
     contextItems={paneContextItems}
     attachments={pendingItems}
+    onRemoveContextItem={removeContextItem}
     onRetryAttachment={retryAttachment}
     onRemoveAttachment={removeAttachment}
   />
@@ -703,19 +877,38 @@
     onDismiss={dismissSlashMenu}
   />
 
+  <LinearMentionMenu
+    open={atMenuOpen}
+    anchorEl={shellEl}
+    width={shellWidth}
+    id={atListboxId}
+    popoverKey={atMenuKey}
+    issues={filteredLinearIssues}
+    query={atMatch?.query ?? ''}
+    loading={store.linearIssuesLoading}
+    error={store.linearIssuesError}
+    needsSetup={linearNeedsSetup}
+    selectedIndex={atSelectedIndex}
+    optionId={atOptionId}
+    onSelect={selectLinearIssue}
+    onHighlight={(idx) => (atSelectedIndex = idx)}
+    onRefresh={() => void store.refreshLinearIssues({ force: true })}
+    onDismiss={dismissAtMenu}
+  />
+
   <div class="composer-input-wrap">
-    {#if hasUsedSkills}
+    {#if hasRichHighlights}
       <div
         bind:this={highlightBackdropEl}
         class="composer-highlight-backdrop"
         aria-hidden="true"
-      >{#each draftSegments as seg}{#if seg.skill}<mark class="composer-skill-mark">{seg.text}</mark>{:else}{seg.text}{/if}{/each}{'​'}</div>
+      >{#each draftSegments as seg}{#if seg.skill}<mark class="composer-skill-mark">{seg.text}</mark>{:else if seg.linear}<mark class="composer-linear-mark">{seg.text}</mark>{:else}{seg.text}{/if}{/each}{'​'}</div>
     {/if}
 
     <textarea
       bind:this={textareaEl}
       class="composer-input"
-      class:has-skill-highlight={hasUsedSkills}
+      class:has-skill-highlight={hasRichHighlights}
       bind:value={draft}
       rows={1}
       spellcheck="true"
@@ -723,11 +916,13 @@
       role="combobox"
       aria-label="Chat message"
       aria-autocomplete="list"
-      aria-expanded={slashMenuOpen}
-      aria-controls={slashMenuOpen ? slashListboxId : undefined}
+      aria-expanded={slashMenuOpen || atMenuOpen}
+      aria-controls={slashMenuOpen ? slashListboxId : atMenuOpen ? atListboxId : undefined}
       aria-activedescendant={slashMenuOpen && activeSlashSkill
         ? slashOptionId(slashSelectedIndex)
-        : undefined}
+        : atMenuOpen && activeLinearIssue
+          ? atOptionId(atSelectedIndex)
+          : undefined}
       oninput={handleInput}
       onscroll={syncHighlightScroll}
       onclick={() => {
@@ -780,6 +975,7 @@
         {attachKeyShortcuts}
         onAddFiles={addFilesFromMenu}
         onInsertSlash={insertSlashTrigger}
+        onInsertAt={insertAtTrigger}
         onStartSideChat={startSideChat}
       />
 
@@ -959,6 +1155,11 @@
   .composer-skill-mark {
     background: transparent;
     color: var(--skill-blue);
+  }
+
+  .composer-linear-mark {
+    background: transparent;
+    color: var(--accent-text);
   }
 
   .composer-input {

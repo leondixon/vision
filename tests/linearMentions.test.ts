@@ -1,0 +1,215 @@
+import { describe, expect, test } from 'bun:test';
+import {
+  applyLinearMentionSelection,
+  buildLinearContextItem,
+  extractLinearPreviewFromContextItem,
+  filterLinearIssues,
+  issueToPreviewData,
+  matchAtTrigger,
+  tokenizeComposerRichText,
+  truncatePreviewText
+} from '../src/lib/linearMentions';
+import type { AttachedContextItem, LinearIssue, SkillInfo } from '../src/lib/types';
+
+const SAMPLE_ISSUES: LinearIssue[] = [
+  {
+    id: 'uuid-1',
+    identifier: 'ENG-101',
+    title: 'Fix OAuth token refresh race condition',
+    description:
+      'When two concurrent requests hit an expired access token, both attempt to refresh and the second fails with 401.',
+    status: 'In Progress',
+    priority: 'High',
+    assignee: 'Leon Dixon',
+    labels: ['auth', 'backend'],
+    url: 'https://linear.app/acme/issue/ENG-101'
+  },
+  {
+    id: 'uuid-2',
+    identifier: 'ENG-204',
+    title: 'Add keyboard navigation to command palette',
+    description: 'Support ArrowUp/ArrowDown and Enter inside the modal list.',
+    status: 'Todo',
+    priority: 'Medium',
+    assignee: { name: 'Sam Patel' },
+    labels: ['ui'],
+    url: 'https://linear.app/acme/issue/ENG-204'
+  },
+  {
+    id: 'uuid-3',
+    identifier: 'DES-14',
+    title: 'Polish empty state illustrations',
+    description: '',
+    state: { name: 'In Review' },
+    priority: 'No priority',
+    assignee: null,
+    labels: [],
+    url: 'https://linear.app/acme/issue/DES-14'
+  }
+];
+
+const SAMPLE_SKILLS: SkillInfo[] = [
+  {
+    name: 'plan',
+    description: 'Plan a change before editing',
+    source: 'user'
+  }
+];
+
+describe('matchAtTrigger', () => {
+  test('matches bare @ at start of draft and after whitespace', () => {
+    expect(matchAtTrigger('@', 1)).toEqual({ query: '', start: 0, end: 1 });
+    expect(matchAtTrigger('check @ENG', 10)).toEqual({ query: 'ENG', start: 6, end: 10 });
+    expect(matchAtTrigger('line 1\n@101', 11)).toEqual({ query: '101', start: 7, end: 11 });
+  });
+
+  test('does not trigger inside emails, mid-word, or after trailing space', () => {
+    expect(matchAtTrigger('user@example.com', 16)).toBeNull();
+    expect(matchAtTrigger('foo@bar', 7)).toBeNull();
+    expect(matchAtTrigger('@ENG-101 ', 9)).toBeNull();
+    expect(matchAtTrigger('hello world', 11)).toBeNull();
+  });
+});
+
+describe('filterLinearIssues', () => {
+  test('returns all issues in original order when query is empty', () => {
+    expect(filterLinearIssues(SAMPLE_ISSUES, '').map((i) => i.identifier)).toEqual([
+      'ENG-101',
+      'ENG-204',
+      'DES-14'
+    ]);
+  });
+
+  test('ranks identifier exact/prefix/number matches ahead of title and description matches', () => {
+    expect(filterLinearIssues(SAMPLE_ISSUES, '101').map((i) => i.identifier)).toEqual(['ENG-101']);
+    expect(filterLinearIssues(SAMPLE_ISSUES, 'eng-2').map((i) => i.identifier)).toEqual([
+      'ENG-204'
+    ]);
+    expect(filterLinearIssues(SAMPLE_ISSUES, 'oauth').map((i) => i.identifier)).toEqual([
+      'ENG-101'
+    ]);
+    expect(filterLinearIssues(SAMPLE_ISSUES, '401').map((i) => i.identifier)).toEqual(['ENG-101']);
+    expect(filterLinearIssues(SAMPLE_ISSUES, 'in review').map((i) => i.identifier)).toEqual([
+      'DES-14'
+    ]);
+  });
+});
+
+describe('applyLinearMentionSelection', () => {
+  test('replaces @query with @CODE and trailing space', () => {
+    const match = matchAtTrigger('Look at @eng', 12)!;
+    expect(applyLinearMentionSelection('Look at @eng', match, 'ENG-101')).toEqual({
+      text: 'Look at @ENG-101 ',
+      cursorPos: 17
+    });
+  });
+
+  test('avoids inserting duplicate space when followed by whitespace', () => {
+    const draft = 'Look at @eng please';
+    const match = matchAtTrigger(draft, 12)!;
+    expect(applyLinearMentionSelection(draft, match, 'ENG-101')).toEqual({
+      text: 'Look at @ENG-101 please',
+      cursorPos: 16
+    });
+  });
+});
+
+describe('truncatePreviewText', () => {
+  test('returns empty result for blank or missing descriptions', () => {
+    expect(truncatePreviewText('', 100)).toEqual({ text: '', truncated: false });
+    expect(truncatePreviewText('   \n\n  ', 100)).toEqual({ text: '', truncated: false });
+    expect(truncatePreviewText(undefined, 100)).toEqual({ text: '', truncated: false });
+  });
+
+  test('preserves short text and normalizes excessive blank lines', () => {
+    expect(truncatePreviewText('Line 1\n\n\n\nLine 2', 100)).toEqual({
+      text: 'Line 1\n\nLine 2',
+      truncated: false
+    });
+  });
+
+  test('truncates long descriptions cleanly at a word boundary with ellipsis', () => {
+    const longDesc =
+      'This is a very long Linear issue description that explains all the reproduction steps, stack traces, database queries, and edge cases in exhaustive detail so that we can verify truncation works cleanly.';
+    const res = truncatePreviewText(longDesc, 80);
+    expect(res.truncated).toBe(true);
+    expect(res.text.endsWith('…')).toBe(true);
+    expect(res.text.length).toBeLessThanOrEqual(81);
+    expect(res.text).not.toContain('… ');
+  });
+});
+
+describe('buildLinearContextItem and extractLinearPreviewFromContextItem', () => {
+  test('round-trips structured metadata for preview cards', () => {
+    const ctx = buildLinearContextItem(SAMPLE_ISSUES[0]);
+    expect(ctx.id).toBe('linear:ENG-101');
+    expect(ctx.kind).toBe('linear');
+    expect(ctx.ref_id).toBe('ENG-101');
+    expect(ctx.title).toBe('ENG-101 Fix OAuth token refresh race condition');
+
+    const preview = extractLinearPreviewFromContextItem(ctx);
+    expect(preview).toEqual({
+      code: 'ENG-101',
+      title: 'Fix OAuth token refresh race condition',
+      description:
+        'When two concurrent requests hit an expired access token, both attempt to refresh and the second fails with 401.',
+      status: 'In Progress',
+      priority: 'High',
+      assignee: 'Leon Dixon',
+      labels: ['auth', 'backend'],
+      url: 'https://linear.app/acme/issue/ENG-101'
+    });
+  });
+
+  test('falls back cleanly when extracting preview from older persisted context items without description metadata', () => {
+    const legacyItem: AttachedContextItem = {
+      id: 'linear:ENG-99',
+      kind: 'linear',
+      ref_id: 'ENG-99',
+      title: 'ENG-99 Legacy persisted ticket',
+      subtitle: 'Todo',
+      url: 'https://linear.app/acme/issue/ENG-99',
+      snippet: 'ENG-99: Legacy persisted ticket\n\nStatus: Todo\n\nInvestigate memory spike on startup.\n\nRecent comments:\nAlex: Repro confirmed.',
+      metadata: { status: 'Todo', priority: 'Low', assignee: 'Alex' }
+    };
+    const preview = extractLinearPreviewFromContextItem(legacyItem);
+    expect(preview.code).toBe('ENG-99');
+    expect(preview.title).toBe('Legacy persisted ticket');
+    expect(preview.description).toBe('Investigate memory spike on startup.');
+    expect(preview.status).toBe('Todo');
+    expect(preview.assignee).toBe('Alex');
+  });
+
+  test('omits "No priority" noise in issueToPreviewData', () => {
+    const preview = issueToPreviewData(SAMPLE_ISSUES[2]);
+    expect(preview.priority).toBe('');
+    expect(preview.status).toBe('In Review');
+  });
+});
+
+describe('tokenizeComposerRichText', () => {
+  test('highlights both /skills and @Linear mentions alongside punctuation', () => {
+    const previews = new Map([['ENG-101', issueToPreviewData(SAMPLE_ISSUES[0])]]);
+    const segments = tokenizeComposerRichText(
+      '/plan investigate @ENG-101, then ignore user@ENG-101.com and @UNKNOWN',
+      SAMPLE_SKILLS,
+      previews
+    );
+    expect(segments).toEqual([
+      { text: '/plan', skill: SAMPLE_SKILLS[0] },
+      { text: ' investigate ' },
+      { text: '@ENG-101', linear: previews.get('ENG-101') },
+      { text: ', then ignore user@ENG-101.com and @UNKNOWN' }
+    ]);
+  });
+
+  test('matches Linear issue identifiers case-insensitively', () => {
+    const previews = new Map([['ENG-204', issueToPreviewData(SAMPLE_ISSUES[1])]]);
+    const segments = tokenizeComposerRichText('See @eng-204.', [], previews);
+    expect(segments).toEqual([
+      { text: 'See ' },
+      { text: '@eng-204', linear: previews.get('ENG-204') },
+      { text: '.' }
+    ]);
+  });
+});

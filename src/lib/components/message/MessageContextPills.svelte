@@ -1,5 +1,7 @@
 <script lang="ts">
   import { FileText, GitBranch, Hash, MessageSquareText, MessagesSquare, Quote, Ticket } from 'lucide-svelte';
+  import LinearIssueHoverPreview from '../LinearIssueHoverPreview.svelte';
+  import { extractLinearPreviewFromContextItem } from '../../linearMentions';
   import { store } from '../../stores/app.svelte';
   import type { AttachedContextItem } from '../../types';
 
@@ -19,7 +21,26 @@
 <div class="msg-ctx-pills" role="group" aria-label="Attached context">
   {#each items as ctx (ctx.id)}
     {@const linkedSideChatId = ctx.kind === 'side_chat' ? getSideChatId(ctx.metadata) : null}
-    {#if ctx.kind === 'doc_comments' && ctx.ref_id}
+    {#if ctx.kind === 'linear'}
+      <LinearIssueHoverPreview preview={extractLinearPreviewFromContextItem(ctx)}>
+        {#snippet trigger(props)}
+          <button
+            type="button"
+            class="msg-ctx-pill clickable linear-pill"
+            aria-label={`Preview Linear issue ${ctx.title}`}
+            aria-expanded={props.open}
+            onmouseenter={props.onmouseenter}
+            onmouseleave={props.onmouseleave}
+            onfocus={props.onfocus}
+            onblur={props.onblur}
+            onclick={props.onclick}
+          >
+            <Ticket size={11} aria-hidden="true" />
+            <span>{ctx.title}</span>
+          </button>
+        {/snippet}
+      </LinearIssueHoverPreview>
+    {:else if ctx.kind === 'doc_comments' && ctx.ref_id}
       <button
         type="button"
         class="msg-ctx-pill clickable doc-comments-pill"
@@ -48,9 +69,7 @@
         class:side-chat-pill={ctx.kind === 'side_chat'}
         title={ctx.snippet || ctx.title}
       >
-        {#if ctx.kind === 'linear'}
-          <Ticket size={11} />
-        {:else if ctx.kind === 'slack'}
+        {#if ctx.kind === 'slack'}
           <Hash size={11} />
         {:else if ctx.kind === 'diff'}
           <GitBranch size={11} />

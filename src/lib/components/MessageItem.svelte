@@ -245,7 +245,7 @@
         <MessageMarkdown content={displayContent} streaming messageId={message.id} chatId={targetChatId} />
       {:else if displayContent.trim()}
         {#if isUser}
-          <UserMessageBubble content={displayContent} />
+          <UserMessageBubble content={displayContent} {contextItems} />
         {:else if rawView}
           <pre class="msg-raw selectable" aria-label="Raw Markdown">{displayContent}</pre>
         {:else}
