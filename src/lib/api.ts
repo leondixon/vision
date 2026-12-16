@@ -88,9 +88,14 @@ export function getWsUrl(): string {
 }
 
 export function resolveAttachmentUrl(url: string): string {
-  const full =
-    url.startsWith('http://') || url.startsWith('https://') ? url : `${baseUrl}${url}`;
+  if (url.startsWith('data:')) return url;
+  const isAbsoluteHttp = url.startsWith('http://') || url.startsWith('https://');
+  const full = isAbsoluteHttp ? url : `${baseUrl}${url}`;
   if (!authToken) return full;
+  if (isAbsoluteHttp && !full.startsWith(`${baseUrl}/`) && full !== baseUrl) {
+    return full;
+  }
+  if (/[?&]token=/.test(full)) return full;
   const sep = full.includes('?') ? '&' : '?';
   return `${full}${sep}token=${encodeURIComponent(authToken)}`;
 }
@@ -295,10 +300,10 @@ export const api = {
     req<FileViewerContent>(
       `/api/chats/${chatId}/files/read?path=${encodeURIComponent(path)}`
     ),
-  getChatFileRawUrl: (chatId: string, path: string, download = false) => {
+  getChatFileRawUrl: (chatId: string, path: string, download = false, from?: string) => {
     const base = `/api/chats/${encodeURIComponent(chatId)}/files/raw?path=${encodeURIComponent(path)}${
       download ? '&download=1' : ''
-    }`;
+    }${from ? `&from=${encodeURIComponent(from)}` : ''}`;
     return resolveAttachmentUrl(base);
   },
   getChatFilePreviewUrl: (chatId: string, path: string, version?: string) => {

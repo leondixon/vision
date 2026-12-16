@@ -1194,6 +1194,171 @@ pub async fn list_chat_markdown_files(
     })
 }
 
+pub fn is_embeddable_media_kind(kind: &str) -> bool {
+    matches!(kind, "image" | "svg" | "video" | "audio")
+}
+
+fn parse_markdown_fence_open(trimmed_line: &str) -> Option<(char, usize, &str)> {
+    let first = trimmed_line.chars().next()?;
+    if first != '`' && first != '~' {
+        return None;
+    }
+    let count = trimmed_line.chars().take_while(|&c| c == first).count();
+    if count < 3 {
+        return None;
+    }
+    let info = trimmed_line[count..].trim();
+    if first == '`' && info.contains('`') {
+        return None;
+    }
+    Some((first, count, info))
+}
+
+fn is_markdown_fence_close(trimmed_line: &str, fence_char: char, fence_len: usize) -> bool {
+    let count = trimmed_line.chars().take_while(|&c| c == fence_char).count();
+    count >= fence_len && trimmed_line[count..].trim().is_empty()
+}
+
+fn is_carousel_fence_info(info: &str) -> bool {
+    info.split_whitespace()
+        .next()
+        .is_some_and(|lang| lang.eq_ignore_ascii_case("carousel"))
+}
+
+fn parse_markdown_destination_target(raw_target: &str) -> &str {
+    let trimmed = raw_target.trim();
+    if let Some(inner) = trimmed.strip_prefix('<') {
+        return inner.split_once('>').map(|(p, _)| p.trim()).unwrap_or(trimmed);
+    }
+    // Handle optional quoted title: `path/to/img.png "Caption"` or `path with spaces.png "Caption"`,
+    // while keeping unquoted spaces in paths like `/Library/Application Support/foo.png`.
+    if let Some(quote_idx) = trimmed.find(" \"") {
+        let rest = &trimmed[quote_idx + 1..];
+        if rest.ends_with('"') && rest.len() >= 2 {
+            return trimmed[..quote_idx].trim();
+        }
+    }
+    if let Some(quote_idx) = trimmed.find(" '") {
+        let rest = &trimmed[quote_idx + 1..];
+        if rest.ends_with('\'') && rest.len() >= 2 {
+            return trimmed[..quote_idx].trim();
+        }
+    }
+    trimmed
+}
+
+/// Extracts local image paths (`![alt](target)`) referenced in a markdown document,
+/// including inside ````carousel` blocks, while skipping ordinary code fences.
+pub fn extract_markdown_image_refs(content: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut carousel_fence: Option<(char, usize)> = None;
+    let mut code_fence: Option<(char, usize)> = None;
+
+    for line in content.lines() {
+        let trimmed = line.trim_start();
+        if let Some((fc, fl)) = code_fence {
+            if is_markdown_fence_close(trimmed, fc, fl) {
+                code_fence = None;
+            }
+            continue;
+        }
+        if let Some((fc, fl)) = carousel_fence {
+            if is_markdown_fence_close(trimmed, fc, fl) {
+                carousel_fence = None;
+                continue;
+            }
+        }
+        if let Some((fc, fl, info)) = parse_markdown_fence_open(trimmed) {
+            if carousel_fence.is_none() && is_carousel_fence_info(info) {
+                carousel_fence = Some((fc, fl));
+            } else {
+                code_fence = Some((fc, fl));
+            }
+            continue;
+        }
+
+        let mut rest = line;
+        while let Some(bang_idx) = rest.find("![") {
+            let after_bang = &rest[bang_idx + 2..];
+            let Some(close_bracket) = after_bang.find("](") else {
+                break;
+            };
+            let after_open_paren = &after_bang[close_bracket + 2..];
+            let mut depth = 1usize;
+            let mut end_idx = None;
+            for (ci, ch) in after_open_paren.char_indices() {
+                match ch {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end_idx = Some(ci);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(end) = end_idx {
+                let raw_target = &after_open_paren[..end];
+                let target = parse_markdown_destination_target(raw_target);
+                if !target.is_empty() && !is_url_like_non_file(target) {
+                    let cleaned = clean_raw_file_path_inner(target, true);
+                    if !cleaned.is_empty()
+                        && !cleaned.contains('\n')
+                        && !cleaned.contains('\r')
+                        && seen.insert(cleaned.clone())
+                    {
+                        out.push(cleaned);
+                    }
+                }
+                rest = &after_open_paren[end + 1..];
+            } else {
+                break;
+            }
+        }
+    }
+
+    out
+}
+
+fn collect_embedded_media_paths_from_markdown(md_path: &Path) -> Vec<PathBuf> {
+    let Ok(meta) = std::fs::metadata(md_path) else {
+        return Vec::new();
+    };
+    if !meta.is_file() || meta.len() > MAX_READ_BYTES {
+        return Vec::new();
+    }
+    let Ok(bytes) = std::fs::read(md_path) else {
+        return Vec::new();
+    };
+    let content = String::from_utf8_lossy(&bytes);
+    let base_dir = md_path.parent();
+    let mut resolved = Vec::new();
+    for raw in extract_markdown_image_refs(&content) {
+        let p = PathBuf::from(&raw);
+        let joined = if p.is_absolute() {
+            p
+        } else if let Some(dir) = base_dir {
+            dir.join(&p)
+        } else {
+            continue;
+        };
+        let Ok(canon) = std::fs::canonicalize(&joined) else {
+            continue;
+        };
+        if is_sensitive_file_path(&canon) {
+            continue;
+        }
+        let (kind, _) = classify_file_kind_and_mime(&canon);
+        if is_embeddable_media_kind(kind) {
+            resolved.push(canon);
+        }
+    }
+    resolved
+}
+
 /// Extracts candidate file paths of ANY type from message text for external-file allowlisting.
 fn extract_any_file_refs_from_text(content: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
@@ -1220,26 +1385,28 @@ fn extract_any_file_refs_from_text(content: &str) -> Vec<String> {
         }
     };
 
-    let mut in_fence = false;
-    let mut fence_char = '`';
+    let mut carousel_fence: Option<(char, usize)> = None;
+    let mut code_fence: Option<(char, usize)> = None;
 
     for line in content.lines() {
         let trimmed_line = line.trim_start();
-        if !in_fence {
-            if trimmed_line.starts_with("```") {
-                in_fence = true;
-                fence_char = '`';
-                continue;
-            } else if trimmed_line.starts_with("~~~") {
-                in_fence = true;
-                fence_char = '~';
+        if let Some((fc, fl)) = code_fence {
+            if is_markdown_fence_close(trimmed_line, fc, fl) {
+                code_fence = None;
+            }
+            continue;
+        }
+        if let Some((fc, fl)) = carousel_fence {
+            if is_markdown_fence_close(trimmed_line, fc, fl) {
+                carousel_fence = None;
                 continue;
             }
-        } else {
-            if (fence_char == '`' && trimmed_line.starts_with("```"))
-                || (fence_char == '~' && trimmed_line.starts_with("~~~"))
-            {
-                in_fence = false;
+        }
+        if let Some((fc, fl, info)) = parse_markdown_fence_open(trimmed_line) {
+            if carousel_fence.is_none() && is_carousel_fence_info(info) {
+                carousel_fence = Some((fc, fl));
+            } else {
+                code_fence = Some((fc, fl));
             }
             continue;
         }
@@ -1265,11 +1432,7 @@ fn extract_any_file_refs_from_text(content: &str) -> Vec<String> {
             }
             if let Some(end) = end_idx {
                 let raw_target = after[..end].trim();
-                let target = if let Some(inner) = raw_target.strip_prefix('<') {
-                    inner.split_once('>').map(|(p, _)| p).unwrap_or(raw_target)
-                } else {
-                    raw_target.split_whitespace().next().unwrap_or("")
-                };
+                let target = parse_markdown_destination_target(raw_target);
                 push_candidate(target, true);
                 rest = &after[end + 1..];
             } else {
@@ -1348,6 +1511,7 @@ fn collect_allowed_external_file_paths(
     include_comments: bool,
 ) -> Result<HashSet<PathBuf>, String> {
     let mut allowed: HashSet<PathBuf> = HashSet::new();
+    let mut referenced_markdown_docs: HashSet<PathBuf> = HashSet::new();
 
     let mut try_register = |raw: &str| {
         let cleaned = clean_raw_file_path(raw);
@@ -1361,8 +1525,13 @@ fn collect_allowed_external_file_paths(
             canonical_workspace.join(&p)
         };
         if let Ok(canon) = std::fs::canonicalize(&joined) {
-            if !canon.starts_with(canonical_workspace) && !is_sensitive_file_path(&canon) {
-                allowed.insert(canon);
+            if !is_sensitive_file_path(&canon) {
+                if !canon.starts_with(canonical_workspace) {
+                    allowed.insert(canon.clone());
+                }
+                if is_markdown_extension(&canon.to_string_lossy()) {
+                    referenced_markdown_docs.insert(canon);
+                }
             }
         }
     };
@@ -1383,6 +1552,16 @@ fn collect_allowed_external_file_paths(
         let comments = db.list_doc_comments(chat_id, None)?;
         for c in &comments {
             try_register(&c.file_path);
+        }
+    }
+
+    // Transitively allow safe media/images explicitly embedded inside referenced markdown docs
+    // (e.g. screenshots inside an Antigravity visual evidence report).
+    for doc_path in referenced_markdown_docs {
+        for media_path in collect_embedded_media_paths_from_markdown(&doc_path) {
+            if !media_path.starts_with(canonical_workspace) {
+                allowed.insert(media_path);
+            }
         }
     }
 
@@ -1541,6 +1720,16 @@ pub async fn resolve_chat_file_access(
     workspace_root: &Path,
     raw_path: &str,
 ) -> Result<ResolvedChatFile, ReadMarkdownError> {
+    resolve_chat_file_access_with_referrer(db, chat_id, workspace_root, raw_path, None).await
+}
+
+async fn resolve_chat_file_access_with_referrer(
+    db: &Database,
+    chat_id: &str,
+    workspace_root: &Path,
+    raw_path: &str,
+    referrer_doc: Option<&str>,
+) -> Result<ResolvedChatFile, ReadMarkdownError> {
     if raw_path.contains('\0') {
         return Err(ReadMarkdownError::BadRequest("Invalid path".to_string()));
     }
@@ -1609,7 +1798,34 @@ pub async fn resolve_chat_file_access(
         let allowed =
             collect_allowed_external_file_paths(db, chat_id, &canonical_workspace, true)
                 .map_err(ReadMarkdownError::Internal)?;
-        if !allowed.contains(&canonical_target) {
+        let mut permitted = allowed.contains(&canonical_target);
+        if !permitted {
+            if let Some(ref_raw) = referrer_doc.map(str::trim).filter(|s| !s.is_empty()) {
+                let (kind, _) = classify_file_kind_and_mime(&canonical_target);
+                if is_embeddable_media_kind(kind) {
+                    if let Ok(ref_resolved) =
+                        Box::pin(resolve_chat_file_access_with_referrer(
+                            db,
+                            chat_id,
+                            workspace_root,
+                            ref_raw,
+                            None,
+                        ))
+                        .await
+                    {
+                        if is_markdown_extension(&ref_resolved.canonical_target.to_string_lossy())
+                            && collect_embedded_media_paths_from_markdown(
+                                &ref_resolved.canonical_target,
+                            )
+                            .contains(&canonical_target)
+                        {
+                            permitted = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !permitted {
             return Err(ReadMarkdownError::Forbidden(
                 "Access denied: external file is not referenced in this chat".to_string(),
             ));
@@ -1648,8 +1864,16 @@ pub async fn open_chat_file_raw(
     chat_id: &str,
     workspace_root: &Path,
     raw_path: &str,
+    referrer_doc: Option<&str>,
 ) -> Result<(ResolvedChatFile, tokio::fs::File, std::fs::Metadata, &'static str, &'static str), ReadMarkdownError> {
-    let resolved = resolve_chat_file_access(db, chat_id, workspace_root, raw_path).await?;
+    let resolved = resolve_chat_file_access_with_referrer(
+        db,
+        chat_id,
+        workspace_root,
+        raw_path,
+        referrer_doc,
+    )
+    .await?;
     let file = tokio::fs::File::open(&resolved.canonical_target)
         .await
         .map_err(|e| match e.kind() {
@@ -2479,5 +2703,152 @@ fake/in-code-block.md
         assert!(!paths.contains(&".agents/skills/spec/SKILL.md"));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_extract_markdown_image_refs_supports_carousels_and_skips_code_blocks() {
+        let md = r#"# Evidence
+
+````carousel
+![Button card](/tmp/brain/screenshots/00-button.png)
+<!-- slide -->
+![Space shot](/tmp/brain/Application Support/shot (1).png)
+<!-- slide -->
+```ts
+// ![Should be ignored](/tmp/brain/ignored-in-slide-code.png)
+```
+````
+
+![Relative shot](./screenshots/rel.png "Title")
+![Remote](https://example.com/remote.png)
+
+```markdown
+![Ignored code](/tmp/brain/ignored.png)
+```
+"#;
+        let refs = extract_markdown_image_refs(md);
+        assert!(refs.contains(&"/tmp/brain/screenshots/00-button.png".to_string()));
+        assert!(refs.contains(&"/tmp/brain/Application Support/shot (1).png".to_string()));
+        assert!(refs.contains(&"./screenshots/rel.png".to_string()));
+        assert!(!refs.iter().any(|r| r.contains("ignored")));
+        assert!(!refs.iter().any(|r| r.contains("example.com")));
+    }
+
+    #[tokio::test]
+    async fn test_embedded_images_in_markdown_docs_are_allowed_safely() {
+        let workspace = make_temp_dir("md-img-ws");
+        let outside = make_temp_dir("md-img-outside");
+        std::fs::create_dir_all(outside.join("screenshots")).unwrap();
+
+        let png_bytes = b"\x89PNG\r\n\x1a\nfake";
+        let shot_carousel = outside.join("screenshots/00-card.png");
+        let shot_relative = outside.join("screenshots/01-rel.png");
+        let shot_unreferenced = outside.join("screenshots/99-secret.png");
+        let non_image_txt = outside.join("secret.txt");
+        std::fs::write(&shot_carousel, png_bytes).unwrap();
+        std::fs::write(&shot_relative, png_bytes).unwrap();
+        std::fs::write(&shot_unreferenced, png_bytes).unwrap();
+        std::fs::write(&non_image_txt, "do not serve").unwrap();
+
+        let evidence_md = outside.join("visual_evidence.md");
+        std::fs::write(
+            &evidence_md,
+            format!(
+                "# Visual Evidence\n\n````carousel\n![Card]({})\n<!-- slide -->\n![Rel](./screenshots/01-rel.png)\n````\n\n![Sneaky]({})\n",
+                shot_carousel.display(),
+                non_image_txt.display()
+            ),
+        )
+        .unwrap();
+
+        // Workspace markdown doc (not mentioned in chat messages) referencing an external screenshot
+        let ws_shot = outside.join("screenshots/ws-linked.png");
+        std::fs::write(&ws_shot, png_bytes).unwrap();
+        std::fs::write(
+            workspace.join("evidence.md"),
+            format!("# Local Evidence\n\n![WS Shot]({})\n", ws_shot.display()),
+        )
+        .unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        let chat = db
+            .create_chat(CreateChatReq {
+                title: Some("Evidence test".into()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Reference ONLY the external markdown doc (NOT the PNGs) in the chat message
+        db.create_message(
+            &chat.id,
+            "assistant",
+            &format!("See evidence at file://{}", evidence_md.display()),
+            Some("agy"),
+            vec![],
+        )
+        .unwrap();
+
+        // 1. Both absolute and relative PNGs embedded in the external evidence doc are allowed directly
+        let (_, _, _, kind1, mime1) = open_chat_file_raw(
+            &db,
+            &chat.id,
+            &workspace,
+            &shot_carousel.to_string_lossy(),
+            None,
+        )
+        .await
+        .expect("carousel absolute PNG should be allowed");
+        assert_eq!(kind1, "image");
+        assert_eq!(mime1, "image/png");
+
+        let (_, _, _, kind2, _) = open_chat_file_raw(
+            &db,
+            &chat.id,
+            &workspace,
+            &shot_relative.to_string_lossy(),
+            Some(&evidence_md.to_string_lossy()),
+        )
+        .await
+        .expect("carousel relative PNG should be allowed");
+        assert_eq!(kind2, "image");
+
+        // 2. Workspace markdown doc referencing external PNG allows it via `from` referrer
+        let (_, _, _, kind3, _) = open_chat_file_raw(
+            &db,
+            &chat.id,
+            &workspace,
+            &ws_shot.to_string_lossy(),
+            Some("evidence.md"),
+        )
+        .await
+        .expect("workspace doc referrer should allow its embedded external PNG");
+        assert_eq!(kind3, "image");
+
+        // 3. Unreferenced external PNG is STILL forbidden
+        let err_unref = open_chat_file_raw(
+            &db,
+            &chat.id,
+            &workspace,
+            &shot_unreferenced.to_string_lossy(),
+            Some(&evidence_md.to_string_lossy()),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err_unref, ReadMarkdownError::Forbidden(_)));
+
+        // 4. Non-image external text file embedded with `![]()` is STILL forbidden
+        let err_txt = open_chat_file_raw(
+            &db,
+            &chat.id,
+            &workspace,
+            &non_image_txt.to_string_lossy(),
+            Some(&evidence_md.to_string_lossy()),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err_txt, ReadMarkdownError::Forbidden(_)));
+
+        let _ = std::fs::remove_dir_all(&workspace);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 }

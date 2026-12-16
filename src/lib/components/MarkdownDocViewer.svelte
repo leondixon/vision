@@ -33,9 +33,10 @@
     WrapText,
     X
   } from 'lucide-svelte';
-  import { resolveAttachmentUrl } from '../api';
+  import { api, resolveAttachmentUrl } from '../api';
   import { store } from '../stores/app.svelte';
   import FileContentView from './FileContentView.svelte';
+  import MarkdownCarousel from './MarkdownCarousel.svelte';
   import { SegmentedControl } from './ui';
   import type { SegmentedOption } from './ui';
   import {
@@ -58,7 +59,13 @@
   } from '../markdown';
   import { listenOutsideClick } from '../outsideClick';
   import { computeSelectionPopoverPosition } from '../sideChat';
-  import type { DocComment, DocCommentStatus, FileViewerKind, MarkdownFileSource } from '../types';
+  import type {
+    Attachment,
+    DocComment,
+    DocCommentStatus,
+    FileViewerKind,
+    MarkdownFileSource
+  } from '../types';
 
   type ViewMode = 'rendered' | 'source';
   type CommentFilter = 'all' | DocCommentStatus;
@@ -175,7 +182,55 @@
   const codeLang = $derived(file ? detectLanguageFromPath(file.name) : null);
   const kindBadge = $derived(file ? viewerKindLabel(file.viewer_kind, codeLang, file.extension) : '');
   const textContent = $derived(file?.content ?? '');
-  const blocks = $derived(file && file.is_markdown ? splitMarkdownIntoBlocks(textContent) : []);
+  const resolveDocImageUrl = $derived.by(() => {
+    const chatId = store.activeChatId;
+    const currentFile = file;
+    if (!chatId || !currentFile) return undefined;
+    return (rawSrc: string): string | null => {
+      const target = resolveDocRelativePath(currentFile.resolved_path || currentFile.path, rawSrc);
+      if (!target) return null;
+      return api.getChatFileRawUrl(chatId, target, false, currentFile.path);
+    };
+  });
+  const blocks = $derived(
+    file && file.is_markdown
+      ? splitMarkdownIntoBlocks(textContent, { resolveImageUrl: resolveDocImageUrl })
+      : []
+  );
+  const docImageGallery = $derived.by((): Attachment[] => {
+    const items: Attachment[] = [];
+    const seen = new Set<string>();
+    const pushImg = (src: string, alt: string) => {
+      if (!src || seen.has(src)) return;
+      seen.add(src);
+      const label = alt.trim() || basenameFromUrl(src);
+      items.push({
+        id: `doc-img:${items.length}:${src}`,
+        filename: basenameFromUrl(src),
+        original_name: label,
+        mime: 'image/png',
+        size: 0,
+        url: src,
+        is_image: true,
+        created_at: file?.modified_at ?? new Date().toISOString()
+      });
+    };
+    for (const block of blocks) {
+      if (block.kind === 'carousel' && block.slides) {
+        for (const slide of block.slides) {
+          if (slide.image) pushImg(slide.image.src, slide.image.alt);
+        }
+        continue;
+      }
+      if (!block.html.includes('data-md-img="true"')) continue;
+      const imgRe = /<img\b[^>]*\bsrc="([^"]+)"[^>]*\balt="([^"]*)"[^>]*>/gi;
+      let m: RegExpExecArray | null;
+      while ((m = imgRe.exec(block.html)) !== null) {
+        pushImg(decodeHtmlAttr(m[1]), decodeHtmlAttr(m[2]));
+      }
+    }
+    return items;
+  });
   const headings = $derived(file && file.is_markdown ? extractMarkdownHeadings(textContent) : []);
   const sourceLines = $derived(isTextBacked ? textContent.replace(/\r\n/g, '\n').split('\n') : []);
   const highlightedSourceLines = $derived.by(() => {
@@ -465,6 +520,12 @@
 
   function blockQuote(block: MarkdownDocBlock): string {
     if (block.kind === 'hr') return '';
+    if (block.kind === 'carousel') {
+      const captions = (block.slides ?? [])
+        .map((s) => s.image?.alt?.trim() || stripMarkdownForPlainText(s.raw))
+        .filter(Boolean);
+      return clipQuote(captions[0] ?? 'Visual gallery');
+    }
     if (block.kind === 'code') {
       return clipQuote(block.raw.split('\n').slice(1, -1).join('\n') || block.raw);
     }
@@ -785,17 +846,42 @@
   // Rendered content clicks (links, anchors, copy buttons)
   // ---------------------------------------------------------------------------
 
-  /** `./x.md` / `../x.md` inside a doc are relative to that doc, not the workspace root. */
-  function resolveDocRelative(target: string): string {
-    if (!file || !/^\.\.?[\\/]/.test(target)) return target;
-    const base = file.path.replace(/\\/g, '/');
+  function decodeHtmlAttr(raw: string): string {
+    return raw
+      .replace(/&#39;/g, "'")
+      .replace(/&quot;/g, '"')
+      .replace(/&gt;/g, '>')
+      .replace(/&lt;/g, '<')
+      .replace(/&amp;/g, '&');
+  }
+
+  function basenameFromUrl(url: string): string {
+    try {
+      const parsed = new URL(url, 'http://localhost');
+      const pathParam = parsed.searchParams.get('path');
+      const target = pathParam || parsed.pathname;
+      const segs = target.split(/[\\/]/).filter(Boolean);
+      return segs[segs.length - 1] || 'image';
+    } catch {
+      const segs = url.split(/[\\/]/).filter(Boolean);
+      return segs[segs.length - 1] || 'image';
+    }
+  }
+
+  function resolveDocRelativePath(baseDocPath: string, target: string): string {
+    const trimmed = target.trim();
+    if (!trimmed) return '';
+    if (trimmed.startsWith('/') || trimmed.startsWith('~/') || /^[A-Za-z]:[\\/]/.test(trimmed)) {
+      return trimmed;
+    }
+    const base = baseDocPath.replace(/\\/g, '/');
     const isAbsolute = base.startsWith('/');
     const segments = base.split('/').filter(Boolean);
     segments.pop();
     // `..` never climbs above `/` or a Windows drive root.
     const drive = !isAbsolute && /^[A-Za-z]:$/.test(segments[0] ?? '') ? segments.shift()! : null;
     const rooted = isAbsolute || drive !== null;
-    for (const part of target.replace(/\\/g, '/').split('/')) {
+    for (const part of trimmed.replace(/\\/g, '/').split('/')) {
       if (!part || part === '.') continue;
       if (part !== '..') segments.push(part);
       else if (segments.length > 0 && segments[segments.length - 1] !== '..') segments.pop();
@@ -803,6 +889,32 @@
     }
     const joined = [drive, ...segments].filter(Boolean).join('/');
     return isAbsolute ? `/${joined}` : joined;
+  }
+
+  /** `./x.md` / `../x.md` inside a doc are relative to that doc, not the workspace root. */
+  function resolveDocRelative(target: string): string {
+    if (!file || !/^\.\.?[\\/]/.test(target)) return target;
+    return resolveDocRelativePath(file.path, target);
+  }
+
+  function openDocImageInLightbox(src: string, alt: string) {
+    const gallery = docImageGallery;
+    const match = gallery.find((item) => item.url === src);
+    if (match) {
+      store.openLightbox(match, gallery);
+      return;
+    }
+    const single: Attachment = {
+      id: `doc-img:${src}`,
+      filename: basenameFromUrl(src),
+      original_name: alt.trim() || basenameFromUrl(src),
+      mime: 'image/png',
+      size: 0,
+      url: src,
+      is_image: true,
+      created_at: file?.modified_at ?? new Date().toISOString()
+    };
+    store.openLightbox(single, gallery.length > 0 ? [...gallery, single] : [single]);
   }
 
   async function copyCode(code: string, label = 'Code copied'): Promise<boolean> {
@@ -882,6 +994,10 @@
       onCopyCode: copyCode,
       onOpenFile: (filePath, lineStart, lineEnd) =>
         void store.openDocFile(resolveDocRelative(filePath), lineStart, lineEnd),
+      onOpenImage: (imgEl) => {
+        const src = imgEl.getAttribute('src') || imgEl.currentSrc || imgEl.src;
+        if (src) openDocImageInLightbox(src, imgEl.alt || '');
+      },
       onOpenUrl: (url) => {
         if (window.clankers?.openExternal) void window.clankers.openExternal(url);
         else window.open(url, '_blank', 'noopener,noreferrer');
@@ -1596,7 +1712,17 @@
                   class:targeted={composer?.slot === slot}
                   data-block-index={block.blockIndex}
                 >
-                  <div class="md-content block-body selectable">{@html block.html}</div>
+                  {#if block.kind === 'carousel' && block.slides && block.slides.length > 0}
+                    <div class="block-body">
+                      <MarkdownCarousel
+                        slides={block.slides}
+                        onOpenImage={openDocImageInLightbox}
+                        onMarkdownClick={handleRenderedClick}
+                      />
+                    </div>
+                  {:else}
+                    <div class="md-content block-body selectable">{@html block.html}</div>
+                  {/if}
                   <button
                     type="button"
                     class="block-comment-btn"
@@ -2267,6 +2393,13 @@
   .block-comment-btn:focus-visible {
     outline: 2px solid var(--focus-ring);
     outline-offset: 1px;
+  }
+
+  .doc-block.kind-carousel .block-comment-btn {
+    top: -10px;
+    right: 10px;
+    z-index: 2;
+    border: 1px solid var(--border-subtle);
   }
 
   @media (hover: none) {

@@ -46,6 +46,10 @@
     const current = store.lightboxAttachment;
     if (!current) return [];
 
+    if (store.lightboxGallery && store.lightboxGallery.some((a) => a.id === current.id)) {
+      return store.lightboxGallery;
+    }
+
     const all: Attachment[] = [
       ...store.messages.flatMap((m) => m.attachments.filter((a) => a.is_image)),
       ...store.activeChatScreenshots.map(screenshotToAttachment)
@@ -183,7 +187,7 @@
   }
 
   function close() {
-    store.lightboxAttachment = null;
+    store.closeLightbox();
   }
 
   function zoomIn() {

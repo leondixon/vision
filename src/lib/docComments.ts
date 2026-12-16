@@ -5,12 +5,14 @@ import {
   parseMarkdownPathRef,
   splitMarkdownIntoBlocks,
   stripMarkdownForPlainText,
-  type MarkdownDocBlock
+  type MarkdownCarouselSlide,
+  type MarkdownDocBlock,
+  type SplitMarkdownOptions
 } from './markdown';
 import type { AttachedContextItem, ChatMessage, DocComment } from './types';
 
 export { splitMarkdownIntoBlocks };
-export type { MarkdownDocBlock };
+export type { MarkdownCarouselSlide, MarkdownDocBlock, SplitMarkdownOptions };
 
 export function isMarkdownPath(path: string): boolean {
   return isMarkdownFilePath(path);

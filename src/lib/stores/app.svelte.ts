@@ -392,6 +392,17 @@ class AppStore {
   projectModalOpen = $state(false);
   editingProject = $state<Project | null>(null);
   lightboxAttachment = $state<Attachment | null>(null);
+  lightboxGallery = $state<Attachment[] | null>(null);
+
+  openLightbox(attachment: Attachment, gallery?: Attachment[]) {
+    this.lightboxGallery = gallery && gallery.length > 0 ? gallery : null;
+    this.lightboxAttachment = attachment;
+  }
+
+  closeLightbox() {
+    this.lightboxAttachment = null;
+    this.lightboxGallery = null;
+  }
   toasts = $state<Toast[]>([]);
   /** Center workspace: the chat transcript or the full-width Team feed. */
   workspaceView = $state<WorkspaceView>(AppStore.initialUiState.workspaceView);

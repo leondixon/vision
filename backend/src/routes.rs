@@ -925,6 +925,8 @@ struct ReadChatFileQuery {
     download: Option<String>,
     #[serde(default)]
     preview: Option<String>,
+    #[serde(default)]
+    from: Option<String>,
 }
 
 fn map_read_file_err(err: ReadMarkdownError) -> Response {
@@ -1021,7 +1023,15 @@ async fn serve_chat_file_raw(
     let workspace = resolve_chat_workspace(&state, &chat, &settings);
 
     let (resolved, mut file, meta, kind, mime) =
-        match markdown_files::open_chat_file_raw(&state.db, &chat.id, &workspace, &q.path).await {
+        match markdown_files::open_chat_file_raw(
+            &state.db,
+            &chat.id,
+            &workspace,
+            &q.path,
+            q.from.as_deref(),
+        )
+        .await
+        {
             Ok(v) => v,
             Err(e) => return map_read_file_err(e),
         };

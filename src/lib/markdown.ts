@@ -17,6 +17,8 @@ export interface RenderMarkdownOptions {
   enableMentions?: boolean;
   botNames?: string[];
   imageBaseUrl?: string;
+  /** Optional resolver for local/relative/file:// image paths (e.g. chat file raw URLs). */
+  resolveImageUrl?: (src: string) => string | null;
   contextRefs?: ContextRef[];
   matchedRefIndices?: Set<number>;
   /** Render bare external URLs and citation-style source links as compact grey domain chips. */
@@ -29,6 +31,7 @@ export interface MarkdownClickHandlers {
   onRunCode?: (code: string, buttonEl: HTMLButtonElement) => void;
   onOpenUrl?: (url: string, external: boolean) => void;
   onOpenFile?: (path: string, lineStart?: number, lineEnd?: number) => void;
+  onOpenImage?: (imgEl: HTMLImageElement) => void;
   onAnchor?: (id: string) => void;
   onOpenContextRef?: (index: number) => void;
 }
@@ -409,12 +412,32 @@ function slugifyHeading(plainText: string, usedIds: Map<string, number>): string
   return count === 0 ? base : `${base}-${count + 1}`;
 }
 
-function sanitizeImageSrc(raw: string, imageBaseUrl?: string): string | null {
-  const trimmed = unescapeBasicEntities(raw).trim();
-  if (!trimmed || /[\s"'<>]/.test(trimmed)) return null;
+function extractImageDestination(raw: string): string {
+  let dest = unescapeBasicEntities(raw).trim();
+  if (dest.startsWith('<') && dest.endsWith('>') && dest.length >= 2) {
+    return dest.slice(1, -1).trim();
+  }
+  const dqIdx = dest.indexOf(' "');
+  if (dqIdx > 0 && dest.endsWith('"')) {
+    return dest.slice(0, dqIdx).trim();
+  }
+  const sqIdx = dest.indexOf(" '");
+  if (sqIdx > 0 && dest.endsWith("'")) {
+    return dest.slice(0, sqIdx).trim();
+  }
+  return dest;
+}
+
+function sanitizeImageSrc(
+  raw: string,
+  imageBaseUrl?: string,
+  resolveImageUrl?: (src: string) => string | null
+): string | null {
+  const trimmed = extractImageDestination(raw);
+  if (!trimmed || CONTROL_CHARS_RE.test(trimmed) || /["'<>]/.test(trimmed)) return null;
 
   if (/^https?:\/\//i.test(trimmed)) {
-    return trimmed;
+    return /\s/.test(trimmed) ? null : trimmed;
   }
 
   if (
@@ -423,7 +446,7 @@ function sanitizeImageSrc(raw: string, imageBaseUrl?: string): string | null {
     return trimmed;
   }
 
-  if (trimmed.startsWith('/preview/') && !trimmed.includes('..')) {
+  if (trimmed.startsWith('/preview/') && !trimmed.includes('..') && !/\s/.test(trimmed)) {
     if (imageBaseUrl && /^https?:\/\//i.test(imageBaseUrl)) {
       const origin = imageBaseUrl.replace(/^(https?:\/\/[^/]+).*$/i, '$1');
       return `${origin}${trimmed}`;
@@ -431,8 +454,34 @@ function sanitizeImageSrc(raw: string, imageBaseUrl?: string): string | null {
     return trimmed;
   }
 
+  if (resolveImageUrl) {
+    if (/^file:\/\//i.test(trimmed)) {
+      const parsed = parseFileLinkHref(trimmed);
+      if (!parsed) return null;
+      const resolved = resolveImageUrl(parsed.filePath);
+      return resolved && !CONTROL_CHARS_RE.test(resolved) && !/["'<>]/.test(resolved)
+        ? resolved
+        : null;
+    }
+    if (!HAS_URL_SCHEME_RE.test(trimmed) && !trimmed.startsWith('//')) {
+      let decoded = trimmed;
+      try {
+        decoded = decodeURIComponent(trimmed);
+      } catch {
+        decoded = trimmed;
+      }
+      if (!CONTROL_CHARS_RE.test(decoded) && !/["'<>]/.test(decoded)) {
+        const resolved = resolveImageUrl(decoded);
+        if (resolved && !CONTROL_CHARS_RE.test(resolved) && !/["'<>]/.test(resolved)) {
+          return resolved;
+        }
+      }
+    }
+  }
+
   // Safe relative path (no scheme, no protocol-relative //, no root-absolute /, no traversal)
   if (
+    !/\s/.test(trimmed) &&
     !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed) &&
     !trimmed.startsWith('//') &&
     !trimmed.startsWith('/') &&
@@ -538,23 +587,36 @@ function replaceBareFileUrls(
   return cursor === 0 ? text : out + text.slice(cursor);
 }
 
+const MARKDOWN_IMAGE_RE =
+  /!\[([^\]]*)\]\((?:&lt;((?:(?!&lt;|&gt;)[^\n])+)&gt;|((?:[^()\n]|\([^()\n]*\))+))\)/g;
+
 const MARKDOWN_LINK_RE =
   /\[([^\]]+)\]\((?:&lt;((?:(?!&lt;|&gt;)[^\n])+)&gt;|((?:file:\/\/|(?:\/(?!\/)|~\/|\.\.?\/))(?:[^()\n]|\([^()\n]*\))+|https?:\/\/(?:[^()\s]|\([^()\s]*\))+|mailto:[^\s)]+|#[A-Za-z0-9_-]+|(?![a-z][a-z0-9+.-]*:(?!\d)|\/\/)(?:[^()\n]|\([^()\n]*\))+))\)/gi;
 
-function formatInline(text: string, imageBaseUrl?: string, inlineCodeRaw?: string[]): string {
+function formatInline(
+  text: string,
+  imageBaseUrl?: string,
+  inlineCodeRaw?: string[],
+  resolveImageUrl?: (src: string) => string | null
+): string {
   let out = text;
   const linkPlaceholders: string[] = [];
 
   // Images: ![alt](src) — processed before links
-  out = out.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (full, alt: string, src: string) => {
-    const safeSrc = sanitizeImageSrc(src, imageBaseUrl);
-    if (!safeSrc) return full;
-    const idx = linkPlaceholders.length;
-    linkPlaceholders.push(
-      `<img class="md-img" src="${escapeAttr(safeSrc)}" alt="${escapeAttr(unescapeBasicEntities(alt))}" loading="lazy">`
-    );
-    return `@@MDLINK_${idx}@@`;
-  });
+  out = out.replace(
+    MARKDOWN_IMAGE_RE,
+    (full, alt: string, bracketSrc: string | undefined, rawSrc: string | undefined) => {
+      const src = bracketSrc ?? rawSrc ?? '';
+      const safeSrc = sanitizeImageSrc(src, imageBaseUrl, resolveImageUrl);
+      if (!safeSrc) return full;
+      const idx = linkPlaceholders.length;
+      const cleanAlt = unescapeBasicEntities(alt);
+      linkPlaceholders.push(
+        `<img class="md-img" src="${escapeAttr(safeSrc)}" alt="${escapeAttr(cleanAlt)}" data-md-img="true" loading="lazy">`
+      );
+      return `@@MDLINK_${idx}@@`;
+    }
+  );
 
   // Markdown links: file://, http(s)://, mailto:, same-doc #anchor, or any relative/local file path
   // Supports angle-bracketed destinations (`<...>`) as well as spaces and balanced parens in file paths.
@@ -704,7 +766,8 @@ function renderListBlock(
   lines: string[],
   startIndex: number,
   imageBaseUrl?: string,
-  inlineCodeRaw?: string[]
+  inlineCodeRaw?: string[],
+  resolveImageUrl?: (src: string) => string | null
 ): { html: string; nextIndex: number } {
   interface ListFrame {
     indent: number;
@@ -752,9 +815,9 @@ function renderListBlock(
     const liHtml = taskMatch
       ? (() => {
           const checked = taskMatch[1].toLowerCase() === 'x';
-          return `<li class="task-list-item"><input type="checkbox" class="task-checkbox" disabled${checked ? ' checked' : ''}><span>${formatInline(taskMatch[2], imageBaseUrl, inlineCodeRaw)}</span>`;
+          return `<li class="task-list-item"><input type="checkbox" class="task-checkbox" disabled${checked ? ' checked' : ''}><span>${formatInline(taskMatch[2], imageBaseUrl, inlineCodeRaw, resolveImageUrl)}</span>`;
         })()
-      : `<li>${formatInline(body, imageBaseUrl, inlineCodeRaw)}`;
+      : `<li>${formatInline(body, imageBaseUrl, inlineCodeRaw, resolveImageUrl)}`;
 
     if (stack.length === 0) {
       parts.push(openListTag(tag, Boolean(taskMatch), startNum));
@@ -801,10 +864,36 @@ function renderListBlock(
   return { html: parts.join(''), nextIndex: i };
 }
 
+const GFM_ALERT_HEADER_RE = /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]$/i;
+
+const GFM_ALERT_META: Record<string, { label: string; icon: string }> = {
+  note: {
+    label: 'Note',
+    icon: '<svg class="md-alert-ico" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>'
+  },
+  tip: {
+    label: 'Tip',
+    icon: '<svg class="md-alert-ico" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5.7.7 1.3 1.5 1.5 2.5"/><path d="M9 18h6"/><path d="M10 22h4"/></svg>'
+  },
+  important: {
+    label: 'Important',
+    icon: '<svg class="md-alert-ico" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><path d="M12 7v4"/><path d="M12 15h.01"/></svg>'
+  },
+  warning: {
+    label: 'Warning',
+    icon: '<svg class="md-alert-ico" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>'
+  },
+  caution: {
+    label: 'Caution',
+    icon: '<svg class="md-alert-ico" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="7.86 2 16.14 2 22 7.86 22 16.14 16.14 22 7.86 22 2 16.14 2 7.86 7.86 2"/><line x1="12" x2="12" y1="8" y2="12"/><line x1="12" x2="12.01" y1="16" y2="16"/></svg>'
+  }
+};
+
 function renderBlocks(
   text: string,
   inlineCodeRaw: string[],
-  imageBaseUrl?: string
+  imageBaseUrl?: string,
+  resolveImageUrl?: (src: string) => string | null
 ): string {
   const lines = text.split('\n');
   const htmlParts: string[] = [];
@@ -848,7 +937,7 @@ function renderBlocks(
       );
       const id = slugifyHeading(plainHeading, usedHeadingIds);
       htmlParts.push(
-        `<h${level} id="${escapeAttr(id)}">${formatInline(rawContent, imageBaseUrl, inlineCodeRaw)}</h${level}>`
+        `<h${level} id="${escapeAttr(id)}">${formatInline(rawContent, imageBaseUrl, inlineCodeRaw, resolveImageUrl)}</h${level}>`
       );
       i += 1;
       continue;
@@ -870,7 +959,7 @@ function renderBlocks(
         .map((cell, idx) => {
           const align = alignments[idx] || 'left';
           const style = align !== 'left' ? ` style="text-align:${align}"` : '';
-          return `<th scope="col"${style}>${formatInline(cell, imageBaseUrl, inlineCodeRaw)}</th>`;
+          return `<th scope="col"${style}>${formatInline(cell, imageBaseUrl, inlineCodeRaw, resolveImageUrl)}</th>`;
         })
         .join('');
       const tbodyHtml = rows
@@ -879,7 +968,7 @@ function renderBlocks(
             .map((_, idx) => {
               const align = alignments[idx] || 'left';
               const style = align !== 'left' ? ` style="text-align:${align}"` : '';
-              return `<td${style}>${formatInline(row[idx] ?? '', imageBaseUrl, inlineCodeRaw)}</td>`;
+              return `<td${style}>${formatInline(row[idx] ?? '', imageBaseUrl, inlineCodeRaw, resolveImageUrl)}</td>`;
             })
             .join('');
           return `<tr>${tds}</tr>`;
@@ -891,22 +980,46 @@ function renderBlocks(
       continue;
     }
 
-    // Blockquote
+    // Blockquote (including GFM alerts: > [!NOTE], > [!TIP], > [!IMPORTANT], > [!WARNING], > [!CAUTION])
     if (BLOCKQUOTE_RE.test(line)) {
-      const quoteLines: string[] = [];
+      const rawQuoteLines: string[] = [];
       while (i < lines.length) {
         const m = lines[i].match(BLOCKQUOTE_RE);
         if (!m) break;
-        quoteLines.push(formatInline(m[1], imageBaseUrl, inlineCodeRaw));
+        rawQuoteLines.push(m[1]);
         i += 1;
       }
-      htmlParts.push(`<blockquote>${quoteLines.join('<br>')}</blockquote>`);
+      const alertMatch = rawQuoteLines[0]?.trim().match(GFM_ALERT_HEADER_RE);
+      if (alertMatch && rawQuoteLines.length > 1) {
+        const alertKey = alertMatch[1].toLowerCase();
+        const meta = GFM_ALERT_META[alertKey] ?? GFM_ALERT_META.note;
+        const bodyLines = rawQuoteLines
+          .slice(1)
+          .map((q) => formatInline(q, imageBaseUrl, inlineCodeRaw, resolveImageUrl));
+        htmlParts.push(
+          `<div class="md-alert md-alert-${alertKey}" role="note">` +
+            `<div class="md-alert-title">${meta.icon}<span>${meta.label}</span></div>` +
+            `<div class="md-alert-body">${bodyLines.join('<br>')}</div>` +
+            `</div>`
+        );
+      } else {
+        const quoteLines = rawQuoteLines.map((q) =>
+          formatInline(q, imageBaseUrl, inlineCodeRaw, resolveImageUrl)
+        );
+        htmlParts.push(`<blockquote>${quoteLines.join('<br>')}</blockquote>`);
+      }
       continue;
     }
 
     // Lists (nested ul/ol + task lists)
     if (LIST_ITEM_RE.test(line)) {
-      const { html, nextIndex } = renderListBlock(lines, i, imageBaseUrl, inlineCodeRaw);
+      const { html, nextIndex } = renderListBlock(
+        lines,
+        i,
+        imageBaseUrl,
+        inlineCodeRaw,
+        resolveImageUrl
+      );
       htmlParts.push(html);
       i = nextIndex;
       continue;
@@ -928,7 +1041,7 @@ function renderBlocks(
       ) {
         break;
       }
-      paraLines.push(formatInline(cur, imageBaseUrl, inlineCodeRaw));
+      paraLines.push(formatInline(cur, imageBaseUrl, inlineCodeRaw, resolveImageUrl));
       i += 1;
     }
     if (paraLines.length > 0) {
@@ -939,14 +1052,37 @@ function renderBlocks(
   return htmlParts.join('');
 }
 
-const FENCE_LINE_RE = /^[ \t]*```/gm;
-const FENCE_OPEN_LINE_RE = /^[ \t]*```/;
-const FENCE_CLOSE_LINE_RE = /^[ \t]*```[ \t]*$/;
+const FENCE_OPEN_FULL_RE = /^[ \t]*(`{3,})([^`]*)$/;
+
+function parseFenceOpenLine(line: string): { len: number; lang: string } | null {
+  const m = line.match(FENCE_OPEN_FULL_RE);
+  if (!m) return null;
+  const lang = m[2].trim().split(/\s+/)[0] ?? '';
+  return { len: m[1].length, lang };
+}
+
+function isFenceCloseLine(line: string, fenceLen: number): boolean {
+  const run = line.match(/^[ \t]*(`+)[ \t]*$/)?.[1].length ?? 0;
+  return run >= fenceLen;
+}
 
 export function closeOpenFence(text: string): string {
-  const fenceCount = text.match(FENCE_LINE_RE)?.length ?? 0;
-  if (fenceCount % 2 === 0) return text;
-  const fence = '```';
+  const lines = text.split('\n');
+  let activeFenceLen = 0;
+  for (const line of lines) {
+    if (activeFenceLen > 0) {
+      if (isFenceCloseLine(line, activeFenceLen)) {
+        activeFenceLen = 0;
+      }
+    } else {
+      const opened = parseFenceOpenLine(line);
+      if (opened) {
+        activeFenceLen = opened.len;
+      }
+    }
+  }
+  if (activeFenceLen === 0) return text;
+  const fence = '`'.repeat(activeFenceLen);
   return text.endsWith('\n') ? text + fence : `${text}\n${fence}`;
 }
 
@@ -974,7 +1110,7 @@ export function splitStreamingMarkdownBlocks(input: string): StreamingMarkdownBl
 
   const completed: string[] = [];
   let currentLines: string[] = [];
-  let inFence = false;
+  let fenceLen = 0;
   let currentIsList = false;
 
   const flushCurrent = () => {
@@ -990,10 +1126,10 @@ export function splitStreamingMarkdownBlocks(input: string): StreamingMarkdownBl
     const line = lines[i];
     const isLastElement = i === lines.length - 1;
 
-    if (inFence) {
+    if (fenceLen > 0) {
       currentLines.push(line);
-      if (FENCE_CLOSE_LINE_RE.test(line)) {
-        inFence = false;
+      if (isFenceCloseLine(line, fenceLen)) {
+        fenceLen = 0;
         if (!isLastElement) {
           flushCurrent();
         }
@@ -1001,11 +1137,12 @@ export function splitStreamingMarkdownBlocks(input: string): StreamingMarkdownBl
       continue;
     }
 
-    if (FENCE_OPEN_LINE_RE.test(line)) {
+    const opened = parseFenceOpenLine(line);
+    if (opened) {
       if (currentLines.length > 0) {
         flushCurrent();
       }
-      inFence = true;
+      fenceLen = opened.len;
       currentLines = [line];
       continue;
     }
@@ -1179,6 +1316,159 @@ async function runCopyWithFeedback(
   );
 }
 
+const CAROUSEL_SLIDE_SEP_RE = /^\s*<!--\s*slide\s*-->\s*$/i;
+const STANDALONE_IMAGE_RE =
+  /^!\[([^\]]*)\]\((?:<([^>\n]+)>|((?:[^()\n]|\([^()\n]*\))+))\)$/;
+
+export interface MarkdownCarouselSlide {
+  raw: string;
+  html: string;
+  image?: {
+    src: string;
+    rawSrc: string;
+    alt: string;
+  };
+}
+
+export function splitCarouselSlides(rawBody: string): string[] {
+  const lines = rawBody.replace(/\r\n/g, '\n').split('\n');
+  const slides: string[] = [];
+  let current: string[] = [];
+  let nestedFenceLen = 0;
+
+  for (const line of lines) {
+    if (nestedFenceLen > 0) {
+      current.push(line);
+      if (isFenceCloseLine(line, nestedFenceLen)) {
+        nestedFenceLen = 0;
+      }
+      continue;
+    }
+    const opened = parseFenceOpenLine(line);
+    if (opened) {
+      nestedFenceLen = opened.len;
+      current.push(line);
+      continue;
+    }
+    if (CAROUSEL_SLIDE_SEP_RE.test(line)) {
+      const joined = current.join('\n').trim();
+      if (joined) slides.push(joined);
+      current = [];
+      continue;
+    }
+    current.push(line);
+  }
+
+  const tail = current.join('\n').trim();
+  if (tail) slides.push(tail);
+  return slides;
+}
+
+export function parseCarouselSlides(
+  rawBody: string,
+  options?: Pick<RenderMarkdownOptions, 'imageBaseUrl' | 'resolveImageUrl' | 'domainChips'>
+): MarkdownCarouselSlide[] {
+  return splitCarouselSlides(rawBody).map((slideRaw) => {
+    const trimmed = slideRaw.trim();
+    const imgMatch = !trimmed.includes('\n') ? trimmed.match(STANDALONE_IMAGE_RE) : null;
+    if (imgMatch) {
+      const alt = imgMatch[1] ?? '';
+      const rawDest = imgMatch[2] ?? imgMatch[3] ?? '';
+      const safeSrc = sanitizeImageSrc(rawDest, options?.imageBaseUrl, options?.resolveImageUrl);
+      if (safeSrc) {
+        const cleanDest = extractImageDestination(rawDest);
+        const captionHtml = alt.trim()
+          ? `<figcaption class="md-figure-caption">${escapeHtml(alt.trim())}</figcaption>`
+          : '';
+        return {
+          raw: slideRaw,
+          html: `<figure class="md-figure"><img class="md-img" src="${escapeAttr(safeSrc)}" alt="${escapeAttr(alt)}" data-md-img="true" loading="lazy">${captionHtml}</figure>`,
+          image: {
+            src: safeSrc,
+            rawSrc: cleanDest,
+            alt
+          }
+        };
+      }
+    }
+    return {
+      raw: slideRaw,
+      html: renderCore(slideRaw, options)
+    };
+  });
+}
+
+function renderCarouselBlock(rawBody: string, options?: RenderMarkdownOptions): string {
+  const slides = parseCarouselSlides(rawBody, {
+    imageBaseUrl: options?.imageBaseUrl,
+    resolveImageUrl: options?.resolveImageUrl,
+    domainChips: options?.domainChips
+  });
+  if (slides.length === 0) return '';
+
+  const slidesHtml = slides
+    .map(
+      (slide, idx) =>
+        `<div class="md-carousel-slide${idx === 0 ? ' is-active' : ''}" data-slide-index="${idx}"${idx === 0 ? '' : ' hidden'}>${slide.html}</div>`
+    )
+    .join('');
+
+  if (slides.length === 1) {
+    return `<div class="md-carousel is-single" data-md-carousel="true" data-active-slide="0">${slidesHtml}</div>`;
+  }
+
+  const dotsHtml = slides
+    .map(
+      (_, idx) =>
+        `<button type="button" class="md-carousel-dot${idx === 0 ? ' is-active' : ''}" data-carousel-goto="${idx}" aria-label="Go to slide ${idx + 1}" aria-pressed="${idx === 0 ? 'true' : 'false'}"></button>`
+    )
+    .join('');
+
+  return (
+    `<div class="md-carousel" data-md-carousel="true" data-active-slide="0" data-slide-count="${slides.length}">` +
+    `<div class="md-carousel-track">${slidesHtml}</div>` +
+    `<div class="md-carousel-controls">` +
+    `<button type="button" class="md-carousel-nav" data-carousel-step="-1" aria-label="Previous slide">‹ Prev</button>` +
+    `<div class="md-carousel-dots">${dotsHtml}</div>` +
+    `<span class="md-carousel-counter">1 / ${slides.length}</span>` +
+    `<button type="button" class="md-carousel-nav" data-carousel-step="1" aria-label="Next slide">Next ›</button>` +
+    `</div>` +
+    `</div>`
+  );
+}
+
+function extractFencedBlocks(
+  text: string,
+  onBlock: (lang: string, body: string) => string
+): string {
+  const lines = text.split('\n');
+  const out: string[] = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const opened = parseFenceOpenLine(lines[i]);
+    if (!opened) {
+      out.push(lines[i]);
+      i += 1;
+      continue;
+    }
+    const bodyLines: string[] = [];
+    i += 1;
+    while (i < lines.length && !isFenceCloseLine(lines[i], opened.len)) {
+      bodyLines.push(lines[i]);
+      i += 1;
+    }
+    if (i < lines.length) {
+      i += 1; // consume closing fence
+    }
+    out.push('');
+    out.push(onBlock(opened.lang, bodyLines.join('\n')));
+    out.push('');
+  }
+
+  return out.join('\n');
+}
+
 function renderCore(input: string, options?: RenderMarkdownOptions): string {
   if (!input) return '';
   const prevDomainChips = renderDomainChips;
@@ -1199,12 +1489,16 @@ function renderCoreInner(input: string, options?: RenderMarkdownOptions): string
   // snap into a code block when it closes; closing it early keeps layout stable.
   text = closeOpenFence(text);
 
-  // 1. Protect fenced code blocks FIRST so inner content is untouched by inline/block formatting
+  // 1. Protect fenced code blocks & carousel blocks FIRST so inner content is untouched by outer formatting
   const codeBlocks: string[] = [];
-  text = text.replace(/```([\w.+-]*)[ \t]*\n([\s\S]*?)```/g, (_m, lang: string, code: string) => {
+  text = extractFencedBlocks(text, (lang, code) => {
     const idx = codeBlocks.length;
-    codeBlocks.push(renderCodeBlock(lang, code.replace(/\n$/, '')));
-    return `\n\n@@CODEBLOCK_${idx}@@\n\n`;
+    if (lang.toLowerCase() === 'carousel') {
+      codeBlocks.push(renderCarouselBlock(code, options));
+    } else {
+      codeBlocks.push(renderCodeBlock(lang, code));
+    }
+    return `@@CODEBLOCK_${idx}@@`;
   });
 
   // 2. Protect inline code BEFORE escaping and before bold/italic/strikethrough/mentions
@@ -1335,7 +1629,7 @@ function renderCoreInner(input: string, options?: RenderMarkdownOptions): string
   }
 
   // 5. Render blocks and inline formatting
-  let html = renderBlocks(text, inlineCodeRaw, options?.imageBaseUrl);
+  let html = renderBlocks(text, inlineCodeRaw, options?.imageBaseUrl, options?.resolveImageUrl);
 
   // 6. Restore placeholders (use callback to avoid $-replacement issues)
   ctxRefPlaceholders.forEach((pill, idx) => {
@@ -1357,13 +1651,24 @@ function renderCoreInner(input: string, options?: RenderMarkdownOptions): string
 export function extractMarkdownHeadings(input: string): MarkdownHeading[] {
   if (!input) return [];
   const normalized = input.replace(/\r\n/g, '\n');
-  // Strip fenced code blocks so `#` comments inside code are never treated as headings
-  const withoutFences = normalized.replace(/```[\w.+-]*[ \t]*\n[\s\S]*?```/g, '\n');
-  const lines = withoutFences.split('\n');
+  // Strip fenced blocks (including 4+ backtick fences) so `#` lines inside them are never headings
+  const lines = normalized.split('\n');
   const usedIds = new Map<string, number>();
   const headings: MarkdownHeading[] = [];
+  let activeFenceLen = 0;
 
   for (const line of lines) {
+    if (activeFenceLen > 0) {
+      if (isFenceCloseLine(line, activeFenceLen)) {
+        activeFenceLen = 0;
+      }
+      continue;
+    }
+    const opened = parseFenceOpenLine(line);
+    if (opened) {
+      activeFenceLen = opened.len;
+      continue;
+    }
     const trimmed = line.trim();
     const match = trimmed.match(HEADING_RE);
     if (!match) continue;
@@ -1382,6 +1687,7 @@ export type MarkdownDocBlockKind =
   | 'paragraph'
   | 'list'
   | 'code'
+  | 'carousel'
   | 'blockquote'
   | 'table'
   | 'hr';
@@ -1398,26 +1704,25 @@ export interface MarkdownDocBlock {
   headingId: string | null;
   raw: string;
   html: string;
+  /** Parsed slides when `kind === 'carousel'`. */
+  slides?: MarkdownCarouselSlide[];
 }
 
-const BLOCK_FENCE_OPEN_RE = /^[ \t]*(`{3,})[^`]*$/;
-
-/** Backtick count of an opening fence line (info string allowed, no further backticks), else 0. */
-function fenceOpenLength(line: string): number {
-  return line.match(BLOCK_FENCE_OPEN_RE)?.[1].length ?? 0;
-}
-
-function isFenceClose(line: string, fenceLen: number): boolean {
-  const run = line.match(/^[ \t]*(`+)[ \t]*$/)?.[1].length ?? 0;
-  return run >= fenceLen;
-}
 const BLOCK_QUOTE_RE = /^\s*>/;
+
+export interface SplitMarkdownOptions {
+  imageBaseUrl?: string;
+  resolveImageUrl?: (src: string) => string | null;
+}
 
 /**
  * Splits a document into top-level blocks mirroring how `renderMarkdown` groups lines,
  * with exact 1-based line ranges so inline comments can anchor deterministically.
  */
-export function splitMarkdownIntoBlocks(content: string): MarkdownDocBlock[] {
+export function splitMarkdownIntoBlocks(
+  content: string,
+  options?: SplitMarkdownOptions
+): MarkdownDocBlock[] {
   if (!content) return [];
   const lines = content.replace(/\r\n/g, '\n').split('\n');
   const blocks: MarkdownDocBlock[] = [];
@@ -1426,9 +1731,19 @@ export function splitMarkdownIntoBlocks(content: string): MarkdownDocBlock[] {
   let currentHeadingId: string | null = null;
   let i = 0;
 
-  const pushBlock = (kind: MarkdownDocBlockKind, start: number, end: number) => {
+  const renderOpts =
+    options?.imageBaseUrl || options?.resolveImageUrl
+      ? { imageBaseUrl: options.imageBaseUrl, resolveImageUrl: options.resolveImageUrl }
+      : undefined;
+
+  const pushBlock = (
+    kind: MarkdownDocBlockKind,
+    start: number,
+    end: number,
+    slides?: MarkdownCarouselSlide[]
+  ) => {
     const raw = lines.slice(start, end + 1).join('\n');
-    let html = renderMarkdown(raw);
+    let html = kind === 'carousel' ? '' : renderMarkdown(raw, renderOpts);
     if (kind === 'heading') {
       const match = raw.trim().match(HEADING_RE);
       const plain = match ? stripInlineSyntaxForPlainText(match[2].trim()) : '';
@@ -1446,7 +1761,8 @@ export function splitMarkdownIntoBlocks(content: string): MarkdownDocBlock[] {
       heading: currentHeading,
       headingId: currentHeadingId,
       raw,
-      html
+      html,
+      ...(slides ? { slides } : {})
     });
   };
 
@@ -1458,14 +1774,22 @@ export function splitMarkdownIntoBlocks(content: string): MarkdownDocBlock[] {
       continue;
     }
 
-    const fenceLen = fenceOpenLength(line);
-    if (fenceLen > 0) {
+    const openedFence = parseFenceOpenLine(line);
+    if (openedFence) {
       const start = i;
       i += 1;
-      while (i < lines.length && !isFenceClose(lines[i], fenceLen)) i += 1;
+      while (i < lines.length && !isFenceCloseLine(lines[i], openedFence.len)) i += 1;
+      const closed = i < lines.length;
       const end = Math.min(i, lines.length - 1);
       i = end + 1;
-      pushBlock('code', start, end);
+      if (openedFence.lang.toLowerCase() === 'carousel') {
+        const bodyEnd = closed ? end : end + 1;
+        const body = lines.slice(start + 1, bodyEnd).join('\n');
+        const slides = parseCarouselSlides(body, renderOpts);
+        pushBlock('carousel', start, end, slides);
+      } else {
+        pushBlock('code', start, end);
+      }
       continue;
     }
 
@@ -1486,7 +1810,7 @@ export function splitMarkdownIntoBlocks(content: string): MarkdownDocBlock[] {
       i += 2;
       while (i < lines.length) {
         const row = lines[i].trim();
-        if (!row || !row.includes('|') || fenceOpenLength(lines[i]) > 0) break;
+        if (!row || !row.includes('|') || parseFenceOpenLine(lines[i]) !== null) break;
         i += 1;
       }
       pushBlock('table', start, i - 1);
@@ -1529,7 +1853,7 @@ export function splitMarkdownIntoBlocks(content: string): MarkdownDocBlock[] {
       const curTrim = cur.trim();
       if (
         !curTrim ||
-        fenceOpenLength(cur) > 0 ||
+        parseFenceOpenLine(cur) !== null ||
         HR_RE.test(curTrim) ||
         HEADING_RE.test(curTrim) ||
         BLOCK_QUOTE_RE.test(cur) ||
@@ -1550,12 +1874,65 @@ export function stripMarkdownForPlainText(raw: string): string {
   return stripInlineSyntaxForPlainText(raw);
 }
 
+function setDomCarouselSlide(carousel: HTMLElement, nextIndex: number) {
+  const slides = Array.from(carousel.querySelectorAll<HTMLElement>(':scope > .md-carousel-track > .md-carousel-slide'));
+  if (slides.length === 0) return;
+  const clamped = ((nextIndex % slides.length) + slides.length) % slides.length;
+  carousel.dataset.activeSlide = String(clamped);
+  slides.forEach((slide, idx) => {
+    const active = idx === clamped;
+    slide.classList.toggle('is-active', active);
+    slide.hidden = !active;
+  });
+  const dots = carousel.querySelectorAll<HTMLButtonElement>(':scope > .md-carousel-controls .md-carousel-dot');
+  dots.forEach((dot, idx) => {
+    const active = idx === clamped;
+    dot.classList.toggle('is-active', active);
+    dot.setAttribute('aria-pressed', active ? 'true' : 'false');
+  });
+  const counter = carousel.querySelector<HTMLElement>(':scope > .md-carousel-controls .md-carousel-counter');
+  if (counter) counter.textContent = `${clamped + 1} / ${slides.length}`;
+}
+
 export function handleMarkdownClickEvent(
   e: MouseEvent,
   handlers: MarkdownClickHandlers
 ): boolean {
   const target = e.target as HTMLElement | null;
   if (!target) return false;
+
+  const carouselNav = target.closest<HTMLButtonElement>('button[data-carousel-step]');
+  if (carouselNav) {
+    const carousel = carouselNav.closest<HTMLElement>('[data-md-carousel="true"]');
+    if (carousel) {
+      e.preventDefault();
+      e.stopPropagation();
+      const current = Number.parseInt(carousel.dataset.activeSlide ?? '0', 10) || 0;
+      const step = Number.parseInt(carouselNav.dataset.carouselStep ?? '0', 10) || 0;
+      setDomCarouselSlide(carousel, current + step);
+      return true;
+    }
+  }
+
+  const carouselDot = target.closest<HTMLButtonElement>('button[data-carousel-goto]');
+  if (carouselDot) {
+    const carousel = carouselDot.closest<HTMLElement>('[data-md-carousel="true"]');
+    if (carousel) {
+      e.preventDefault();
+      e.stopPropagation();
+      const idx = Number.parseInt(carouselDot.dataset.carouselGoto ?? '0', 10) || 0;
+      setDomCarouselSlide(carousel, idx);
+      return true;
+    }
+  }
+
+  const imgEl = target.closest<HTMLImageElement>('img[data-md-img="true"]');
+  if (imgEl && handlers.onOpenImage) {
+    e.preventDefault();
+    e.stopPropagation();
+    handlers.onOpenImage(imgEl);
+    return true;
+  }
 
   const ctxRefBtn = target.closest<HTMLButtonElement>('button.inline-ctx-ref[data-ctx-ref-idx]');
   if (ctxRefBtn) {
@@ -1705,11 +2082,20 @@ export function getMarkdownCacheSize(): number {
 
 export function renderMarkdown(
   input: string,
-  options?: { imageBaseUrl?: string; cache?: boolean; domainChips?: boolean }
+  options?: {
+    imageBaseUrl?: string;
+    resolveImageUrl?: (src: string) => string | null;
+    cache?: boolean;
+    domainChips?: boolean;
+  }
 ): string {
   if (!input) return '';
-  const coreOptions = { imageBaseUrl: options?.imageBaseUrl, domainChips: options?.domainChips };
-  if (options?.cache === false) {
+  const coreOptions = {
+    imageBaseUrl: options?.imageBaseUrl,
+    resolveImageUrl: options?.resolveImageUrl,
+    domainChips: options?.domainChips
+  };
+  if (options?.cache === false || options?.resolveImageUrl) {
     return renderCore(stripAcpActivityMarkers(input), coreOptions);
   }
   const base = options?.imageBaseUrl ?? '';

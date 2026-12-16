@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { api } from '../../api';
   import { handleMarkdownClickEvent, renderMarkdown, splitStreamingMarkdownBlocks } from '../../markdown';
   import { store } from '../../stores/app.svelte';
   import { terminalStore } from '../../stores/terminal.svelte';
@@ -18,7 +19,21 @@
 
   let contentEl = $state<HTMLDivElement | null>(null);
 
-  const renderedHtml = $derived(streaming ? '' : renderMarkdown(content, { domainChips: true }));
+  const resolveMessageImageUrl = $derived.by(() => {
+    const cid = chatId || store.activeChatId;
+    if (!cid) return undefined;
+    return (rawSrc: string): string | null => {
+      const trimmed = rawSrc.trim();
+      if (!trimmed) return null;
+      return api.getChatFileRawUrl(cid, trimmed);
+    };
+  });
+
+  const renderedHtml = $derived(
+    streaming
+      ? ''
+      : renderMarkdown(content, { domainChips: true, resolveImageUrl: resolveMessageImageUrl })
+  );
 
   // Streaming: finished top-level blocks keep their rendered HTML (and DOM) across tokens;
   // only the growing tail re-renders. renderMarkdown strips ACP markers itself, so feed raw text.
@@ -27,15 +42,31 @@
     streaming ? splitStreamingMarkdownBlocks(content) : { completed: [], tail: '' }
   );
   const streamCompletedHtml = $derived.by(() => {
+    const resolver = resolveMessageImageUrl;
     const next = streamBlocks.completed.map((text, i) => {
       const prev = streamBlockCache[i];
-      return prev && prev.text === text ? prev : { text, html: renderMarkdown(text, { cache: false, domainChips: true }) };
+      return prev && prev.text === text
+        ? prev
+        : {
+            text,
+            html: renderMarkdown(text, {
+              cache: false,
+              domainChips: true,
+              resolveImageUrl: resolver
+            })
+          };
     });
     streamBlockCache = next;
     return next;
   });
   const streamTailHtml = $derived(
-    streaming && streamBlocks.tail ? renderMarkdown(streamBlocks.tail, { cache: false, domainChips: true }) : ''
+    streaming && streamBlocks.tail
+      ? renderMarkdown(streamBlocks.tail, {
+          cache: false,
+          domainChips: true,
+          resolveImageUrl: resolveMessageImageUrl
+        })
+      : ''
   );
   const hasStreamText = $derived(
     streaming && (streamTailHtml.length > 0 || streamCompletedHtml.some((b) => b.html.length > 0))
@@ -88,6 +119,29 @@
     handleMarkdownClickEvent(e, {
       onOpenFile: (filePath, lineStart, lineEnd) =>
         void store.openDocFile(filePath, lineStart, lineEnd),
+      onOpenImage: (imgEl) => {
+        const src = imgEl.getAttribute('src') || imgEl.currentSrc || imgEl.src;
+        if (!src) return;
+        const containerImgs = Array.from(
+          contentEl?.querySelectorAll<HTMLImageElement>('img[data-md-img="true"]') ?? [imgEl]
+        );
+        const gallery = containerImgs.map((el, idx) => {
+          const url = el.getAttribute('src') || el.currentSrc || el.src;
+          const label = el.alt?.trim() || `Image ${idx + 1}`;
+          return {
+            id: `msg-img:${messageId}:${idx}:${url}`,
+            filename: label,
+            original_name: label,
+            mime: 'image/png',
+            size: 0,
+            url,
+            is_image: true,
+            created_at: new Date().toISOString()
+          };
+        });
+        const target = gallery.find((item) => item.url === src) ?? gallery[0];
+        if (target) store.openLightbox(target, gallery);
+      },
       onRunCode: (code, btnEl) => {
         const blocks = Array.from(contentEl?.querySelectorAll<HTMLElement>('.code-block') ?? []);
         const blockEl = btnEl.closest<HTMLElement>('.code-block');
