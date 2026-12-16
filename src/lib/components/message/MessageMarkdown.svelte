@@ -144,17 +144,15 @@
         const target = gallery.find((item) => item.url === src) ?? gallery[0];
         if (target) store.openLightbox(target, gallery);
       },
-      onRunCode: (code, btnEl) => {
-        const blocks = Array.from(contentEl?.querySelectorAll<HTMLElement>('.code-block') ?? []);
-        const blockEl = btnEl.closest<HTMLElement>('.code-block');
-        const blockIndex = blockEl ? Math.max(0, blocks.indexOf(blockEl)) : 0;
-        void terminalStore.runInlineCommand({
-          messageId,
-          blockIndex,
-          code,
-          chatId: chatId || null
-        });
-      },
+      // Inline runs only render inside a chat's MessageItem; without a chat the PTY would run unseen.
+      onRunCode: chatId
+        ? (code, btnEl) => {
+            const blocks = Array.from(contentEl?.querySelectorAll<HTMLElement>('.code-block') ?? []);
+            const blockEl = btnEl.closest<HTMLElement>('.code-block');
+            const blockIndex = blockEl ? Math.max(0, blocks.indexOf(blockEl)) : 0;
+            void terminalStore.runInlineCommand({ messageId, blockIndex, code, chatId });
+          }
+        : undefined,
       onCopyCode: async (code) => {
         const ok = await writeClipboard(code);
         if (ok) store.showToast('Code copied', { variant: 'success' });
@@ -175,7 +173,11 @@
   {#if hasStreamText}
     <!-- svelte-ignore a11y_click_events_have_key_events -->
     <!-- svelte-ignore a11y_no_static_element_interactions -->
-    <div class="md-content assistant-content selectable" onclick={handleMarkdownClick}>
+    <div
+      class="md-content assistant-content selectable"
+      class:no-run={!chatId}
+      onclick={handleMarkdownClick}
+    >
       {#each streamCompletedHtml as block, idx (idx)}{@html block.html}{/each}{@html streamTailHtml}
     </div>
   {/if}
@@ -185,6 +187,7 @@
   <div
     bind:this={contentEl}
     class="md-content assistant-content selectable"
+    class:no-run={!chatId}
     onclick={handleMarkdownClick}
   >
     {@html renderedHtml}
@@ -192,6 +195,10 @@
 {/if}
 
 <style>
+  .no-run :global(.code-run-btn) {
+    display: none;
+  }
+
   /* Rich-markdown rules below are global so ChatView's live streaming text renders identically. */
   .assistant-content {
     min-width: 0;
