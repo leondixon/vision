@@ -1,5 +1,6 @@
 mod acp_manager;
 mod agent_registry;
+mod agent_updates;
 mod approval_gate;
 mod change_guide;
 mod db;

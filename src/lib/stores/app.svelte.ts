@@ -1,4 +1,5 @@
 import { api, initApiBase } from '../api';
+import { summarizeUpdateOutcomes } from '../agentUpdates';
 import {
   extractChatDefaults,
   loadLastChatDefaults,
@@ -133,6 +134,7 @@ import { teamStore } from './team.svelte';
 import type { TeamActionCard } from '../teamTypes';
 import type {
   AgentStatusView,
+  AgentUpdatesStatusResponse,
   AntigravityUsageResponse,
   AppSettings,
   ApprovalRequestRecord,
@@ -294,6 +296,9 @@ class AppStore {
 
   // ACP Agents, streaming artifacts, permissions, approvals, context & diffs
   agents = $state<AgentStatusView[]>([]);
+  agentUpdates = $state<AgentUpdatesStatusResponse | null>(null);
+  updatingAgents = $state(false);
+  private agentUpdatesPollTimer: ReturnType<typeof setInterval> | null = null;
   activeStreams = $state<ChatStreamMap>({});
   queuedMessagesByChat = $state<MessageQueueMap>({});
   creatingChat = $state(false);
@@ -1350,6 +1355,8 @@ class AppStore {
 
         // Load agents, pending permissions/approvals, integrations & models in background
         void this.refreshAgents();
+        void this.refreshAgentUpdates(false);
+        this.startAgentUpdatesPolling();
         void this.refreshPermissions();
         void this.refreshApprovals();
         void this.refreshExternalStatus();
@@ -3161,12 +3168,49 @@ class AppStore {
     }
   }
 
+  private startAgentUpdatesPolling() {
+    if (typeof window === 'undefined' || this.agentUpdatesPollTimer !== null) return;
+    this.agentUpdatesPollTimer = setInterval(() => {
+      if (!this.updatingAgents) {
+        void this.refreshAgentUpdates(false);
+      }
+    }, 30 * 60 * 1000);
+  }
+
+  async refreshAgentUpdates(refresh = false) {
+    try {
+      this.agentUpdates = await api.getAgentUpdates(refresh);
+    } catch {
+      // ignore background error (e.g. offline)
+    }
+  }
+
+  async updateOutdatedAgents(agentIds?: string[]) {
+    if (this.updatingAgents) return;
+    this.updatingAgents = true;
+    try {
+      const res = await api.updateAgents(agentIds);
+      this.agentUpdates = res.status;
+      const summary = summarizeUpdateOutcomes(res.outcomes);
+      this.showToast(summary.message, { variant: summary.variant });
+      if (res.outcomes.some((o) => o.success)) {
+        void this.refreshIntegrations();
+        void this.refreshProviderModels(true);
+      }
+    } catch (e: any) {
+      this.showToast(e?.message || 'Failed to update ACP agents', { variant: 'error' });
+    } finally {
+      this.updatingAgents = false;
+    }
+  }
+
   async upsertAgent(req: UpsertAgentRequest): Promise<AgentStatusView> {
     const exists = this.agents.some((a) => a.id === req.id);
     const saved = exists
       ? await api.updateAgent(req.id, req)
       : await api.createAgent(req);
     await this.refreshAgents();
+    void this.refreshAgentUpdates(true);
     this.showToast(`Saved agent "${saved.name}"`);
     return saved;
   }

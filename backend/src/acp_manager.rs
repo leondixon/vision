@@ -818,6 +818,33 @@ impl AcpSessionManager {
         count.max(db_removed)
     }
 
+    /// Evicts idle cached ACP subprocesses for a given `agent_id` (e.g. after updating the CLI)
+    /// without interrupting any actively streaming session and while preserving persisted session
+    /// IDs so the next turn resumes cleanly on the updated binary.
+    pub async fn evict_idle_agent_sessions(&self, agent_id: &str) -> usize {
+        let idle_sessions: Vec<Arc<Mutex<LiveAcpSession>>> = {
+            let mut guard = self.sessions.lock().await;
+            let keys: Vec<SessionKey> = guard
+                .iter()
+                .filter(|(k, sess)| k.agent_id == agent_id && sess.try_lock().is_ok())
+                .map(|(k, _)| k.clone())
+                .collect();
+            let mut list = Vec::new();
+            for k in keys {
+                if let Some(sess) = guard.remove(&k) {
+                    list.push(sess);
+                }
+            }
+            list
+        };
+        let count = idle_sessions.len();
+        for sess in idle_sessions {
+            let mut guard = sess.lock().await;
+            let _ = guard.child.kill().await;
+        }
+        count
+    }
+
     #[cfg(test)]
     pub async fn get_live_session_id(
         &self,

@@ -1,6 +1,7 @@
 import type {
   ActiveStreamSnapshot,
   AgentStatusView,
+  AgentUpdatesStatusResponse,
   AntigravityUsageResponse,
   AppSettings,
   ApprovalRequestRecord,
@@ -39,6 +40,7 @@ import type {
   TerminalBufferResponse,
   TerminalSessionInfo,
   ToolCallRecord,
+  UpdateAgentsResponse,
   UpdateDocCommentInput,
   UpsertAgentRequest
 } from './types';
@@ -416,6 +418,13 @@ export const api = {
 
   // Agents Registry
   listAgents: () => req<AgentStatusView[]>('/api/agents'),
+  getAgentUpdates: (refresh = false) =>
+    req<AgentUpdatesStatusResponse>(`/api/agents/updates?refresh=${refresh ? 'true' : 'false'}`),
+  updateAgents: (agentIds?: string[]) =>
+    req<UpdateAgentsResponse>('/api/agents/updates', {
+      method: 'POST',
+      body: JSON.stringify(agentIds && agentIds.length > 0 ? { agent_ids: agentIds } : {})
+    }),
   createAgent: (body: UpsertAgentRequest) =>
     req<AgentStatusView>('/api/agents', { method: 'POST', body: JSON.stringify(body) }),
   updateAgent: (id: string, body: UpsertAgentRequest) =>

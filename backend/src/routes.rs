@@ -1,5 +1,6 @@
 use crate::acp_manager::{AcpSessionManager, AcpStreamEvent, AcpTurnRequest, SessionTokenInfo, SessionTokenStore};
 use crate::agent_registry::AgentRegistry;
+use crate::agent_updates::{AgentUpdateService, UpdateAgentsReq, UpdateAgentsResponse};
 use crate::approval_gate::{ApprovalGate, ApprovalOutcome};
 use crate::change_guide;
 use crate::db::Database;
@@ -57,6 +58,7 @@ pub struct AppState {
     pub db: Database,
     pub active_streams: Arc<Mutex<HashMap<String, ActiveStreamEntry>>>,
     pub agents: AgentRegistry,
+    pub agent_updates: AgentUpdateService,
     pub acp_manager: AcpSessionManager,
     pub events: EventHub,
     pub session_tokens: SessionTokenStore,
@@ -100,10 +102,12 @@ impl AppState {
         );
         let team = crate::team::runner::TeamRunner::with_data_dir(&data_dir);
         let terminals = TerminalManager::new(events.clone());
+        let agent_updates = AgentUpdateService::new();
         Self {
             db,
             active_streams: Arc::new(Mutex::new(HashMap::new())),
             agents,
+            agent_updates,
             acp_manager,
             events,
             session_tokens,
@@ -124,6 +128,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/streams", get(list_active_streams))
         // Agents
         .route("/api/agents", get(list_agents).post(create_agent))
+        .route(
+            "/api/agents/updates",
+            get(get_agent_updates).post(run_agent_updates),
+        )
         .route(
             "/api/agents/{id}",
             patch(update_agent).delete(delete_agent),
@@ -331,6 +339,45 @@ async fn list_agents(
         }
     }
     Json(list).into_response()
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct AgentUpdatesQuery {
+    #[serde(default)]
+    refresh: bool,
+}
+
+async fn get_agent_updates(
+    State(state): State<AppState>,
+    Query(q): Query<AgentUpdatesQuery>,
+) -> Response {
+    let settings = state.db.get_settings().unwrap_or_default();
+    let status = state
+        .agent_updates
+        .check_updates(&state.agents, &settings, q.refresh)
+        .await;
+    Json(status).into_response()
+}
+
+async fn run_agent_updates(
+    State(state): State<AppState>,
+    payload: Option<Json<UpdateAgentsReq>>,
+) -> Response {
+    let req = payload.map(|Json(r)| r).unwrap_or_default();
+    let settings = state.db.get_settings().unwrap_or_default();
+    let (outcomes, updated_ids, status) = state
+        .agent_updates
+        .run_updates(&state.agents, &settings, &req.agent_ids)
+        .await;
+
+    for id in &updated_ids {
+        let _ = state.acp_manager.evict_idle_agent_sessions(id).await;
+        if id == "agy" {
+            let _ = integrations::evict_idle_acp_workers().await;
+        }
+    }
+
+    Json(UpdateAgentsResponse { outcomes, status }).into_response()
 }
 
 async fn create_agent(

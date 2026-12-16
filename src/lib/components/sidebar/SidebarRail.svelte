@@ -1,7 +1,9 @@
 <script lang="ts">
-  import { PanelLeftOpen, Plus, Search, Settings, Users } from 'lucide-svelte';
+  import { Loader2, PanelLeftOpen, Plus, Search, Settings, Users } from 'lucide-svelte';
+  import BrandLogo from '../BrandLogo.svelte';
   import ChatStatusIcon from '../ChatStatusIcon.svelte';
   import { IconButton } from '../ui';
+  import type { AgentUpdateDisplay } from '../../agentUpdates';
   import { store } from '../../stores/app.svelte';
   import { swarmStore } from '../../stores/swarm.svelte';
   import { teamStore } from '../../stores/team.svelte';
@@ -15,6 +17,7 @@
     teamUnread: boolean;
     teamTabLabel: string;
     providerLabel: string;
+    agentUpdate: AgentUpdateDisplay | null;
     isMac: boolean;
     getChatStatus: (chatId: string) => ChatSessionStatus;
     onToggleCollapsed: () => void;
@@ -27,6 +30,7 @@
     teamUnread,
     teamTabLabel,
     providerLabel,
+    agentUpdate,
     isMac,
     getChatStatus,
     onToggleCollapsed
@@ -166,6 +170,32 @@
   {/if}
 
   <div class="rail-group">
+    {#if agentUpdate}
+      <IconButton
+        class="rail-btn rail-update-btn"
+        size="md"
+        disabled={store.updatingAgents}
+        ariaLabel={agentUpdate.ariaLabel}
+        title=""
+        data-tip={agentUpdate.tooltip}
+        onclick={() => void store.updateOutdatedAgents()}
+      >
+        {#if store.updatingAgents}
+          <Loader2 size={15} class="rail-update-spin" aria-hidden="true" />
+        {:else}
+          <span
+            class="rail-update-icons"
+            class:dual={agentUpdate.brands.length > 1}
+            aria-hidden="true"
+          >
+            {#each agentUpdate.brands as brand (brand)}
+              <BrandLogo {brand} size={agentUpdate.brands.length > 1 ? 11 : 15} />
+            {/each}
+          </span>
+          <span class="rail-update-dot" aria-hidden="true"></span>
+        {/if}
+      </IconButton>
+    {/if}
     <IconButton
       class="rail-btn"
       size="md"
@@ -311,6 +341,44 @@
 
   .rail-dot.online {
     background: var(--success);
+  }
+
+  .rail-update-icons {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+  }
+
+  .rail-update-dot {
+    position: absolute;
+    top: 5px;
+    right: 5px;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent-color);
+    box-shadow: 0 0 0 2px var(--bg-sidebar);
+  }
+
+  .rail :global(.rail-update-spin) {
+    color: var(--accent-text);
+    animation: rail-update-rotate var(--dur-spin, 1s) linear infinite;
+  }
+
+  @keyframes rail-update-rotate {
+    from {
+      transform: rotate(0deg);
+    }
+    to {
+      transform: rotate(360deg);
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .rail :global(.rail-update-spin) {
+      animation: none;
+    }
   }
 
   .rail-tip {

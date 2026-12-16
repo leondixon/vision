@@ -1,6 +1,7 @@
 <script lang="ts">
   import { tick } from 'svelte';
-  import { ChevronDown, PanelLeftClose, Plus, Search, Settings } from 'lucide-svelte';
+  import { ArrowUpCircle, ChevronDown, Loader2, PanelLeftClose, Plus, Search, Settings } from 'lucide-svelte';
+  import BrandLogo from './BrandLogo.svelte';
   import SidebarChatContextMenu, {
     type ChatContextAction
   } from './sidebar/SidebarChatContextMenu.svelte';
@@ -10,6 +11,7 @@
   import SidebarTeamTab from './sidebar/SidebarTeamTab.svelte';
   import { Button, EmptyState, IconButton, SegmentedControl, Tabs, tabId, tabPanelId } from './ui';
   import type { SegmentedOption, TabItem } from './ui';
+  import { deriveAgentUpdateDisplay } from '../agentUpdates';
   import { teamStore } from '../stores/team.svelte';
   import type { SidebarTab } from '../uiState';
   import {
@@ -364,6 +366,10 @@
     store.anyProviderAvailable ? 'Provider connected' : 'Setup needed'
   );
 
+  const agentUpdate = $derived(
+    deriveAgentUpdateDisplay(store.agentUpdates?.agents, store.updatingAgents)
+  );
+
   $effect(() => {
     if (showArchived && archivedChats.length === 0) {
       showArchived = false;
@@ -562,6 +568,7 @@
   {teamUnread}
   {teamTabLabel}
   {providerLabel}
+  {agentUpdate}
   isMac={IS_MAC}
   {getChatStatus}
   onToggleCollapsed={() => void toggleCollapsedFromButton()}
@@ -773,6 +780,30 @@
   {/if}
 
   <div class="sb-footer">
+    {#if agentUpdate}
+      <button
+        type="button"
+        class="sb-update-btn"
+        class:updating={store.updatingAgents}
+        disabled={store.updatingAgents}
+        aria-busy={store.updatingAgents}
+        aria-label={agentUpdate.ariaLabel}
+        title={agentUpdate.tooltip}
+        onclick={() => void store.updateOutdatedAgents()}
+      >
+        <span class="sb-update-icons" aria-hidden="true">
+          {#each agentUpdate.brands as brand (brand)}
+            <BrandLogo {brand} size={13} />
+          {/each}
+        </span>
+        <span class="sb-update-label">{agentUpdate.label}</span>
+        {#if store.updatingAgents}
+          <Loader2 size={13} class="sb-update-spin" aria-hidden="true" />
+        {:else}
+          <ArrowUpCircle size={13} class="sb-update-arrow" aria-hidden="true" />
+        {/if}
+      </button>
+    {/if}
     <button
       type="button"
       class="sb-settings-btn"
@@ -976,6 +1007,86 @@
   .sb-footer {
     border-top: 1px solid var(--border-subtle);
     padding-top: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .sb-update-btn {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    padding: 7px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    color: var(--text-primary);
+    font-size: 12.5px;
+    font-weight: 500;
+    cursor: pointer;
+    transition:
+      background var(--dur-fast, 100ms) var(--ease-out),
+      border-color var(--dur-fast, 100ms) var(--ease-out);
+  }
+
+  .sb-update-btn:hover:not(:disabled) {
+    background: var(--bg-surface-hover);
+    border-color: var(--accent-border);
+  }
+
+  .sb-update-btn:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 1px;
+  }
+
+  .sb-update-btn:disabled {
+    cursor: default;
+    opacity: 0.85;
+  }
+
+  .sb-update-icons {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
+  .sb-update-label {
+    flex: 1;
+    min-width: 0;
+    text-align: left;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .sb-update-btn :global(.sb-update-arrow),
+  .sb-update-btn :global(.sb-update-spin) {
+    flex-shrink: 0;
+    color: var(--accent-text);
+  }
+
+  .sb-update-btn :global(.sb-update-spin) {
+    animation: sb-update-rotate var(--dur-spin, 1s) linear infinite;
+  }
+
+  @keyframes sb-update-rotate {
+    from {
+      transform: rotate(0deg);
+    }
+    to {
+      transform: rotate(360deg);
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .sb-update-btn {
+      transition: none;
+    }
+    .sb-update-btn :global(.sb-update-spin) {
+      animation: none;
+    }
   }
 
   .sb-settings-btn {

@@ -272,6 +272,46 @@ export interface UpsertAgentRequest {
   enabled?: boolean;
 }
 
+export interface AgentComponentUpdate {
+  name: string;
+  installed_version: string | null;
+  latest_version: string | null;
+  update_available: boolean;
+}
+
+export interface AgentUpdateInfo {
+  id: string;
+  name: string;
+  brand: 'claude' | 'gemini' | string;
+  attached: boolean;
+  installed_version: string | null;
+  latest_version: string | null;
+  update_available: boolean;
+  components: AgentComponentUpdate[];
+  error?: string;
+}
+
+export interface AgentUpdatesStatusResponse {
+  agents: AgentUpdateInfo[];
+  checked_at: string;
+  cached: boolean;
+}
+
+export interface AgentUpdateOutcome {
+  id: string;
+  name: string;
+  brand: 'claude' | 'gemini' | string;
+  success: boolean;
+  previous_version: string | null;
+  new_version: string | null;
+  detail: string;
+}
+
+export interface UpdateAgentsResponse {
+  outcomes: AgentUpdateOutcome[];
+  status: AgentUpdatesStatusResponse;
+}
+
 export interface PermissionOption {
   option_id: string;
   name: string;

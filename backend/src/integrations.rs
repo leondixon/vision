@@ -1587,6 +1587,15 @@ pub async fn evict_acp_sessions_by_scope_prefix(prefix: &str) -> usize {
     evicted
 }
 
+/// Drops idle prewarmed `agy acp` workers (e.g. after updating `agy`) so subsequent turns
+/// spawn the newly updated binary.
+pub async fn evict_idle_acp_workers() -> usize {
+    let mut pool = acp_pool().lock().await;
+    let count = pool.idle.len();
+    pool.idle.clear();
+    count
+}
+
 pub fn hash_acp_text(input: &str) -> String {
     let digest = ring::digest::digest(&ring::digest::SHA256, input.as_bytes());
     let mut hex = String::with_capacity(digest.as_ref().len() * 2);
