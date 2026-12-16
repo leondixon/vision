@@ -161,12 +161,23 @@
       store.showToast(messageOf(err, stopping ? 'Failed to stop tunnel' : 'Failed to start tunnel'), {
         variant: 'error'
       });
+      // A failed start returns an error body, not config; refetch so the badge shows tunnel_error.
+      await refreshConfig();
     } finally {
       tunnelBusy = false;
     }
   }
 
+  async function refreshConfig() {
+    try {
+      await grokBotStore.loadConfig();
+    } catch {
+      // Keep the last known config; the action's own error toast already explains the failure.
+    }
+  }
+
   async function saveCustomUrl() {
+    if (savingUrl) return;
     const url = customUrl.trim().replace(/\/+$/, '');
     if (!/^https:\/\/[^\s/]+/i.test(url)) {
       urlError = 'Enter a public https:// URL that forwards to this Mac.';
@@ -226,6 +237,7 @@
   }
 
   async function submitForm() {
+    if (formSaving) return;
     const name = formName.trim();
     const webhook = formWebhook.trim();
     if (!name) {
@@ -274,10 +286,11 @@
     }
   }
 
-  async function changeDefaultTarget(bot: GrokBot, value: string) {
+  async function changeDefaultTarget(bot: GrokBot, select: HTMLSelectElement) {
     try {
-      await grokBotStore.updateBot(bot.id, { default_target_persona_id: value || null });
+      await grokBotStore.updateBot(bot.id, { default_target_persona_id: select.value || null });
     } catch (err) {
+      select.value = bot.default_target_persona_id ?? '';
       store.showToast(messageOf(err, 'Failed to update default bot'), { variant: 'error' });
     }
   }
@@ -315,6 +328,8 @@
       store.showToast(messageOf(err, `Failed to ask ${bot.name}`), { variant: 'error' });
     } finally {
       testingId = null;
+      // Asking in cloudflared standby auto-starts the tunnel (or records tunnel_error).
+      await refreshConfig();
     }
   }
 </script>
@@ -347,7 +362,8 @@
       {/snippet}
 
       <p class="card-detail" id="grok-tunnel-desc">
-        Exposes only single-use callback replies on port {config.callback_port} — never chats or settings — and
+        Exposes only single-use callback replies{config.callback_port > 0 ? ` on port ${config.callback_port}` : ''}
+        — never chats or settings — and
         runs alongside <code>ngrok</code> or corporate VPNs without conflict.
       </p>
 
@@ -528,7 +544,7 @@
                   id={selectId}
                   class="grok-select"
                   value={bot.default_target_persona_id ?? ''}
-                  onchange={(e) => void changeDefaultTarget(bot, e.currentTarget.value)}
+                  onchange={(e) => void changeDefaultTarget(bot, e.currentTarget)}
                 >
                   {@render personaOptions()}
                 </select>
