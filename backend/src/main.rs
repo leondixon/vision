@@ -3,6 +3,7 @@ mod agent_registry;
 mod agent_updates;
 mod approval_gate;
 mod change_guide;
+mod chat_title;
 mod db;
 #[cfg(test)]
 mod e2e_tests;

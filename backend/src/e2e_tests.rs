@@ -3965,3 +3965,71 @@ async fn test_universal_file_viewer_endpoints_e2e() {
     let _ = std::fs::remove_dir_all(&outside);
     server_handle.abort();
 }
+
+#[tokio::test]
+async fn test_chat_manual_rename_locks_title_and_divergence_dismissal_http_e2e() {
+    let (addr, state, server_handle) = spawn_test_server("").await;
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    let chat = state
+        .db
+        .create_chat(CreateChatReq::default())
+        .unwrap();
+    assert!(!chat.title_locked);
+
+    // 1. Background auto-evaluation updates title while unlocked
+    let auto_updated = state
+        .db
+        .apply_chat_evaluation(&chat.id, Some("Improving footer UX"), None)
+        .unwrap()
+        .expect("auto-title should update");
+    assert_eq!(auto_updated.title, "Improving footer UX");
+
+    // 2. Manual rename via PATCH /api/chats/{id} automatically locks the title
+    let patch_resp = client
+        .patch(format!("{base}/api/chats/{}", chat.id))
+        .json(&json!({ "title": "Footer polish Q4" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(patch_resp.status(), 200);
+    let patched: Value = patch_resp.json().await.unwrap();
+    assert_eq!(patched["title"], "Footer polish Q4");
+    assert_eq!(patched["title_locked"], true);
+
+    // 3. Subsequent auto-evaluation cannot overwrite manual title, but CAN surface topic divergence
+    let div = crate::models::TopicDivergenceSuggestion {
+        suggested_title: "Adding cancellation to dashboard".into(),
+        reason: "Shifted from footer polish to billing cancellation.".into(),
+        message_id: "msg-div-1".into(),
+        detected_at: "2026-12-16T17:40:00Z".into(),
+    };
+    let after_eval = state
+        .db
+        .apply_chat_evaluation(
+            &chat.id,
+            Some("Adding cancellation to dashboard"),
+            Some(div),
+        )
+        .unwrap()
+        .expect("divergence should still apply");
+    assert_eq!(after_eval.title, "Footer polish Q4");
+    assert_eq!(
+        after_eval.topic_divergence.as_ref().unwrap().suggested_title,
+        "Adding cancellation to dashboard"
+    );
+
+    // 4. Dismissing divergence via PATCH /api/chats/{id} clears it
+    let dismiss_resp = client
+        .patch(format!("{base}/api/chats/{}", chat.id))
+        .json(&json!({ "dismiss_topic_divergence": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dismiss_resp.status(), 200);
+    let dismissed: Value = dismiss_resp.json().await.unwrap();
+    assert!(dismissed["topic_divergence"].is_null());
+
+    server_handle.abort();
+}

@@ -1845,6 +1845,26 @@ class AppStore {
     }
   }
 
+  async dismissTopicDivergence(chatId: string) {
+    const existing = this.chats.find((c) => c.id === chatId);
+    if (existing?.topic_divergence) {
+      this.upsertChat({ ...existing, topic_divergence: null });
+    }
+    try {
+      const updated = await api.updateChat(chatId, { dismiss_topic_divergence: true });
+      this.upsertChat(updated);
+    } catch (e: any) {
+      this.showErrorToast(e?.message || 'Failed to dismiss suggestion');
+    }
+  }
+
+  async startNewChatFromDivergence(chatId: string) {
+    const chat = this.chats.find((c) => c.id === chatId);
+    const projectId = chat?.project_id ?? null;
+    void this.dismissTopicDivergence(chatId);
+    this.newChat(projectId);
+  }
+
   async togglePinChat(chatId: string) {
     const chat = this.chats.find((c) => c.id === chatId);
     if (!chat) return;

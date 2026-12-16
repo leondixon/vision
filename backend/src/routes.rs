@@ -3,6 +3,7 @@ use crate::agent_registry::AgentRegistry;
 use crate::agent_updates::{AgentUpdateService, UpdateAgentsReq, UpdateAgentsResponse};
 use crate::approval_gate::{ApprovalGate, ApprovalOutcome};
 use crate::change_guide;
+use crate::chat_title::ChatTitleCoordinator;
 use crate::db::Database;
 use crate::external_integrations::{
     BrowserCaptureReq, ExternalIntegrations, LinearCommentReq, LinearUpdateReq, SlackPostReq,
@@ -68,6 +69,7 @@ pub struct AppState {
     pub swarms: SwarmManager,
     pub team: crate::team::runner::TeamRunner,
     pub terminals: TerminalManager,
+    pub chat_title: ChatTitleCoordinator,
     pub port: u16,
 }
 
@@ -104,6 +106,7 @@ impl AppState {
         let team = crate::team::runner::TeamRunner::with_data_dir(&data_dir);
         let terminals = TerminalManager::new(events.clone());
         let agent_updates = AgentUpdateService::new();
+        let chat_title = ChatTitleCoordinator::new();
         Self {
             db,
             active_streams: Arc::new(Mutex::new(HashMap::new())),
@@ -117,6 +120,7 @@ impl AppState {
             swarms,
             team,
             terminals,
+            chat_title,
             port,
         }
     }
@@ -871,6 +875,14 @@ async fn update_chat(
         Some(aid) if !aid.is_empty() => existing_chat.agent_id != aid,
         _ => false,
     };
+    let manual_title_edit = req
+        .title
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|t| !t.is_empty() && t != existing_chat.title);
+    if manual_title_edit && req.title_locked.is_none() {
+        req.title_locked = Some(true);
+    }
     let should_evict = project_changed || agent_changed || workspace_changed;
     match state.db.update_chat(&id, req) {
         Ok(Some(chat)) => {
@@ -1978,6 +1990,9 @@ fn spawn_chat_stream_task(
             if let Ok(data) = serde_json::to_string(umsg) {
                 emit_sse(&sse_tx, "user_message", data).await;
             }
+            if chat.parent_chat_id.is_none() && !chat.archived {
+                state.chat_title.schedule(state.clone(), chat.id.clone());
+            }
         }
         if let Some(ref c) = updated_chat {
             state.events.publish(ServerEvent::ChatUpdated(c.clone()));
@@ -2276,6 +2291,9 @@ fn spawn_chat_stream_task(
                     }
                     if let Ok(data) = serde_json::to_string(&saved) {
                         emit_sse(&sse_tx, "done", data).await;
+                    }
+                    if chat.parent_chat_id.is_none() && !chat.archived {
+                        state.chat_title.schedule(state.clone(), chat.id.clone());
                     }
                 }
                 Err(e) => {

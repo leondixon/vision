@@ -191,10 +191,22 @@ pub struct ContextWindowUsage {
     pub source: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TopicDivergenceSuggestion {
+    pub suggested_title: String,
+    pub reason: String,
+    pub message_id: String,
+    pub detected_at: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Chat {
     pub id: String,
     pub title: String,
+    #[serde(default)]
+    pub title_locked: bool,
+    #[serde(default)]
+    pub topic_divergence: Option<TopicDivergenceSuggestion>,
     pub model: String,
     #[serde(default = "default_agent_id")]
     pub agent_id: String,
@@ -243,6 +255,10 @@ pub struct CreateChatReq {
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct UpdateChatReq {
     pub title: Option<String>,
+    #[serde(default)]
+    pub title_locked: Option<bool>,
+    #[serde(default)]
+    pub dismiss_topic_divergence: bool,
     pub model: Option<String>,
     pub agent_id: Option<String>,
     /// Pass `Some("")` to clear `project_id` to `None`.

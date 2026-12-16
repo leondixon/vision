@@ -15,6 +15,7 @@
     Sparkles,
     CircleAlert,
     ArrowLeftRight,
+    MessageSquarePlus,
     X
   } from 'lucide-svelte';
   import { tick, untrack } from 'svelte';
@@ -1062,6 +1063,38 @@
             </button>
           {/if}
           <div class="composer-dock-inner">
+            {#if chat.topic_divergence}
+              {@const divergence = chat.topic_divergence}
+              <div class="topic-divergence-banner" role="status" in:fly|global={cardIn(chat.id)}>
+                <MessageSquarePlus size={14} class="divergence-icon" aria-hidden="true" />
+                <div class="divergence-copy">
+                  <span class="divergence-heading">
+                    Topic shifted to <strong>{divergence.suggested_title}</strong>
+                  </span>
+                  {#if divergence.reason}
+                    <span class="divergence-reason">{divergence.reason}</span>
+                  {/if}
+                </div>
+                <div class="divergence-actions">
+                  <button
+                    type="button"
+                    class="divergence-new-btn"
+                    onclick={() => void store.startNewChatFromDivergence(chat.id)}
+                  >
+                    Start new chat
+                  </button>
+                  <button
+                    type="button"
+                    class="divergence-dismiss-btn"
+                    aria-label="Dismiss new chat suggestion"
+                    title="Stay in this chat"
+                    onclick={() => void store.dismissTopicDivergence(chat.id)}
+                  >
+                    <X size={13} aria-hidden="true" />
+                  </button>
+                </div>
+              </div>
+            {/if}
             {#if !activeQuestionOptions && dismissedSuggestionCount > 0 && lastQuestionOptions}
               {@const restoreId = lastQuestionOptions.messageId}
               <button
@@ -1656,5 +1689,96 @@
     display: flex;
     flex-direction: column;
     gap: 10px;
+  }
+
+  .topic-divergence-banner {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 10px 8px 12px;
+    border-radius: var(--radius-md, 10px);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-elevated);
+    color: var(--text-primary);
+    font-size: 12.5px;
+  }
+
+  .topic-divergence-banner :global(.divergence-icon) {
+    flex: none;
+    color: var(--accent-text);
+  }
+
+  .divergence-copy {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .divergence-heading {
+    color: var(--text-primary);
+    line-height: 1.3;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .divergence-reason {
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    line-height: 1.3;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .divergence-actions {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .divergence-new-btn {
+    height: 26px;
+    padding: 0 10px;
+    border: none;
+    border-radius: 6px;
+    background: var(--accent-soft);
+    color: var(--accent-text);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .divergence-new-btn:hover {
+    background: var(--bg-surface-hover);
+  }
+
+  .divergence-new-btn:focus-visible,
+  .divergence-dismiss-btn:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 1px;
+  }
+
+  .divergence-dismiss-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-muted);
+    cursor: pointer;
+  }
+
+  .divergence-dismiss-btn:hover {
+    background: var(--bg-surface-hover);
+    color: var(--text-primary);
   }
 </style>

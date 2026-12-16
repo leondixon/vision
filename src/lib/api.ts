@@ -278,6 +278,8 @@ export const api = {
     id: string,
     body: {
       title?: string;
+      title_locked?: boolean;
+      dismiss_topic_divergence?: boolean;
       model?: string;
       agent_id?: string;
       project_id?: string;

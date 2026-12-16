@@ -132,7 +132,7 @@
       {#if !hideStatusIndicators && (status === 'running' || status === 'needs_input')}
         <ChatStatusIcon {status} seed={chat.id} size={15} />
       {/if}
-      <span class="chat-title" class:unread={showUnread}>{chat.title}</span>
+      <span class="chat-title" class:unread={showUnread} title={chat.title}>{chat.title}</span>
       {#if beside}
         <span class="beside-badge" title="Open in split view">
           <Columns2 size={11} aria-hidden="true" />

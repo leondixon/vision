@@ -56,9 +56,18 @@ export interface ContextWindowUsage {
   source: 'acp' | 'claude_cli' | 'estimated' | string;
 }
 
+export interface TopicDivergenceSuggestion {
+  suggested_title: string;
+  reason: string;
+  message_id: string;
+  detected_at: string;
+}
+
 export interface Chat {
   id: string;
   title: string;
+  title_locked?: boolean;
+  topic_divergence?: TopicDivergenceSuggestion | null;
   model: string;
   agent_id: string;
   project_id: string | null;

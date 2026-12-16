@@ -46,7 +46,7 @@
         >
           <ChatStatusIcon status={entry.status} seed={entry.chat.id} size={14} />
           <span class="running-text">
-            <span class="running-title">{entry.chat.title || 'New chat'}</span>
+            <span class="running-title" title={entry.chat.title || 'New chat'}>{entry.chat.title || 'New chat'}</span>
             {#if entry.projectName}
               <span class="running-project">{entry.projectName}</span>
             {/if}

@@ -154,6 +154,9 @@ impl Database {
             CREATE TABLE IF NOT EXISTS chats (
                 id TEXT PRIMARY KEY,
                 title TEXT NOT NULL,
+                title_locked INTEGER NOT NULL DEFAULT 0,
+                topic_divergence_json TEXT,
+                dismissed_divergence_message_id TEXT,
                 model TEXT NOT NULL DEFAULT 'neon',
                 agent_id TEXT NOT NULL DEFAULT 'agy',
                 project_id TEXT,
@@ -276,6 +279,9 @@ impl Database {
             "default_use_worktree",
             "INTEGER NOT NULL DEFAULT 0",
         )?;
+        Self::ensure_column(&conn, "chats", "title_locked", "INTEGER NOT NULL DEFAULT 0")?;
+        Self::ensure_column(&conn, "chats", "topic_divergence_json", "TEXT")?;
+        Self::ensure_column(&conn, "chats", "dismissed_divergence_message_id", "TEXT")?;
         Self::ensure_column(&conn, "chats", "agent_id", "TEXT NOT NULL DEFAULT 'agy'")?;
         Self::ensure_column(&conn, "chats", "branch", "TEXT")?;
         Self::ensure_column(&conn, "chats", "worktree_path", "TEXT")?;
@@ -353,36 +359,42 @@ impl Database {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, title, model, agent_id, project_id, branch, worktree_path, handoff_from_chat_id, parent_chat_id, quoted_text, pinned, archived, context_usage_json, created_by, last_message_preview, last_message_at, created_at, updated_at
+                "SELECT id, title, title_locked, topic_divergence_json, model, agent_id, project_id, branch, worktree_path, handoff_from_chat_id, parent_chat_id, quoted_text, pinned, archived, context_usage_json, created_by, last_message_preview, last_message_at, created_at, updated_at
                  FROM chats
                  ORDER BY pinned DESC, COALESCE(NULLIF(last_message_at, ''), updated_at) DESC",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([], |r| {
-                let usage_json: Option<String> = r.get(12)?;
+                let divergence_json: Option<String> = r.get(3)?;
+                let topic_divergence = divergence_json
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<TopicDivergenceSuggestion>(s).ok());
+                let usage_json: Option<String> = r.get(14)?;
                 let context_usage = usage_json
                     .as_deref()
                     .and_then(|s| serde_json::from_str::<ContextWindowUsage>(s).ok());
                 Ok(Chat {
                     id: r.get(0)?,
                     title: r.get(1)?,
-                    model: r.get(2)?,
-                    agent_id: r.get::<_, String>(3).unwrap_or_else(|_| "agy".to_string()),
-                    project_id: r.get(4)?,
-                    branch: r.get(5)?,
-                    worktree_path: r.get(6)?,
-                    handoff_from_chat_id: r.get(7)?,
-                    parent_chat_id: r.get(8)?,
-                    quoted_text: r.get(9)?,
-                    pinned: r.get::<_, i64>(10)? != 0,
-                    archived: r.get::<_, i64>(11).unwrap_or(0) != 0,
+                    title_locked: r.get::<_, i64>(2).unwrap_or(0) != 0,
+                    topic_divergence,
+                    model: r.get(4)?,
+                    agent_id: r.get::<_, String>(5).unwrap_or_else(|_| "agy".to_string()),
+                    project_id: r.get(6)?,
+                    branch: r.get(7)?,
+                    worktree_path: r.get(8)?,
+                    handoff_from_chat_id: r.get(9)?,
+                    parent_chat_id: r.get(10)?,
+                    quoted_text: r.get(11)?,
+                    pinned: r.get::<_, i64>(12)? != 0,
+                    archived: r.get::<_, i64>(13).unwrap_or(0) != 0,
                     context_usage,
-                    created_by: r.get(13)?,
-                    last_message_preview: r.get(14)?,
-                    last_message_at: r.get(15)?,
-                    created_at: r.get(16)?,
-                    updated_at: r.get(17)?,
+                    created_by: r.get(15)?,
+                    last_message_preview: r.get(16)?,
+                    last_message_at: r.get(17)?,
+                    created_at: r.get(18)?,
+                    updated_at: r.get(19)?,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -396,33 +408,39 @@ impl Database {
     pub fn get_chat(&self, id: &str) -> Result<Option<Chat>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.query_row(
-            "SELECT id, title, model, agent_id, project_id, branch, worktree_path, handoff_from_chat_id, parent_chat_id, quoted_text, pinned, archived, context_usage_json, created_by, last_message_preview, last_message_at, created_at, updated_at
+            "SELECT id, title, title_locked, topic_divergence_json, model, agent_id, project_id, branch, worktree_path, handoff_from_chat_id, parent_chat_id, quoted_text, pinned, archived, context_usage_json, created_by, last_message_preview, last_message_at, created_at, updated_at
              FROM chats WHERE id = ?1",
             params![id],
             |r| {
-                let usage_json: Option<String> = r.get(12)?;
+                let divergence_json: Option<String> = r.get(3)?;
+                let topic_divergence = divergence_json
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<TopicDivergenceSuggestion>(s).ok());
+                let usage_json: Option<String> = r.get(14)?;
                 let context_usage = usage_json
                     .as_deref()
                     .and_then(|s| serde_json::from_str::<ContextWindowUsage>(s).ok());
                 Ok(Chat {
                     id: r.get(0)?,
                     title: r.get(1)?,
-                    model: r.get(2)?,
-                    agent_id: r.get::<_, String>(3).unwrap_or_else(|_| "agy".to_string()),
-                    project_id: r.get(4)?,
-                    branch: r.get(5)?,
-                    worktree_path: r.get(6)?,
-                    handoff_from_chat_id: r.get(7)?,
-                    parent_chat_id: r.get(8)?,
-                    quoted_text: r.get(9)?,
-                    pinned: r.get::<_, i64>(10)? != 0,
-                    archived: r.get::<_, i64>(11).unwrap_or(0) != 0,
+                    title_locked: r.get::<_, i64>(2).unwrap_or(0) != 0,
+                    topic_divergence,
+                    model: r.get(4)?,
+                    agent_id: r.get::<_, String>(5).unwrap_or_else(|_| "agy".to_string()),
+                    project_id: r.get(6)?,
+                    branch: r.get(7)?,
+                    worktree_path: r.get(8)?,
+                    handoff_from_chat_id: r.get(9)?,
+                    parent_chat_id: r.get(10)?,
+                    quoted_text: r.get(11)?,
+                    pinned: r.get::<_, i64>(12)? != 0,
+                    archived: r.get::<_, i64>(13).unwrap_or(0) != 0,
                     context_usage,
-                    created_by: r.get(13)?,
-                    last_message_preview: r.get(14)?,
-                    last_message_at: r.get(15)?,
-                    created_at: r.get(16)?,
-                    updated_at: r.get(17)?,
+                    created_by: r.get(15)?,
+                    last_message_preview: r.get(16)?,
+                    last_message_at: r.get(17)?,
+                    created_at: r.get(18)?,
+                    updated_at: r.get(19)?,
                 })
             },
         )
@@ -508,6 +526,8 @@ impl Database {
         Ok(Chat {
             id,
             title,
+            title_locked: false,
+            topic_divergence: None,
             model,
             agent_id,
             project_id,
@@ -531,11 +551,32 @@ impl Database {
         let Some(mut chat) = self.get_chat(id)? else {
             return Ok(None);
         };
+        let mut only_dismiss = req.dismiss_topic_divergence
+            && req.title.is_none()
+            && req.title_locked.is_none()
+            && req.model.is_none()
+            && req.agent_id.is_none()
+            && req.project_id.is_none()
+            && req.branch.is_none()
+            && req.worktree_path.is_none()
+            && req.pinned.is_none()
+            && req.archived.is_none();
         if let Some(title) = req.title {
             let t = title.trim();
             if !t.is_empty() {
                 chat.title = t.to_string();
             }
+        }
+        if let Some(locked) = req.title_locked {
+            chat.title_locked = locked;
+        }
+        let mut dismissed_msg_id: Option<String> = None;
+        if req.dismiss_topic_divergence {
+            dismissed_msg_id = chat
+                .topic_divergence
+                .as_ref()
+                .map(|d| d.message_id.clone());
+            chat.topic_divergence = None;
         }
         if let Some(model) = req.model {
             let m = model.trim();
@@ -591,26 +632,136 @@ impl Database {
                 chat.pinned = false;
             }
         }
-        chat.updated_at = Utc::now().to_rfc3339();
+        if !only_dismiss {
+            chat.updated_at = Utc::now().to_rfc3339();
+        } else {
+            only_dismiss = true;
+        }
+
+        let divergence_json = chat
+            .topic_divergence
+            .as_ref()
+            .and_then(|d| serde_json::to_string(d).ok());
 
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        conn.execute(
-            "UPDATE chats SET title = ?1, model = ?2, agent_id = ?3, project_id = ?4, branch = ?5, worktree_path = ?6, pinned = ?7, archived = ?8, updated_at = ?9 WHERE id = ?10",
-            params![
-                chat.title,
-                chat.model,
-                chat.agent_id,
-                chat.project_id,
-                chat.branch,
-                chat.worktree_path,
-                if chat.pinned { 1 } else { 0 },
-                if chat.archived { 1 } else { 0 },
-                chat.updated_at,
-                chat.id
-            ],
-        )
-        .map_err(|e| e.to_string())?;
+        if let Some(ref dismissed_id) = dismissed_msg_id {
+            conn.execute(
+                "UPDATE chats SET title = ?1, title_locked = ?2, topic_divergence_json = ?3, dismissed_divergence_message_id = ?4, model = ?5, agent_id = ?6, project_id = ?7, branch = ?8, worktree_path = ?9, pinned = ?10, archived = ?11, updated_at = ?12 WHERE id = ?13",
+                params![
+                    chat.title,
+                    if chat.title_locked { 1 } else { 0 },
+                    divergence_json,
+                    dismissed_id,
+                    chat.model,
+                    chat.agent_id,
+                    chat.project_id,
+                    chat.branch,
+                    chat.worktree_path,
+                    if chat.pinned { 1 } else { 0 },
+                    if chat.archived { 1 } else { 0 },
+                    chat.updated_at,
+                    chat.id
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        } else {
+            let _ = only_dismiss;
+            conn.execute(
+                "UPDATE chats SET title = ?1, title_locked = ?2, topic_divergence_json = ?3, model = ?4, agent_id = ?5, project_id = ?6, branch = ?7, worktree_path = ?8, pinned = ?9, archived = ?10, updated_at = ?11 WHERE id = ?12",
+                params![
+                    chat.title,
+                    if chat.title_locked { 1 } else { 0 },
+                    divergence_json,
+                    chat.model,
+                    chat.agent_id,
+                    chat.project_id,
+                    chat.branch,
+                    chat.worktree_path,
+                    if chat.pinned { 1 } else { 0 },
+                    if chat.archived { 1 } else { 0 },
+                    chat.updated_at,
+                    chat.id
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        }
         Ok(Some(chat))
+    }
+
+    /// Atomically applies background auto-title and/or topic-divergence evaluation results.
+    /// Respects `title_locked` (never overwrites user-renamed titles), avoids re-raising
+    /// a divergence suggestion that the user already dismissed for the same `message_id`,
+    /// and preserves `updated_at`/`last_message_at` so sidebar ordering stays stable.
+    /// Returns `Ok(Some(chat))` only when at least one field actually changed.
+    pub fn apply_chat_evaluation(
+        &self,
+        id: &str,
+        auto_title: Option<&str>,
+        divergence: Option<TopicDivergenceSuggestion>,
+    ) -> Result<Option<Chat>, String> {
+        let mut changed = false;
+        {
+            let conn = self.conn.lock().map_err(|e| e.to_string())?;
+            let row: Option<(String, i64, Option<String>, Option<String>)> = conn
+                .query_row(
+                    "SELECT title, title_locked, topic_divergence_json, dismissed_divergence_message_id FROM chats WHERE id = ?1",
+                    params![id],
+                    |r| Ok((r.get(0)?, r.get::<_, i64>(1).unwrap_or(0), r.get(2)?, r.get(3)?)),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            let Some((current_title, title_locked_int, current_div_json, dismissed_msg_id)) = row
+            else {
+                return Ok(None);
+            };
+            let title_locked = title_locked_int != 0;
+            let current_div = current_div_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<TopicDivergenceSuggestion>(s).ok());
+
+            let next_title = match auto_title.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(t) if !title_locked && t != current_title => {
+                    changed = true;
+                    t.to_string()
+                }
+                _ => current_title,
+            };
+
+            let next_div = match divergence {
+                Some(div)
+                    if dismissed_msg_id.as_deref() != Some(div.message_id.as_str()) =>
+                {
+                    let same_as_current = current_div.as_ref().is_some_and(|cur| {
+                        cur.message_id == div.message_id
+                            && cur.suggested_title == div.suggested_title
+                            && cur.reason == div.reason
+                    });
+                    if !same_as_current {
+                        changed = true;
+                        Some(div)
+                    } else {
+                        current_div
+                    }
+                }
+                _ => current_div,
+            };
+
+            if changed {
+                let next_div_json = next_div
+                    .as_ref()
+                    .and_then(|d| serde_json::to_string(d).ok());
+                conn.execute(
+                    "UPDATE chats SET title = ?1, topic_divergence_json = ?2 WHERE id = ?3",
+                    params![next_title, next_div_json, id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        if changed {
+            self.get_chat(id)
+        } else {
+            Ok(None)
+        }
     }
 
     pub fn delete_chat(&self, id: &str) -> Result<bool, String> {
@@ -2247,5 +2398,95 @@ mod tests {
         assert!(db.delete_chat(&chat1.id).unwrap());
         assert!(db.list_doc_comments(&chat1.id, None).unwrap().is_empty());
         assert_eq!(db.list_doc_comments(&chat2.id, None).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_apply_chat_evaluation_respects_title_lock_and_divergence_dismissal() {
+        let dir = std::env::temp_dir().join(format!("clankers-db-title-eval-{}", Uuid::new_v4()));
+        let db = Database::open(&dir).unwrap();
+        let chat = db.create_chat(CreateChatReq::default()).unwrap();
+        let orig_updated_at = chat.updated_at.clone();
+        assert!(!chat.title_locked);
+        assert!(chat.topic_divergence.is_none());
+
+        // 1. Auto-title applies when unlocked and preserves updated_at
+        let updated = db
+            .apply_chat_evaluation(&chat.id, Some("Improving footer UX"), None)
+            .unwrap()
+            .expect("title change should return Some(chat)");
+        assert_eq!(updated.title, "Improving footer UX");
+        assert_eq!(updated.updated_at, orig_updated_at);
+
+        // No-op when applying identical title
+        assert!(db
+            .apply_chat_evaluation(&chat.id, Some("Improving footer UX"), None)
+            .unwrap()
+            .is_none());
+
+        // 2. Manual rename locks title; subsequent auto-title updates are ignored
+        let renamed = db
+            .update_chat(
+                &chat.id,
+                UpdateChatReq {
+                    title: Some("My custom footer thread".into()),
+                    title_locked: Some(true),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert!(renamed.title_locked);
+        assert_eq!(renamed.title, "My custom footer thread");
+
+        // Divergence can still surface even when title is locked
+        let div_m3 = TopicDivergenceSuggestion {
+            suggested_title: "Adding cancellation to dashboard".into(),
+            reason: "Shifted from footer UX to dashboard cancellation.".into(),
+            message_id: "msg-3".into(),
+            detected_at: "2026-12-16T17:30:00Z".into(),
+        };
+        let with_div = db
+            .apply_chat_evaluation(
+                &chat.id,
+                Some("Adding cancellation to dashboard"),
+                Some(div_m3.clone()),
+            )
+            .unwrap()
+            .expect("divergence should apply even when title is locked");
+        assert_eq!(with_div.title, "My custom footer thread");
+        assert_eq!(with_div.topic_divergence.as_ref(), Some(&div_m3));
+
+        // 3. Dismissing clears divergence and prevents re-raising for the same message_id
+        let dismissed = db
+            .update_chat(
+                &chat.id,
+                UpdateChatReq {
+                    dismiss_topic_divergence: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert!(dismissed.topic_divergence.is_none());
+
+        assert!(db
+            .apply_chat_evaluation(&chat.id, Some("Ignored title"), Some(div_m3))
+            .unwrap()
+            .is_none());
+
+        // A later message_id can surface a fresh divergence suggestion
+        let div_m5 = TopicDivergenceSuggestion {
+            suggested_title: "Fixing auth token refresh".into(),
+            reason: "Moved onto auth token refresh.".into(),
+            message_id: "msg-5".into(),
+            detected_at: "2026-12-16T17:35:00Z".into(),
+        };
+        let fresh_div = db
+            .apply_chat_evaluation(&chat.id, None, Some(div_m5.clone()))
+            .unwrap()
+            .expect("newer message_id divergence should surface");
+        assert_eq!(fresh_div.topic_divergence.as_ref(), Some(&div_m5));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
