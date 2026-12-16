@@ -18,6 +18,8 @@
     hasPendingInput?: boolean;
     /** While blocked, the trigger takes the user to the pending card instead of toggling details. */
     onJumpToPending?: () => void;
+    /** `false` renders a static live row (no chevron or details disclosure) for callers without activity data. */
+    expandable?: boolean;
   }
 
   let {
@@ -26,7 +28,8 @@
     toolCalls = [],
     thoughts = [],
     hasPendingInput = false,
-    onJumpToPending
+    onJumpToPending,
+    expandable = true
   }: Props = $props();
 
   const detailMode = $derived(store.transcriptDetailMode);
@@ -89,6 +92,24 @@
 
 <div class="live-status">
   <span class="sr-only" aria-live="polite" aria-atomic="true">{announcement}</span>
+  {#if !expandable && !jumpsToPending}
+    <div
+      class="live-status-trigger static"
+      class:blocked={hasPendingInput}
+      role="group"
+      aria-label={`${displayLabel}, elapsed ${elapsedText}`}
+    >
+      {#if hasPendingInput}
+        <ChatStatusIcon status="needs_input" size={15} decorative />
+      {:else}
+        <WorkingSpark size={15} />
+      {/if}
+      <span class="status-shimmer" title={displayLabel} aria-hidden="true">{displayLabel}</span>
+      <span class="status-meta" aria-hidden="true">
+        <span class="status-elapsed">{elapsedText}</span>
+      </span>
+    </div>
+  {:else}
   <button
     type="button"
     class="live-status-trigger"
@@ -116,11 +137,13 @@
       {/if}
     </span>
   </button>
+  {/if}
 
   {#if inlineThought}
     <p class="live-thought selectable" aria-label="Latest thought">{inlineThought}</p>
   {/if}
 
+  {#if expandable}
   <div class="disclosure" class:open={panelOpen}>
     <div class="disclosure-inner" inert={!panelOpen}>
       <!-- Capped height; stays pinned to the newest tool unless the reader scrolls up inside it. -->
@@ -151,6 +174,7 @@
       </div>
     </div>
   </div>
+  {/if}
 </div>
 
 <style>
@@ -183,6 +207,10 @@
     cursor: pointer;
     text-align: left;
     transition: opacity var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
+  }
+
+  .live-status-trigger.static {
+    cursor: default;
   }
 
   .live-status-trigger:hover .status-meta {
