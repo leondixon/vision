@@ -9,10 +9,18 @@ import {
   extractDefaultOutcome,
   formatInlineQuote,
   formatQuotePreview,
+  getSideChatDraftKey,
   insertInlineQuote
 } from '../src/lib/sideChat';
 
 describe('sideChat helpers', () => {
+  test('getSideChatDraftKey namespaces pending side chats away from main chat drafts', () => {
+    expect(getSideChatDraftKey('chat-42')).toBe('sidechat:chat-42');
+    expect(getSideChatDraftKey('  chat-42  ')).toBe('sidechat:chat-42');
+    expect(getSideChatDraftKey(null)).toBe('sidechat:__pending__');
+    expect(getSideChatDraftKey('')).toBe('sidechat:__pending__');
+  });
+
   test('formatQuotePreview collapses whitespace and truncates cleanly', () => {
     expect(formatQuotePreview('  hello\n   world  ')).toBe('hello world');
     expect(formatQuotePreview('abcdefghij', 6)).toBe('abcde…');

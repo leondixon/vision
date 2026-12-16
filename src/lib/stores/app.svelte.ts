@@ -118,6 +118,7 @@ import {
   buildSideChatOutcomeContextItem,
   buildSideChatSeedContextItem,
   buildSideChatTitle,
+  getSideChatDraftKey,
   type QuestionSideChatTarget,
   type SideChatDraft
 } from '../sideChat';
@@ -552,6 +553,10 @@ class AppStore {
 
   get activeSideChatStream(): ChatStreamState | null {
     return this.activeSideChatId ? (this.activeStreams[this.activeSideChatId] ?? null) : null;
+  }
+
+  get activeSideChatContextUsage(): ContextWindowUsage | null {
+    return this.activeSideChatStream?.contextUsage ?? this.activeSideChat?.context_usage ?? null;
   }
 
   get isActiveSideChatStreaming(): boolean {
@@ -2149,9 +2154,17 @@ class AppStore {
     }
   }
 
+  private resetPendingSideChatComposerState(parentChatId: string | null | undefined) {
+    if (!parentChatId) return;
+    const key = getSideChatDraftKey(parentChatId);
+    clearComposerDraft(key);
+    this.clearPendingAttachments(key);
+  }
+
   startSideChat(quotedText: string, sourceMessageId?: string | null) {
     const trimmed = quotedText.trim();
     if (!trimmed || !this.activeChatId) return;
+    this.resetPendingSideChatComposerState(this.activeChatId);
     this.activeSideChatId = null;
     this.sideChatMessages = [];
     this.pendingSideChat = {
@@ -2172,6 +2185,7 @@ class AppStore {
     selectedOption?: string | null;
   }) {
     if (!this.activeChatId) return;
+    this.resetPendingSideChatComposerState(this.activeChatId);
     const quotedText = buildQuestionSideChatQuote({
       question: params.question,
       options: params.options,
@@ -2228,17 +2242,24 @@ class AppStore {
   }
 
   closeSideChat() {
+    if (this.pendingSideChat) {
+      this.resetPendingSideChatComposerState(this.pendingSideChat.parentChatId);
+    }
     this.activeSideChatId = null;
     this.sideChatMessages = [];
     this.pendingSideChat = null;
   }
 
-  async sendSideChatMessage(content: string): Promise<boolean> {
+  async sendSideChatMessage(
+    content: string,
+    attachments: Attachment[] = [],
+    contextItems: AttachedContextItem[] = []
+  ): Promise<boolean> {
     if (!this.ready && this.initPromise) {
       await this.initPromise;
     }
     const trimmed = content.trim();
-    if (!trimmed) return false;
+    if (!trimmed && attachments.length === 0 && contextItems.length === 0) return false;
 
     const parentChat = this.activeChat;
     if (!parentChat) return false;
@@ -2250,10 +2271,12 @@ class AppStore {
       if (this.creatingSideChat) return false;
       const draft = this.pendingSideChat;
       const quotedText = draft?.quotedText?.trim() ?? '';
+      const fallbackTitle =
+        quotedText || trimmed || attachments[0]?.original_name || 'Side chat';
       this.creatingSideChat = true;
       try {
         const created = await api.createChat({
-          title: buildSideChatTitle(quotedText || trimmed),
+          title: buildSideChatTitle(fallbackTitle),
           model: parentChat.model,
           agent_id: parentChat.agent_id,
           project_id: parentChat.project_id,
@@ -2294,8 +2317,8 @@ class AppStore {
       content: trimmed,
       model: sideChat?.model || parentChat.model,
       agentId: sideChat?.agent_id || parentChat.agent_id,
-      attachments: [],
-      contextItems: seedContextItems
+      attachments: [...attachments],
+      contextItems: [...seedContextItems, ...contextItems]
     });
     return true;
   }
@@ -2375,6 +2398,8 @@ class AppStore {
         await this.stopGeneration(sideChatId);
       }
       await api.deleteChat(sideChatId);
+      clearComposerDraft(sideChatId);
+      this.clearPendingAttachments(sideChatId);
       this.chats = this.chats.filter((c) => c.id !== sideChatId);
       if (this.sideChatQuestionTargets[sideChatId]) {
         const nextTargets = { ...this.sideChatQuestionTargets };
@@ -4194,6 +4219,7 @@ class AppStore {
       await this.selectChat(parentId);
       if (this.activeChatId !== parentId) return false;
     }
+    this.resetPendingSideChatComposerState(parentId);
     this.activeSideChatId = null;
     this.sideChatMessages = [];
     this.pendingSideChat = {

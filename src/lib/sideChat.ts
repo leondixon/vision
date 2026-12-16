@@ -50,6 +50,12 @@ function nextQuoteSeq(): number {
 
 export const INLINE_QUOTE_MAX_CHARS = 60;
 
+/** Key for unsent side-chat drafts/attachments so they never collide with the main composer. */
+export function getSideChatDraftKey(parentChatId: string | null | undefined): string {
+  const id = typeof parentChatId === 'string' ? parentChatId.trim() : '';
+  return id ? `sidechat:${id}` : 'sidechat:__pending__';
+}
+
 /** Collapse whitespace and truncate text cleanly for pill/card headers. */
 export function formatQuotePreview(text: string, maxLen = 72): string {
   const normalized = text.replace(/\s+/g, ' ').trim();

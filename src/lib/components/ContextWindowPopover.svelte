@@ -25,9 +25,11 @@
 
   interface Props {
     placement?: 'up' | 'down';
+    mode?: 'chat' | 'sidechat';
   }
 
-  let { placement = 'up' }: Props = $props();
+  let { placement = 'up', mode = 'chat' }: Props = $props();
+  const isSideChat = $derived(mode === 'sidechat');
 
   let open = $state(false);
   let anchorEl = $state<HTMLDivElement | null>(null);
@@ -47,21 +49,44 @@
   const RING_R = 5.5;
   const RING_CIRC = 2 * Math.PI * RING_R;
 
+  const targetChatId = $derived(isSideChat ? store.activeSideChatId : store.activeChatId);
+  const targetModelId = $derived(
+    isSideChat
+      ? store.activeSideChat?.model || store.activeChat?.model || store.activeModel
+      : store.activeModel
+  );
+  const targetAgentId = $derived(
+    isSideChat
+      ? store.activeSideChat?.agent_id || store.activeChat?.agent_id || store.activeAgentId
+      : store.activeAgentId
+  );
+  const isStreaming = $derived(
+    isSideChat ? store.isActiveSideChatStreaming : store.isActiveChatStreaming
+  );
+
   const resolved = $derived(
     resolveContextWindow({
-      usage: store.activeChatContextUsage,
-      modelId: store.activeModel,
-      agentId: store.activeAgentId,
-      messages: store.activeChatId ? store.messages : [],
-      streamingContent: store.isActiveChatStreaming ? store.streamingContent : '',
-      streamingThoughts: store.isActiveChatStreaming ? store.streamingThoughts : []
+      usage: isSideChat ? store.activeSideChatContextUsage : store.activeChatContextUsage,
+      modelId: targetModelId,
+      agentId: targetAgentId,
+      messages: targetChatId ? (isSideChat ? store.sideChatMessages : store.messages) : [],
+      streamingContent: isStreaming
+        ? isSideChat
+          ? (store.activeSideChatStream?.content ?? '')
+          : store.streamingContent
+        : '',
+      streamingThoughts: isStreaming
+        ? isSideChat
+          ? (store.activeSideChatStream?.thoughts ?? [])
+          : store.streamingThoughts
+        : []
     })
   );
 
   const usage = $derived(
     resolveModelUsage({
-      agentId: store.activeAgentId,
-      modelId: store.activeModel,
+      agentId: targetAgentId,
+      modelId: targetModelId,
       providerModels: store.providerModels,
       usage: store.antigravityUsage,
       claudeUsage: store.claudeUsage,
@@ -92,11 +117,10 @@
     return `${ctx}${use ? `, ${use}` : ''}. Open context and usage details`;
   });
 
-  const activeModelLabel = $derived(formatModelLabel(store.activeModel, store.providerModels));
-  const activeModelBrand = $derived(getModelBrand(activeModelLabel || store.activeModel));
-  const isStreaming = $derived(store.isActiveChatStreaming);
-  const resetAvailable = $derived(Boolean(store.activeChatId) && resolved.used > 0);
-  const handoffAvailable = $derived(Boolean(store.activeChatId) && store.messages.length > 0);
+  const activeModelLabel = $derived(formatModelLabel(targetModelId, store.providerModels));
+  const activeModelBrand = $derived(getModelBrand(activeModelLabel || targetModelId));
+  const resetAvailable = $derived(Boolean(targetChatId) && resolved.used > 0);
+  const handoffAvailable = $derived(!isSideChat && Boolean(targetChatId) && store.messages.length > 0);
   const canReset = $derived(resetAvailable && !isStreaming);
   const canHandoff = $derived(handoffAvailable && !isStreaming);
   const STREAMING_HINT = 'Wait for the response to finish';
@@ -182,7 +206,7 @@
   }
 
   async function handleResetContext() {
-    const chatId = store.activeChatId;
+    const chatId = targetChatId;
     if (!chatId || !canReset || resetting) return;
     resetting = true;
     try {
@@ -302,7 +326,7 @@
       >
       <div class="ctx-win-hdr">
         <div class="ctx-win-hdr-text">
-          <div class="ctx-win-title">Context window</div>
+          <div class="ctx-win-title">{isSideChat ? 'Side chat context' : 'Context window'}</div>
           <div class="ctx-win-sub">
             Active:
             <span
@@ -438,7 +462,9 @@
           {/if}
         </div>
         {#if isStreaming}
-          <p class="ctx-win-note">{STREAMING_HINT} to reset or hand off.</p>
+          <p class="ctx-win-note">
+            {STREAMING_HINT} to reset{handoffAvailable ? ' or hand off' : ''}.
+          </p>
         {/if}
       {/if}
       </div>

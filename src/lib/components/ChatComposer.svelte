@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onDestroy, untrack } from 'svelte';
-  import { ArrowUp, Square, X, Clock, Users } from 'lucide-svelte';
+  import { ArrowUp, Plus, Square, X, Clock, Users } from 'lucide-svelte';
   import BranchPickerMenu from './BranchPickerMenu.svelte';
   import ContextWindowPopover from './ContextWindowPopover.svelte';
   import ModelPickerMenu from './ModelPickerMenu.svelte';
@@ -33,7 +33,7 @@
     isClankSkillName,
     matchSlashTrigger
   } from '../slashSkills';
-  import { insertInlineQuote } from '../sideChat';
+  import { getSideChatDraftKey, insertInlineQuote } from '../sideChat';
   import { store } from '../stores/app.svelte';
   import {
     clearComposerDraft,
@@ -50,16 +50,41 @@
     onSent?: () => void;
     /** Chat this composer targets; defaults to the active chat (split view mounts one per pane). */
     chatId?: string;
+    /** `'sidechat'` keeps the exact main composer chrome without workspace/model/queue extras. */
+    mode?: 'chat' | 'sidechat';
   }
 
-  let { placeholder = 'Reply...', autofocus = false, onSent, chatId }: Props = $props();
+  let {
+    placeholder = 'Reply...',
+    autofocus = false,
+    onSent,
+    chatId,
+    mode = 'chat'
+  }: Props = $props();
 
-  const targetChatId = $derived<string | null>(chatId ?? store.activeChatId);
-  const isPaneComposer = $derived(Boolean(chatId) && chatId !== store.activeChatId);
+  const isSideChat = $derived(mode === 'sidechat');
+  const targetChatId = $derived<string | null>(
+    isSideChat ? store.activeSideChatId : (chatId ?? store.activeChatId)
+  );
+  const draftKey = $derived<string | null>(
+    isSideChat
+      ? (store.activeSideChatId ?? getSideChatDraftKey(store.pendingSideChat?.parentChatId))
+      : targetChatId
+  );
+  const isPaneComposer = $derived(!isSideChat && Boolean(chatId) && chatId !== store.activeChatId);
 
-  let draftChatId = $state<string | null>(untrack(() => chatId ?? store.activeChatId));
+  function initialDraftKey(): string | null {
+    return mode === 'sidechat'
+      ? (store.activeSideChatId ?? getSideChatDraftKey(store.pendingSideChat?.parentChatId))
+      : (chatId ?? store.activeChatId);
+  }
+
+  let draftChatId = $state<string | null>(untrack(initialDraftKey));
   let lastNewChatVersion = $state(untrack(() => store.newChatSessionVersion));
-  let draft = $state(loadComposerDraft(untrack(() => chatId ?? store.activeChatId)));
+  let lastPendingSideChat = $state(
+    untrack(() => (mode === 'sidechat' ? store.pendingSideChat : null))
+  );
+  let draft = $state(loadComposerDraft(untrack(initialDraftKey)));
   let picking = $state(false);
   let submitting = $state(false);
   let shellEl = $state<HTMLDivElement | null>(null);
@@ -84,6 +109,7 @@
   // Two composers can be mounted at once (split view), so every id-referenced element is per-instance.
   const uid = $props.id();
   const sendHintId = `composer-send-hint-${uid}`;
+  const streamingHintId = `composer-streaming-hint-${uid}`;
   const slashListboxId = `slash-skills-listbox-${uid}`;
   const slashOptionId = (idx: number) => `slash-skill-option-${uid}-${idx}`;
   const slashMenuKey = `slash-skills-${uid}`;
@@ -100,25 +126,31 @@
   const attachShortcutLabel = isMac ? '⌘U' : 'Ctrl+U';
   const attachKeyShortcuts = isMac ? 'Meta+U' : 'Control+U';
 
-  const pendingItems = $derived(store.getPendingAttachments(targetChatId));
+  const pendingItems = $derived(store.getPendingAttachments(draftKey));
   const uploading = $derived(pendingItems.some((item) => item.uploading));
   const readyAttachments = $derived(
     pendingItems
       .map((item) => item.attachment)
       .filter((a): a is Attachment => a !== null)
   );
-  const isStreaming = $derived(store.isChatStreaming(targetChatId));
-  const isCreating = $derived(!targetChatId && store.creatingChat);
+  const isStreaming = $derived(
+    isSideChat ? store.isActiveSideChatStreaming : store.isChatStreaming(targetChatId)
+  );
+  const isCreating = $derived(
+    isSideChat ? !targetChatId && store.creatingSideChat : !targetChatId && store.creatingChat
+  );
   const isBusy = $derived(isCreating || submitting);
-  const paneContextItems = $derived(store.getPendingContextItems(targetChatId));
+  const paneContextItems = $derived(isSideChat ? [] : store.getPendingContextItems(targetChatId));
   const hasContent = $derived(
     draft.trim().length > 0 ||
       readyAttachments.length > 0 ||
       paneContextItems.length > 0
   );
-  const canSend = $derived(!isBusy && !uploading && hasContent);
-  const queuedMessages = $derived(store.getQueuedMessages(targetChatId));
-  const effectivePlaceholder = $derived(isStreaming ? 'Queue a follow-up…' : placeholder);
+  const canSend = $derived(!isBusy && !uploading && hasContent && (!isSideChat || !isStreaming));
+  const queuedMessages = $derived(isSideChat ? [] : store.getQueuedMessages(targetChatId));
+  const effectivePlaceholder = $derived(
+    !isSideChat && isStreaming ? 'Queue a follow-up…' : placeholder
+  );
   const sendHint = $derived(
     store.settings.send_with_cmd_enter
       ? 'Command Enter sends, Enter adds a newline.'
@@ -135,7 +167,7 @@
     lastQueueCount = count;
   });
 
-  const slashMatch = $derived(matchSlashTrigger(draft, slashCursorPos));
+  const slashMatch = $derived(isSideChat ? null : matchSlashTrigger(draft, slashCursorPos));
   const slashMatchKey = $derived(slashMatch ? `${slashMatch.start}:${slashMatch.query}` : null);
   const slashMenuOpen = $derived(slashMatch !== null && slashMatchKey !== slashDismissedKey);
   const filteredSlashSkills = $derived(
@@ -145,7 +177,7 @@
     filteredSlashSkills[slashSelectedIndex] ?? filteredSlashSkills[0] ?? null
   );
 
-  const atMatch = $derived(matchAtTrigger(draft, slashCursorPos));
+  const atMatch = $derived(isSideChat ? null : matchAtTrigger(draft, slashCursorPos));
   const atMatchKey = $derived(atMatch ? `${atMatch.start}:${atMatch.query}` : null);
   const atMenuOpen = $derived(!slashMenuOpen && atMatch !== null && atMatchKey !== atDismissedKey);
   const linearNeedsSetup = $derived(
@@ -163,6 +195,7 @@
 
   const knownLinearPreviews = $derived.by(() => {
     const map = new Map<string, LinearIssuePreviewData>();
+    if (isSideChat) return map;
     for (const item of paneContextItems) {
       if (item.kind !== 'linear') continue;
       const preview = extractLinearPreviewFromContextItem(item);
@@ -178,7 +211,7 @@
   });
 
   const draftSegments = $derived(
-    tokenizeComposerRichText(draft, store.skills, knownLinearPreviews)
+    isSideChat ? [] : tokenizeComposerRichText(draft, store.skills, knownLinearPreviews)
   );
   const hasUsedSkills = $derived(draftSegments.some((seg) => Boolean(seg.skill)));
   const hasClankSkill = $derived(hasClankSkillSegment(draftSegments));
@@ -198,6 +231,10 @@
 
   function requestStop() {
     disarmStop();
+    if (isSideChat) {
+      void store.stopSideChatGeneration();
+      return;
+    }
     const stopChatId = targetChatId ?? undefined;
     window.dispatchEvent(new CustomEvent('clankers:stop-requested', { detail: stopChatId }));
     void store.stopGeneration(stopChatId);
@@ -226,6 +263,7 @@
   }
 
   $effect(() => {
+    if (isSideChat) return;
     const onFocusComposer = () => {
       if (isPaneComposer) return;
       requestAnimationFrame(() => textareaEl?.focus());
@@ -291,12 +329,13 @@
 
   // Team card "Edit prompt" hands the composer a one-shot draft; consume it so remounts keep user edits.
   $effect(() => {
+    if (isSideChat) return;
     const prefill = store.composerPrefill;
     if (!prefill) return;
     if (untrack(() => isPaneComposer)) return;
     const text = store.consumeComposerPrefill(prefill.version);
     if (text === null) return;
-    draftChatId = untrack(() => targetChatId);
+    draftChatId = untrack(() => draftKey);
     draft = text;
     slashCursorPos = text.length;
     composerSelection = { start: text.length, end: text.length };
@@ -310,20 +349,32 @@
   });
 
   $effect(() => {
-    const nextChatId = targetChatId;
+    const nextDraftKey = draftKey;
     const nextNewChatVersion = store.newChatSessionVersion;
+    const nextPendingSideChat = isSideChat ? store.pendingSideChat : null;
     const resetNewChat =
-      nextChatId === null &&
+      !isSideChat &&
+      nextDraftKey === null &&
       draftChatId === null &&
       nextNewChatVersion !== lastNewChatVersion;
+    const resetPendingSideChat =
+      isSideChat && nextPendingSideChat !== null && nextPendingSideChat !== lastPendingSideChat;
     lastNewChatVersion = nextNewChatVersion;
-    if (nextChatId !== draftChatId || resetNewChat) {
+    lastPendingSideChat = nextPendingSideChat;
+    if (nextDraftKey !== draftChatId || resetNewChat || resetPendingSideChat) {
       // The first send creates the chat mid-submit: keep whatever is in the box rather than
       // loading the (empty) stored draft for the brand-new chat id.
-      const createdBySubmit = draftChatId === null && nextChatId !== null && untrack(() => submitting);
-      draftChatId = nextChatId;
+      const createdBySubmit =
+        (isSideChat
+          ? Boolean(
+              draftChatId?.startsWith('sidechat:') &&
+                nextDraftKey &&
+                !nextDraftKey.startsWith('sidechat:')
+            )
+          : draftChatId === null && nextDraftKey !== null) && untrack(() => submitting);
+      draftChatId = nextDraftKey;
       if (!createdBySubmit) {
-        draft = loadComposerDraft(nextChatId);
+        draft = loadComposerDraft(nextDraftKey);
         composerSelection = null;
         slashCursorPos = draft.length;
         slashDismissedKey = null;
@@ -377,6 +428,10 @@
     composerSelection = { start, end };
   }
 
+  export function focus() {
+    textareaEl?.focus();
+  }
+
   export function insertQuote(quotedText: string) {
     const sel = composerSelection;
     const applied = insertInlineQuote(draft, quotedText, sel?.start, sel?.end);
@@ -386,7 +441,7 @@
     composerSelection = { start: applied.cursorPos, end: applied.cursorPos };
     slashDismissedKey = null;
     atDismissedKey = null;
-    saveComposerDraft(targetChatId, draft);
+    saveComposerDraft(draftKey, draft);
     requestAnimationFrame(() => {
       autoResize();
       if (!textareaEl) return;
@@ -399,7 +454,7 @@
     slashDismissedKey = null;
     atDismissedKey = null;
     syncSlashCursor();
-    saveComposerDraft(targetChatId, draft);
+    saveComposerDraft(draftKey, draft);
     autoResize();
   }
 
@@ -487,7 +542,7 @@
   }
 
   function retryAttachment(key: string) {
-    const uploadChatId = targetChatId;
+    const uploadChatId = draftKey;
     const target = store.getPendingAttachments(uploadChatId).find((item) => item.key === key);
     if (!target?.upload || target.uploading) return;
     const upload = target.upload;
@@ -502,7 +557,7 @@
   export async function addFiles(files: FileList | File[]) {
     const list = Array.from(files);
     if (list.length === 0) return;
-    const uploadChatId = targetChatId;
+    const uploadChatId = draftKey;
 
     const entries = list.map((file) => {
       const isImage = file.type.startsWith('image/');
@@ -532,7 +587,7 @@
 
   async function handleAttachClick() {
     if (picking) return;
-    const uploadChatId = targetChatId;
+    const uploadChatId = draftKey;
 
     if (window.clankers?.pickFileRefs && window.clankers?.uploadPickedFile) {
       picking = true;
@@ -631,7 +686,7 @@
   }
 
   function removeAttachment(key: string) {
-    store.removePendingAttachment(targetChatId, key);
+    store.removePendingAttachment(draftKey, key);
   }
 
   function editQueuedMessage(item: QueuedMessage) {
@@ -661,6 +716,7 @@
   }
 
   function sendForTarget(text: string, atts: Attachment[]): Promise<unknown> {
+    if (isSideChat) return store.sendSideChatMessage(text, atts);
     if (!isPaneComposer) return store.sendMessage(text, atts);
     // Split-view pane: must never fall back to sendMessage, which targets the active chat.
     const sendToChat = (store as any).sendMessageToChat as
@@ -680,7 +736,7 @@
 
   async function submit() {
     if (!canSend || submitting) return;
-    const submitChatId = targetChatId;
+    const submitDraftKey = draftKey;
     const text = draft;
     const itemsSnapshot = [...pendingItems];
     const atts = [...readyAttachments];
@@ -690,18 +746,18 @@
       if (started) {
         onSent?.();
         const sentKeys = new Set(itemsSnapshot.map((item) => item.key));
-        clearComposerDraft(submitChatId);
-        draftChatId = targetChatId;
+        clearComposerDraft(submitDraftKey);
+        draftChatId = draftKey;
         // Slow createChat: keep anything typed after the snapshot instead of wiping it.
         const remaining =
           draft === text ? '' : draft.startsWith(text) ? draft.slice(text.length).trimStart() : draft;
         draft = remaining;
-        if (remaining) saveComposerDraft(targetChatId, remaining);
+        if (remaining) saveComposerDraft(draftKey, remaining);
         composerSelection = null;
         slashCursorPos = 0;
         slashDismissedKey = null;
         atDismissedKey = null;
-        store.clearPendingAttachments(submitChatId, sentKeys);
+        store.clearPendingAttachments(submitDraftKey, sentKeys);
         requestAnimationFrame(() => autoResize());
       }
     } finally {
@@ -866,7 +922,7 @@
   <span class="sr-only" aria-live="polite" aria-atomic="true">
     {stopArmed ? 'Press Escape again to stop the response' : ''}
   </span>
-  {#if queuedMessages.length > 0 && targetChatId}
+  {#if !isSideChat && queuedMessages.length > 0 && targetChatId}
     <QueuedMessagesTray
       chatId={targetChatId}
       messages={queuedMessages}
@@ -875,7 +931,7 @@
     />
   {/if}
 
-  {#if store.pendingTeamCardLink && !targetChatId}
+  {#if !isSideChat && store.pendingTeamCardLink && !targetChatId}
     {@const link = store.pendingTeamCardLink}
     <div class="team-draft-banner" role="status">
       <Users size={12} aria-hidden="true" />
@@ -906,7 +962,7 @@
   {/if}
 
   <ContextAttachmentStrip
-    chatId={targetChatId}
+    chatId={draftKey}
     contextItems={paneContextItems}
     attachments={pendingItems}
     onRemoveContextItem={removeContextItem}
@@ -914,40 +970,42 @@
     onRemoveAttachment={removeAttachment}
   />
 
-  <SlashCommandMenu
-    open={slashMenuOpen}
-    anchorEl={shellEl}
-    width={shellWidth}
-    id={slashListboxId}
-    popoverKey={slashMenuKey}
-    skills={filteredSlashSkills}
-    query={slashMatch?.query ?? ''}
-    loading={store.skillsLoading && store.skills.length === 0}
-    selectedIndex={slashSelectedIndex}
-    optionId={slashOptionId}
-    onSelect={selectSlashSkill}
-    onHighlight={(idx) => (slashSelectedIndex = idx)}
-    onDismiss={dismissSlashMenu}
-  />
+  {#if !isSideChat}
+    <SlashCommandMenu
+      open={slashMenuOpen}
+      anchorEl={shellEl}
+      width={shellWidth}
+      id={slashListboxId}
+      popoverKey={slashMenuKey}
+      skills={filteredSlashSkills}
+      query={slashMatch?.query ?? ''}
+      loading={store.skillsLoading && store.skills.length === 0}
+      selectedIndex={slashSelectedIndex}
+      optionId={slashOptionId}
+      onSelect={selectSlashSkill}
+      onHighlight={(idx) => (slashSelectedIndex = idx)}
+      onDismiss={dismissSlashMenu}
+    />
 
-  <LinearMentionMenu
-    open={atMenuOpen}
-    anchorEl={shellEl}
-    width={shellWidth}
-    id={atListboxId}
-    popoverKey={atMenuKey}
-    issues={filteredLinearIssues}
-    query={atMatch?.query ?? ''}
-    loading={store.linearIssuesLoading}
-    error={store.linearIssuesError}
-    needsSetup={linearNeedsSetup}
-    selectedIndex={atSelectedIndex}
-    optionId={atOptionId}
-    onSelect={selectLinearIssue}
-    onHighlight={(idx) => (atSelectedIndex = idx)}
-    onRefresh={() => void store.refreshLinearIssues({ force: true })}
-    onDismiss={dismissAtMenu}
-  />
+    <LinearMentionMenu
+      open={atMenuOpen}
+      anchorEl={shellEl}
+      width={shellWidth}
+      id={atListboxId}
+      popoverKey={atMenuKey}
+      issues={filteredLinearIssues}
+      query={atMatch?.query ?? ''}
+      loading={store.linearIssuesLoading}
+      error={store.linearIssuesError}
+      needsSetup={linearNeedsSetup}
+      selectedIndex={atSelectedIndex}
+      optionId={atOptionId}
+      onSelect={selectLinearIssue}
+      onHighlight={(idx) => (atSelectedIndex = idx)}
+      onRefresh={() => void store.refreshLinearIssues({ force: true })}
+      onDismiss={dismissAtMenu}
+    />
+  {/if}
 
   <div class="composer-input-wrap">
     {#if hasRichHighlights}
@@ -969,37 +1027,48 @@
       rows={1}
       spellcheck="true"
       placeholder={effectivePlaceholder}
-      role="combobox"
-      aria-label="Chat message"
-      aria-autocomplete="list"
-      aria-expanded={slashMenuOpen || atMenuOpen}
-      aria-controls={slashMenuOpen ? slashListboxId : atMenuOpen ? atListboxId : undefined}
-      aria-activedescendant={slashMenuOpen && activeSlashSkill
-        ? slashOptionId(slashSelectedIndex)
-        : atMenuOpen && activeLinearIssue
-          ? atOptionId(atSelectedIndex)
-          : undefined}
+      role={isSideChat ? undefined : 'combobox'}
+      aria-label={isSideChat ? 'Message in side chat' : 'Chat message'}
+      aria-autocomplete={isSideChat ? undefined : 'list'}
+      aria-expanded={isSideChat ? undefined : slashMenuOpen || atMenuOpen}
+      aria-controls={isSideChat
+        ? undefined
+        : slashMenuOpen
+          ? slashListboxId
+          : atMenuOpen
+            ? atListboxId
+            : undefined}
+      aria-activedescendant={isSideChat
+        ? undefined
+        : slashMenuOpen && activeSlashSkill
+          ? slashOptionId(slashSelectedIndex)
+          : atMenuOpen && activeLinearIssue
+            ? atOptionId(atSelectedIndex)
+            : undefined}
       oninput={handleInput}
       onscroll={syncHighlightScroll}
       onclick={() => {
-        syncSlashCursor();
+        if (!isSideChat) syncSlashCursor();
       }}
       onselect={() => {
-        syncSlashCursor();
+        if (!isSideChat) syncSlashCursor();
       }}
       onkeyup={(e) => {
         if (
-          e.key === 'ArrowLeft' ||
-          e.key === 'ArrowRight' ||
-          e.key === 'ArrowUp' ||
-          e.key === 'ArrowDown' ||
-          e.key === 'Home' ||
-          e.key === 'End'
+          !isSideChat &&
+          (e.key === 'ArrowLeft' ||
+            e.key === 'ArrowRight' ||
+            e.key === 'ArrowUp' ||
+            e.key === 'ArrowDown' ||
+            e.key === 'Home' ||
+            e.key === 'End')
         ) {
           syncSlashCursor();
         }
       }}
-      aria-describedby={sendHintId}
+      aria-describedby={isSideChat && isStreaming && !stopArmed
+        ? `${sendHintId} ${streamingHintId}`
+        : sendHintId}
       aria-keyshortcuts={attachKeyShortcuts}
       onkeydown={handleKeydown}
       onpaste={handlePaste}
@@ -1008,11 +1077,20 @@
   <!-- Keyboard help is screen-reader only; the visible UI stays quiet. -->
   <span id={sendHintId} class="sr-only">
     {sendHint} {attachShortcutLabel} adds files.{#if isStreaming}
-      Messages queue while a response runs; press Escape twice to stop.{/if}
+      {#if isSideChat}
+        You can send once this reply finishes, or press Escape twice to stop.
+      {:else}
+        Messages queue while a response runs; press Escape twice to stop.
+      {/if}{/if}
   </span>
   {#if stopArmed}
     <p class="composer-hint" aria-hidden="true">
       Press Esc again to stop · {stopShortcutLabel} stops immediately
+    </p>
+  {:else if isSideChat && isStreaming}
+    <!-- Side chats have no queue: say why Enter won't send instead of silently ignoring it. -->
+    <p id={streamingHintId} class="composer-streaming-hint">
+      You can send once this reply finishes, or stop it.
     </p>
   {/if}
 
@@ -1027,36 +1105,63 @@
   />
 
   <div class="composer-bar">
-    <div class="composer-left" role="group" aria-label="Attachments and workspace">
-      <ComposerPlusMenu
-        {picking}
-        busy={picking || uploading}
-        {canStartSideChat}
-        {attachShortcutLabel}
-        {attachKeyShortcuts}
-        onAddFiles={addFilesFromMenu}
-        onInsertSlash={insertSlashTrigger}
-        onInsertAt={insertAtTrigger}
-        onStartSideChat={startSideChat}
-      />
+    <div
+      class="composer-left"
+      role="group"
+      aria-label={isSideChat ? 'Attachments' : 'Attachments and workspace'}
+    >
+      {#if isSideChat}
+        <button
+          type="button"
+          class="attach-btn"
+          class:picking
+          aria-busy={picking || uploading ? 'true' : undefined}
+          aria-label="Add files or photos"
+          aria-keyshortcuts={attachKeyShortcuts}
+          title={`Add files or photos (${attachShortcutLabel})`}
+          onclick={addFilesFromMenu}
+        >
+          <Plus size={16} aria-hidden="true" />
+        </button>
+      {:else}
+        <ComposerPlusMenu
+          {picking}
+          busy={picking || uploading}
+          {canStartSideChat}
+          {attachShortcutLabel}
+          {attachKeyShortcuts}
+          onAddFiles={addFilesFromMenu}
+          onInsertSlash={insertSlashTrigger}
+          onInsertAt={insertAtTrigger}
+          onStartSideChat={startSideChat}
+        />
 
-      <RepoPickerMenu />
+        <RepoPickerMenu />
 
-      <BranchPickerMenu />
+        <BranchPickerMenu />
+      {/if}
     </div>
 
-    <div class="composer-right" role="group" aria-label="Model and send controls">
-      <ModelPickerMenu />
+    <div
+      class="composer-right"
+      role="group"
+      aria-label={isSideChat ? 'Context and send controls' : 'Model and send controls'}
+    >
+      {#if !isSideChat}
+        <ModelPickerMenu />
+      {/if}
 
-      <ContextWindowPopover />
+      <ContextWindowPopover mode={isSideChat ? 'sidechat' : 'chat'} />
 
-      {#if isStreaming && !hasContent}
+      {#if isStreaming && (isSideChat || !hasContent)}
         <button
           type="button"
           class="send-btn stop"
           onclick={requestStop}
-          title={`Stop generating (${stopShortcutLabel}, or Esc twice in an empty composer)`}
-          aria-label="Stop generating"
+          title={isSideChat
+            ? `Stop side chat response (${stopShortcutLabel}, or Esc twice in an empty composer)`
+            : `Stop generating (${stopShortcutLabel}, or Esc twice in an empty composer)`}
+          aria-label={isSideChat ? 'Stop side chat response' : 'Stop generating'}
           aria-keyshortcuts="Meta+Period Control+Period"
         >
           <Square size={12} fill="currentColor" aria-hidden="true" />
@@ -1086,8 +1191,20 @@
           disabled={!canSend}
           aria-busy={isBusy ? 'true' : undefined}
           onclick={() => void submit()}
-          title={isBusy ? 'Creating chat…' : 'Send message'}
-          aria-label={isBusy ? 'Creating chat…' : 'Send message'}
+          title={isBusy
+            ? isSideChat
+              ? 'Starting side chat…'
+              : 'Creating chat…'
+            : isSideChat
+              ? 'Send side chat message'
+              : 'Send message'}
+          aria-label={isBusy
+            ? isSideChat
+              ? 'Starting side chat…'
+              : 'Creating chat…'
+            : isSideChat
+              ? 'Send side chat message'
+              : 'Send message'}
         >
           {#if isBusy}
             <Spinner size={14} />
@@ -1312,6 +1429,40 @@
     min-width: 0;
   }
 
+  .attach-btn {
+    width: 28px;
+    height: 28px;
+    border-radius: 50%;
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition:
+      background var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)),
+      color var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)),
+      transform var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
+  }
+
+  .attach-btn:hover,
+  .attach-btn.picking {
+    background: var(--bg-surface-hover);
+    color: var(--text-strong);
+  }
+
+  .attach-btn:active {
+    transform: scale(0.92);
+    background: var(--bg-surface-active);
+    color: var(--text-strong);
+  }
+
+  .attach-btn:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 1px;
+  }
+
   .send-btn {
     width: 30px;
     height: 30px;
@@ -1340,6 +1491,11 @@
   @container composer (max-width: 380px) {
     .composer-left > :global(.repo-anchor) {
       flex-shrink: 0;
+    }
+
+    .attach-btn {
+      width: 26px;
+      height: 26px;
     }
 
     .send-btn {
@@ -1420,8 +1576,17 @@
     font-weight: 500;
   }
 
+  .composer-streaming-hint {
+    position: relative;
+    margin: 0 2px;
+    font-size: 11px;
+    line-height: 1.3;
+    color: var(--text-muted);
+  }
+
   @media (prefers-reduced-motion: reduce) {
-    .composer-shell {
+    .composer-shell,
+    .attach-btn {
       transition: none;
     }
   }

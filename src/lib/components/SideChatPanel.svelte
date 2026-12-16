@@ -3,16 +3,17 @@
   import { fly } from 'svelte/transition';
   import {
     ArrowDown,
-    ArrowUp,
     ChevronLeft,
     CornerUpLeft,
     Loader2,
     MessagesSquare,
     Quote,
-    Square,
     Trash2,
+    Upload,
     X
   } from 'lucide-svelte';
+  import ChatComposer from './ChatComposer.svelte';
+  import MessageAttachments from './message/MessageAttachments.svelte';
   import {
     handleMarkdownClickEvent,
     renderMarkdown,
@@ -28,18 +29,16 @@
   import { store } from '../stores/app.svelte';
   import type { Chat } from '../types';
 
-  let draft = $state('');
-  let inputEl = $state<HTMLTextAreaElement | null>(null);
+  let composerRef = $state<ReturnType<typeof ChatComposer> | undefined>();
   let messagesEl = $state<HTMLDivElement | null>(null);
   let messagesInnerEl = $state<HTMLDivElement | null>(null);
   let stick: StickToBottomController | null = null;
   let showJumpPill = $state(false);
   const reduceMotion = prefersReducedMotion();
-  const streamingHintId = `sc-streaming-hint-${Math.random().toString(36).slice(2, 9)}`;
   let outcomeEditorOpen = $state(false);
   let outcomeDraft = $state('');
   let outcomeEl = $state<HTMLTextAreaElement | null>(null);
-  let sending = $state(false);
+  let dragOver = $state(false);
   let liveAnnouncement = $state('');
   let confirmDeleteId = $state<string | null>(null);
   let confirmDeleteTimer: ReturnType<typeof setTimeout> | null = null;
@@ -64,11 +63,19 @@
     formatQuotePreview(quotedText || activeSideChat?.title || '', 48)
   );
 
+  const composerPlaceholder = $derived(
+    questionTarget
+      ? 'Discuss or refine this answer…'
+      : quotedText
+        ? 'Discuss this highlight…'
+        : 'Reply...'
+  );
+
   // Focus input when starting a fresh side chat draft
   $effect(() => {
-    if (pendingDraft && inputEl) {
+    if (pendingDraft && composerRef) {
       outcomeEditorOpen = false;
-      requestAnimationFrame(() => inputEl?.focus());
+      requestAnimationFrame(() => composerRef?.focus());
     }
   });
 
@@ -214,27 +221,30 @@
     el.style.height = `${Math.min(el.scrollHeight, maxH)}px`;
   }
 
-  async function handleSend() {
-    const text = draft.trim();
-    if (!text || sending || isStreaming) return;
-    sending = true;
-    try {
-      const ok = await store.sendSideChatMessage(text);
-      if (ok) {
-        draft = '';
-        if (inputEl) inputEl.style.height = 'auto';
-        await tick();
-        stick?.pin();
-      }
-    } finally {
-      sending = false;
-    }
+  async function handleSideChatSent() {
+    await tick();
+    stick?.pin();
   }
 
-  function handleInputKeydown(e: KeyboardEvent) {
-    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
-      e.preventDefault();
-      void handleSend();
+  function handleDragOver(e: DragEvent) {
+    if (!isInConversation) return;
+    e.preventDefault();
+    e.stopPropagation();
+    dragOver = true;
+  }
+
+  function handleDragLeave(e: DragEvent) {
+    if (e.currentTarget === e.target) dragOver = false;
+  }
+
+  function handleDrop(e: DragEvent) {
+    if (!isInConversation) return;
+    e.preventDefault();
+    e.stopPropagation();
+    dragOver = false;
+    const files = e.dataTransfer?.files;
+    if (files && files.length > 0) {
+      void composerRef?.addFiles(files);
     }
   }
 
@@ -311,8 +321,17 @@
   role="region"
   aria-label="Side chat"
   onkeydown={handlePanelKeydown}
+  ondragover={handleDragOver}
+  ondragleave={handleDragLeave}
+  ondrop={handleDrop}
 >
   <span class="sr-only" aria-live="polite" aria-atomic="true">{liveAnnouncement}</span>
+  {#if dragOver && isInConversation}
+    <div class="sc-drop-overlay" aria-hidden="true">
+      <Upload size={22} />
+      <span>Drop files to attach</span>
+    </div>
+  {/if}
   {#if !store.activeChatId}
     <div class="sc-empty">
       <MessagesSquare size={22} aria-hidden="true" />
@@ -525,7 +544,14 @@
         {#each store.sideChatMessages as msg (msg.id)}
           {#if msg.role === 'user'}
             <article class="sc-msg user" aria-label="Your side chat message">
-              <div class="sc-user-bubble selectable">{msg.content}</div>
+              {#if msg.attachments && msg.attachments.length > 0}
+                <div class="sc-user-attachments">
+                  <MessageAttachments attachments={msg.attachments} />
+                </div>
+              {/if}
+              {#if msg.content}
+                <div class="sc-user-bubble selectable">{msg.content}</div>
+              {/if}
             </article>
           {:else}
             {@const cleaned = stripAcpActivityMarkers(msg.content)}
@@ -663,60 +689,44 @@
       </div>
     {/if}
 
-    <div class="sc-composer">
-      <textarea
-        bind:this={inputEl}
-        bind:value={draft}
-        class="sc-input"
-        rows={1}
-        spellcheck="true"
-        placeholder={questionTarget ? 'Discuss or refine this answer…' : 'Discuss this highlight…'}
-        aria-label="Message in side chat"
-        aria-describedby={isStreaming ? streamingHintId : undefined}
-        readonly={sending}
-        aria-busy={sending ? 'true' : undefined}
-        oninput={() => autoResize(inputEl, 140)}
-        onkeydown={handleInputKeydown}
-      ></textarea>
-      {#if isStreaming}
-        <button
-          type="button"
-          class="sc-send-btn stop"
-          onclick={() => void store.stopSideChatGeneration()}
-          aria-label="Stop side chat response"
-          title="Stop"
-        >
-          <Square size={12} />
-        </button>
-      {:else}
-        <button
-          type="button"
-          class="sc-send-btn"
-          disabled={!draft.trim() || sending}
-          onclick={() => void handleSend()}
-          aria-label="Send side chat message"
-          title="Send (Enter)"
-        >
-          <ArrowUp size={14} />
-        </button>
-      {/if}
+    <div class="sc-composer-dock">
+      <ChatComposer
+        bind:this={composerRef}
+        mode="sidechat"
+        placeholder={composerPlaceholder}
+        onSent={handleSideChatSent}
+      />
     </div>
-    {#if isStreaming}
-      <!-- Side chats have no queue: say why Enter won't send instead of silently ignoring it. -->
-      <p id={streamingHintId} class="sc-streaming-hint">
-        You can send once this reply finishes, or stop it.
-      </p>
-    {/if}
   {/if}
 </div>
 
 <style>
   .sidechat-panel {
+    position: relative;
     display: flex;
     flex-direction: column;
     height: 100%;
     min-height: 0;
     overflow: hidden;
+  }
+
+  .sc-drop-overlay {
+    position: absolute;
+    inset: 8px;
+    z-index: 20;
+    border-radius: 12px;
+    border: 2px dashed var(--accent-border);
+    background: color-mix(in srgb, var(--bg-surface) 88%, transparent);
+    backdrop-filter: blur(4px);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    color: var(--accent-text);
+    font-size: 13px;
+    font-weight: 500;
+    pointer-events: none;
   }
 
   .sc-empty {
@@ -1037,10 +1047,6 @@
     background: var(--danger-soft);
   }
 
-  .sc-input[readonly] {
-    opacity: 0.7;
-  }
-
   .sc-messages {
     flex: 1;
     min-height: 0;
@@ -1056,12 +1062,6 @@
     display: flex;
     flex-direction: column;
     gap: 10px;
-  }
-
-  .sc-streaming-hint {
-    margin: -6px 14px 10px;
-    font-size: 11px;
-    color: var(--text-muted);
   }
 
   .sc-loading {
@@ -1090,6 +1090,14 @@
 
   .sc-msg.user {
     align-items: flex-end;
+  }
+
+  .sc-user-attachments {
+    max-width: 90%;
+  }
+
+  .sc-user-attachments :global(.msg-attachments) {
+    justify-content: flex-end;
   }
 
   .sc-user-bubble {
@@ -1236,64 +1244,14 @@
     cursor: not-allowed;
   }
 
-  .sc-composer {
-    margin: 0 12px 12px;
-    padding: 7px 8px 7px 11px;
-    border-radius: 11px;
-    border: none;
-    background: var(--bg-surface);
-    display: flex;
-    align-items: flex-end;
-    gap: 6px;
+  .sc-composer-dock {
+    padding: 0 10px 10px;
     flex-shrink: 0;
-  }
-
-  .sc-composer:focus-within {
-    background: var(--bg-surface-hover);
-  }
-
-  .sc-input {
-    flex: 1;
-    min-width: 0;
-    border: none;
-    background: transparent;
-    color: var(--text-strong);
-    font-family: inherit;
-    font-size: 12.5px;
-    line-height: 1.45;
-    resize: none;
-    outline: none;
-    padding: 2px 0;
-    max-height: 140px;
-  }
-
-  .sc-send-btn {
-    width: 26px;
-    height: 26px;
-    border-radius: 7px;
-    border: none;
-    background: var(--accent-color);
-    color: #ffffff;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    cursor: pointer;
-    flex-shrink: 0;
-  }
-
-  .sc-send-btn:disabled {
-    opacity: 0.35;
-    cursor: not-allowed;
-  }
-
-  .sc-send-btn.stop {
-    background: var(--danger);
   }
 
   .sc-outcome-btn:focus-visible,
   .sc-icon-btn:focus-visible,
   .sc-use-outcome-btn:focus-visible,
-  .sc-send-btn:focus-visible,
   .sc-btn-primary:focus-visible,
   .sc-btn-secondary:focus-visible,
   .sc-list-btn:focus-visible {
