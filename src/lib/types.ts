@@ -617,6 +617,83 @@ export interface ActiveStreamSnapshot {
   started_at_ms: number;
 }
 
+export type GrokBotTunnelMode = 'cloudflared' | 'custom';
+
+export interface GrokBotConfig {
+  tunnel_mode: GrokBotTunnelMode;
+  custom_callback_base_url: string;
+  cloudflared_installed: boolean;
+  tunnel_running: boolean;
+  tunnel_url: string | null;
+  tunnel_error: string | null;
+  callback_port: number;
+}
+
+export interface UpdateGrokBotConfigRequest {
+  tunnel_mode?: GrokBotTunnelMode;
+  custom_callback_base_url?: string;
+}
+
+export interface GrokBot {
+  id: string;
+  name: string;
+  slug: string;
+  role: string;
+  webhook_url: string;
+  has_bearer_token: boolean;
+  bearer_token_preview: string;
+  default_target_persona_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateGrokBotRequest {
+  name: string;
+  slug?: string;
+  role?: string;
+  webhook_url: string;
+  bearer_token?: string;
+  default_target_persona_id?: string | null;
+}
+
+export interface UpdateGrokBotRequest {
+  name?: string;
+  slug?: string;
+  role?: string;
+  webhook_url?: string;
+  bearer_token?: string;
+  clear_bearer_token?: boolean;
+  default_target_persona_id?: string | null;
+}
+
+export interface AskGrokBotRequest {
+  prompt: string;
+  payload?: unknown;
+  target_persona_id?: string | null;
+  wait?: boolean;
+  timeout_secs?: number;
+}
+
+export type GrokBotRequestStatus = 'pending' | 'completed' | 'failed' | 'expired';
+
+export interface GrokBotRequest {
+  id: string;
+  bot_id: string;
+  bot_name: string;
+  prompt: string;
+  payload: unknown;
+  status: GrokBotRequestStatus;
+  answer: string | null;
+  summary: string | null;
+  response_data: unknown;
+  error: string | null;
+  target_persona_id: string | null;
+  triggered_id: string | null;
+  created_at: string;
+  expires_at: string;
+  completed_at: string | null;
+}
+
 export type ServerWsEvent =
   | { type: 'chat:user_message'; payload: ChatMessage }
   | { type: 'chat:updated'; payload: Chat }
@@ -640,7 +717,8 @@ export type ServerWsEvent =
     }
   | { type: 'usage:claude_updated'; payload: AntigravityUsageResponse }
   | { type: 'terminal:output'; payload: { id: string; data_b64: string } }
-  | { type: 'terminal:exit'; payload: { id: string; exit_code: number | null } };
+  | { type: 'terminal:exit'; payload: { id: string; exit_code: number | null } }
+  | { type: 'grok_bot:request'; payload: GrokBotRequest };
 
 export interface PickedFile {
   name: string;

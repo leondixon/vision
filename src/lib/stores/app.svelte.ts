@@ -131,6 +131,7 @@ import {
   type GuideDisplayOptions
 } from '../changeGuide';
 import { swarmStore } from './swarm.svelte';
+import { grokBotStore } from './grokBot.svelte';
 import { teamStore } from './team.svelte';
 import type { TeamActionCard } from '../teamTypes';
 import type {
@@ -157,6 +158,7 @@ import type {
   ChangeGuideResponse,
   ChangeGuideScope,
   GitDiffResponse,
+  GrokBotRequest,
   HandoffRequest,
   HandoffResponse,
   IntegrationCheck,
@@ -1283,6 +1285,25 @@ class AppStore {
         this.claudeUsageError = event.payload.error ?? null;
         break;
       }
+      case 'grok_bot:request': {
+        this.handleGrokBotRequest(event.payload);
+        break;
+      }
+    }
+  }
+
+  private handleGrokBotRequest(request: GrokBotRequest) {
+    const previous = grokBotStore.upsertRequest(request);
+    // The backend can re-broadcast a finished request; only toast the transition.
+    if (previous === request.status) return;
+    if (request.status === 'completed') {
+      const persona = request.triggered_id ? teamStore.getPersona(request.target_persona_id) : undefined;
+      const triggered = request.triggered_id ? ` · triggered ${persona?.name ?? 'bot'}` : '';
+      this.showToast(`${request.bot_name} replied${triggered}`, { variant: 'success' });
+    } else if (request.status === 'failed') {
+      this.showToast(`${request.bot_name} request failed${request.error ? `: ${request.error}` : ''}`, {
+        variant: 'error'
+      });
     }
   }
 
