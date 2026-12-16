@@ -78,134 +78,137 @@
   }
 </script>
 
-<header class="persona-header" aria-labelledby="team-all-heading">
-  <div class="ph-main">
+<div class="team-header">
+  <header class="ph-bar" aria-labelledby="team-all-heading">
     <span class="team-avatar" aria-hidden="true">
-      <MessageSquare size={16} />
+      <MessageSquare size={13} />
     </span>
-    <div class="ph-text">
-      <h1 id="team-all-heading" class="ph-name" tabindex="-1">All Bots</h1>
-      <p class="ph-sub">
-        {teamStore.personas.length}
-        {teamStore.personas.length === 1 ? 'bot' : 'bots'}
-        {#if pendingTotal > 0}· {pendingTotal} pending{/if}
-      </p>
-    </div>
-  </div>
-  <div class="ph-actions">
-    <button
-      type="button"
-      class="conn-pill"
-      data-tone={connectionTone}
-      onclick={openBrainSettings}
-      aria-label={`Bot brain: ${connectionLabel}, ${connectionStatusText}. Open Cloud Brain settings`}
-      title={isRemote && teamStore.brainConfig.remoteUrl
-        ? `${teamStore.brainConfig.remoteUrl} · ${connectionStatusText}`
-        : `Bots run on this Mac · ${connectionStatusText}`}
-    >
-      <span class="conn-dot" class:pulse={teamStore.connectionStatus === 'connecting'} aria-hidden="true"></span>
-      {#if isRemote}
-        <Cloud size={12} aria-hidden="true" />
-      {:else}
-        <Laptop size={12} aria-hidden="true" />
-      {/if}
-      <span>{connectionLabel}</span>
-    </button>
-    <Button size="sm" onclick={() => teamStore.openPersonaBuilder()} title="Create a new bot in chat">
-      <UserPlus size={12} aria-hidden="true" />
-      <span>New bot</span>
-    </Button>
-    {#if grokBotStore.bots.length > 0}
+    <h1 id="team-all-heading" class="ph-name" tabindex="-1">All Bots</h1>
+    <span class="ph-sub">
+      {teamStore.personas.length}
+      {teamStore.personas.length === 1 ? 'bot' : 'bots'}
+      {#if pendingTotal > 0}· {pendingTotal} pending{/if}
+    </span>
+    <div class="ph-actions">
+      <button
+        type="button"
+        class="conn-pill"
+        data-tone={connectionTone}
+        onclick={openBrainSettings}
+        aria-label={`Bot brain: ${connectionLabel}, ${connectionStatusText}. Open Cloud Brain settings`}
+        title={isRemote && teamStore.brainConfig.remoteUrl
+          ? `${teamStore.brainConfig.remoteUrl} · ${connectionStatusText}`
+          : `Bots run on this Mac · ${connectionStatusText}`}
+      >
+        <span class="conn-dot" class:pulse={teamStore.connectionStatus === 'connecting'} aria-hidden="true"></span>
+        {#if isRemote}
+          <Cloud size={12} aria-hidden="true" />
+        {:else}
+          <Laptop size={12} aria-hidden="true" />
+        {/if}
+        <span class="btn-label">{connectionLabel}</span>
+      </button>
       <Button
         size="sm"
-        bind:el={askButtonEl}
-        active={askOpen}
-        aria-haspopup="dialog"
-        aria-expanded={askOpen}
-        aria-controls={askOpen ? 'grok-ask-popover' : undefined}
-        title="Ask a headless Grok Bot routine"
-        onclick={() => (askOpen = !askOpen)}
+        onclick={() => teamStore.openPersonaBuilder()}
+        aria-label="New bot"
+        title="Create a new bot in chat"
       >
-        <Sparkles size={12} aria-hidden="true" />
-        <span>Ask Grok Bot</span>
+        <UserPlus size={12} aria-hidden="true" />
+        <span class="btn-label">New bot</span>
       </Button>
-    {/if}
-    <Button
-      variant="primary"
-      size="sm"
-      loading={teamStore.isAnyRunning}
-      onclick={() => void handleRunCheck()}
-      disabled={teamStore.personas.length === 0}
-      aria-label={teamStore.isAnyRunning ? 'Checking…' : RUN_CHECK_LABEL}
-      title={RUN_CHECK_LABEL}
-    >
-      {#if teamStore.isAnyRunning}
-        <span>Checking…</span>
-      {:else}
-        <Play size={11} aria-hidden="true" />
-        <span>Run Check</span>
+      {#if grokBotStore.bots.length > 0}
+        <Button
+          size="sm"
+          bind:el={askButtonEl}
+          active={askOpen}
+          aria-haspopup="dialog"
+          aria-expanded={askOpen}
+          aria-controls={askOpen ? 'grok-ask-popover' : undefined}
+          aria-label="Ask Grok Bot"
+          title="Ask a headless Grok Bot routine"
+          onclick={() => (askOpen = !askOpen)}
+        >
+          <Sparkles size={12} aria-hidden="true" />
+          <span class="btn-label">Ask Grok Bot</span>
+        </Button>
       {/if}
-    </Button>
-    <IconButton
-      variant="surface"
-      ariaLabel="Manage bots"
-      title="Manage bots"
-      aria-haspopup="dialog"
-      onclick={onManagePersonas}
-    >
-      <SlidersHorizontal size={13} aria-hidden="true" />
-    </IconButton>
-    <IconButton
-      id="team-overflow-reset"
-      ariaLabel="Reset bots feed…"
-      active={confirmingReset}
-      aria-expanded={confirmingReset}
-      aria-controls="team-reset-confirm"
-      onclick={() => (confirmingReset ? cancelReset() : (confirmingReset = true))}
-    >
-      <RotateCcw size={12} aria-hidden="true" />
-    </IconButton>
-  </div>
-</header>
+      <Button
+        variant="primary"
+        size="sm"
+        loading={teamStore.isAnyRunning}
+        onclick={() => void handleRunCheck()}
+        disabled={teamStore.personas.length === 0}
+        aria-label={teamStore.isAnyRunning ? 'Checking…' : RUN_CHECK_LABEL}
+        title={RUN_CHECK_LABEL}
+      >
+        {#if teamStore.isAnyRunning}
+          <span class="btn-label">Checking…</span>
+        {:else}
+          <Play size={11} aria-hidden="true" />
+          <span class="btn-label">Run Check</span>
+        {/if}
+      </Button>
+      <IconButton
+        ariaLabel="Manage bots"
+        title="Manage bots"
+        aria-haspopup="dialog"
+        onclick={onManagePersonas}
+      >
+        <SlidersHorizontal size={13} aria-hidden="true" />
+      </IconButton>
+      <IconButton
+        id="team-overflow-reset"
+        ariaLabel="Reset bots feed…"
+        title="Reset bots feed…"
+        active={confirmingReset}
+        aria-expanded={confirmingReset}
+        aria-controls="team-reset-confirm"
+        onclick={() => (confirmingReset ? cancelReset() : (confirmingReset = true))}
+      >
+        <RotateCcw size={12} aria-hidden="true" />
+      </IconButton>
+    </div>
+  </header>
+
+  {#if confirmingReset}
+    <div id="team-reset-confirm" class="ph-strip">
+      <ConfirmBar
+        message="Reset the bots feed?"
+        description="This permanently deletes all bot messages and action cards. Your bots and their settings are kept. This can't be undone."
+        confirmLabel={resetting ? 'Deleting…' : 'Delete all messages'}
+        busy={resetting}
+        onConfirm={() => void confirmReset()}
+        onCancel={cancelReset}
+      />
+    </div>
+  {/if}
+</div>
 
 <GrokBotAskPopover open={askOpen} anchorEl={askButtonEl} onClose={closeAsk} />
 
-{#if confirmingReset}
-  <div id="team-reset-confirm">
-    <ConfirmBar
-      message="Reset the bots feed?"
-      description="This permanently deletes all bot messages and action cards. Your bots and their settings are kept. This can't be undone."
-      confirmLabel={resetting ? 'Deleting…' : 'Delete all messages'}
-      busy={resetting}
-      onConfirm={() => void confirmReset()}
-      onCancel={cancelReset}
-    />
-  </div>
-{/if}
-
 <style>
-  .persona-header {
-    display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
-    gap: 16px;
-    padding-bottom: 14px;
+  .team-header {
     border-bottom: 1px solid var(--border-subtle);
-    flex-wrap: wrap;
+    background: var(--bg-chat);
   }
 
-  .ph-main {
+  .ph-bar {
+    container: team-header / inline-size;
     display: flex;
     align-items: center;
-    gap: 12px;
+    flex-wrap: wrap;
+    gap: 4px 8px;
+    min-height: 44px;
     min-width: 0;
-    flex: 1 1 320px;
+    padding: 0 18px;
+    box-sizing: border-box;
   }
 
   .team-avatar {
-    width: 40px;
-    height: 40px;
-    border-radius: 11px;
+    width: 22px;
+    height: 22px;
+    border-radius: 6px;
     flex-shrink: 0;
     display: inline-flex;
     align-items: center;
@@ -214,39 +217,56 @@
     color: var(--accent-text);
   }
 
-  .ph-text {
-    min-width: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-  }
-
   .ph-name {
     margin: 0;
-    font-size: 17px;
-    font-weight: 650;
-    letter-spacing: -0.01em;
+    font-size: 13.5px;
+    font-weight: 600;
+    letter-spacing: -0.015em;
     color: var(--text-strong);
+    white-space: nowrap;
+  }
+
+  .ph-name:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 2px;
+    border-radius: 3px;
   }
 
   .ph-sub {
-    margin: 0;
-    font-size: 12px;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 11.5px;
     color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
   }
 
   .ph-actions {
+    margin-left: auto;
     display: inline-flex;
-    flex-wrap: wrap;
-    min-width: 0;
-    max-width: 100%;
     align-items: center;
-    gap: 6px;
+    gap: 4px;
+    min-width: 0;
+    padding: 6px 0;
+  }
+
+  .ph-strip {
+    max-width: 760px;
+    margin: 0 auto;
+    padding: 0 20px 10px;
+  }
+
+  /* Narrow panes: icon-only actions keep the bar a single 44px line (labels stay in aria-label). */
+  @container team-header (max-width: 620px) {
+    .btn-label {
+      display: none;
+    }
   }
 
   .conn-pill {
     --tone: var(--success);
-    height: 28px;
+    height: 26px;
     padding: 0 9px 0 8px;
     border-radius: 999px;
     border: none;

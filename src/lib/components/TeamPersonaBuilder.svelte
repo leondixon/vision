@@ -7,25 +7,34 @@
     CheckCircle2,
     Clock,
     Cloud,
+    Copy,
     Cpu,
     Pencil,
     Plus,
     RotateCcw,
-    Send,
     SlidersHorizontal,
     Sparkles,
-    Square,
     Trash2,
     UserPlus
   } from 'lucide-svelte';
-  import { tick } from 'svelte';
-  import { draftDisplayName } from '../botDrafts';
-  import { renderMarkdown } from '../markdown';
+  import { onDestroy, tick, untrack } from 'svelte';
+  import { draftDisplayName, type BotDraftEntry } from '../botDrafts';
+  import { createStickToBottomController, type StickToBottomController } from '../stickToBottom';
   import { store } from '../stores/app.svelte';
   import { teamStore } from '../stores/team.svelte';
   import { formatScheduleInterval, personaRuntimeLabel } from '../teamDisplay';
-  import type { PersonaBuilderDraft, TeamPersona } from '../teamTypes';
+  import type { PersonaBuilderDraft, PersonaRuntime, TeamPersona } from '../teamTypes';
+  import type { BadgeTone } from './ui/types';
+  import ChatComposer from './ChatComposer.svelte';
   import RobotAvatar from './RobotAvatar.svelte';
+  import ScrollToBottomPill from './ScrollToBottomPill.svelte';
+  import StreamingStatusRow from './StreamingStatusRow.svelte';
+  import MessageMarkdown from './message/MessageMarkdown.svelte';
+  import UserMessageBubble from './message/UserMessageBubble.svelte';
+  import { writeClipboard } from './message/clipboard';
+  import Badge from './ui/Badge.svelte';
+  import Button from './ui/Button.svelte';
+  import IconButton from './ui/IconButton.svelte';
 
   interface Props {
     /** Allow leaving the builder back to the All Bots feed (true when personas exist). */
@@ -44,18 +53,35 @@
     'Build a Release Ops watcher for CI failures and deploys'
   ];
 
-  let freshInputText = $state('');
+  const WELCOME_MESSAGE =
+    "Tell me about the bot you'd like to add — what should they watch, review, or help you with? " +
+    "We'll shape their role, instructions, runtime, and schedule together, and create them as soon as they feel right.";
+
+  const COPY_FEEDBACK_MS = 1500;
+
+  let copiedId = $state<string | null>(null);
+  let copiedTimer: ReturnType<typeof setTimeout> | null = null;
+
+  let composerRef = $state<ReturnType<typeof ChatComposer> | null>(null);
   let scrollEl = $state<HTMLDivElement | null>(null);
-  let composerEl = $state<HTMLTextAreaElement | null>(null);
+  let transcriptEl = $state<HTMLDivElement | null>(null);
+  let dockEl = $state<HTMLDivElement | null>(null);
+  let scroller: StickToBottomController | null = null;
+  let showJumpPill = $state(false);
 
   const activeDraft = $derived(teamStore.activeDraft);
+  const activeDraftId = $derived(activeDraft?.id ?? null);
   const entries = $derived(activeDraft?.entries ?? []);
   const currentDraft = $derived(activeDraft?.currentDraft ?? null);
   const createdPersona = $derived(activeDraft?.createdPersona ?? null);
   const thinking = $derived(activeDraft?.thinking ?? false);
   const creating = $derived(activeDraft?.creating ?? false);
   const errorText = $derived(activeDraft?.errorText ?? null);
-  const inputText = $derived(activeDraft ? activeDraft.inputText : freshInputText);
+
+  // Each draft keeps its own composer text so switching drafts in the sidebar never leaks input.
+  const composerDraftKey = $derived(
+    activeDraftId ? `team:builder:${activeDraftId}` : 'team:builder:new'
+  );
 
   const lastEntry = $derived(entries.length > 0 ? entries[entries.length - 1] : null);
   const canRetry = $derived(
@@ -69,42 +95,115 @@
     }
     return [];
   });
+  const headerSubtitle = $derived(
+    thinking
+      ? 'Shaping your bot — safe to switch back to a chat while it works.'
+      : currentDraft && !createdPersona
+        ? currentDraft.role
+        : ''
+  );
+  const composerPlaceholder = $derived(
+    createdPersona
+      ? 'Describe another bot to create…'
+      : currentDraft
+        ? `Refine ${currentDraft.name} (rename, change cadence, add rules, or say "create it")…`
+        : 'Describe the bot you want to create…'
+  );
 
-  function setInputText(value: string) {
-    if (activeDraft) {
-      teamStore.updateDraftInput(activeDraft.id, value);
-    } else {
-      freshInputText = value;
-    }
-  }
-
-  async function scrollToBottom() {
-    await tick();
-    if (scrollEl) {
-      scrollEl.scrollTop = scrollEl.scrollHeight;
-    }
-  }
+  // Shaping runs in the store and survives switching drafts, so its start time comes from the
+  // session (stamped when the request starts). Creating has no stored start, so track it locally.
+  let creatingStartedAt = $state(Date.now());
+  let wasCreating = false;
+  $effect(() => {
+    const busy = creating;
+    if (busy && !wasCreating) creatingStartedAt = Date.now();
+    wasCreating = busy;
+  });
+  const statusStartedAt = $derived(
+    creating
+      ? creatingStartedAt
+      : activeDraft
+        ? Date.parse(activeDraft.updatedAt) || Date.now()
+        : Date.now()
+  );
 
   $effect(() => {
-    void activeDraft?.id;
+    const node = scrollEl;
+    const contentEl = transcriptEl;
+    const dock = dockEl;
+    if (!node) return;
+    const controller = untrack(() =>
+      createStickToBottomController(node, {
+        contentEl,
+        dockEl: dock,
+        onStateChange: (state) => {
+          showJumpPill = state.showJumpPill;
+        }
+      })
+    );
+    scroller = controller;
+    return () => {
+      controller.destroy();
+      if (scroller === controller) scroller = null;
+    };
+  });
+
+  // Opening another draft lands on its latest turn.
+  $effect(() => {
+    void activeDraftId;
+    void tick().then(() => scroller?.scrollToBottom({ smooth: false, forcePin: true }));
+  });
+
+  // A turn the user just sent always scrolls into view; replies only follow a pinned reader.
+  $effect(() => {
     void entries.length;
     void thinking;
     void creating;
-    void scrollToBottom();
+    void errorText;
+    const userJustSent = untrack(() => lastEntry?.role === 'user' && thinking);
+    void tick().then(() => {
+      if (userJustSent) scroller?.scrollToBottom({ forcePin: true });
+      else scroller?.notifyContentChanged();
+    });
   });
 
-  function discardCurrentDraft() {
+  onDestroy(() => {
+    if (copiedTimer) clearTimeout(copiedTimer);
+  });
+
+  function jumpToLatest() {
+    scroller?.scrollToBottom({ forcePin: true });
+  }
+
+  async function copyEntry(entry: BotDraftEntry) {
+    if (!(await writeClipboard(entry.content))) return;
+    copiedId = entry.id;
+    if (copiedTimer) clearTimeout(copiedTimer);
+    copiedTimer = setTimeout(() => (copiedId = null), COPY_FEEDBACK_MS);
+  }
+
+  function focusComposer() {
+    requestAnimationFrame(() => composerRef?.focus());
+  }
+
+  // clearDraft() targets the composer's current key: clear the outgoing draft's text, then the
+  // fresh 'new' slot once the key has switched, so neither leaks into the next draft.
+  async function discardCurrentDraft() {
+    composerRef?.clearDraft();
     if (activeDraft) {
       teamStore.discardDraft(activeDraft.id);
     }
-    freshInputText = '';
-    requestAnimationFrame(() => composerEl?.focus());
+    await tick();
+    composerRef?.clearDraft();
+    focusComposer();
   }
 
-  function startNewDraft() {
+  async function startNewDraft() {
+    composerRef?.clearDraft();
     teamStore.openPersonaBuilder();
-    freshInputText = '';
-    requestAnimationFrame(() => composerEl?.focus());
+    await tick();
+    composerRef?.clearDraft();
+    focusComposer();
   }
 
   function stopThinking() {
@@ -138,6 +237,12 @@
     );
   }
 
+  function runtimeTone(runtime: PersonaRuntime): BadgeTone {
+    if (runtime === 'acp') return 'accent';
+    if (runtime === 'cursor') return 'warning';
+    return 'neutral';
+  }
+
   // The backend emits and matches the literal "Create this persona" chip, so only its label is renamed.
   function isCreateChip(chip: string): boolean {
     return chip.toLowerCase().includes('create this persona');
@@ -151,33 +256,18 @@
   async function createFromDraft(draft: PersonaBuilderDraft) {
     if (!activeDraft || creating || createdPersona) return;
     await teamStore.createPersonaFromDraft(activeDraft.id, draft);
-    await scrollToBottom();
   }
 
-  async function sendMessage(rawText?: string) {
-    const fromComposer = rawText === undefined;
-    const text = (rawText ?? inputText).trim();
-    if (!text || thinking || creating) return;
-
-    const targetDraftId = activeDraft?.id ?? null;
-    if (fromComposer && !targetDraftId) {
-      freshInputText = '';
-    }
-
-    await teamStore.sendBuilderMessage(text, targetDraftId, { clearInput: fromComposer });
-    requestAnimationFrame(() => composerEl?.focus());
+  function sendMessage(rawText: string): boolean {
+    const text = rawText.trim();
+    if (!text || thinking || creating) return false;
+    void teamStore.sendBuilderMessage(text, activeDraftId).then(focusComposer);
+    return true;
   }
 
   function retryLastPrompt() {
     if (!activeDraft) return;
     void teamStore.retryBuilderDraft(activeDraft.id);
-  }
-
-  function handleComposerKeydown(e: KeyboardEvent) {
-    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
-      e.preventDefault();
-      void sendMessage();
-    }
   }
 
   function openCreatedPersona(persona: TeamPersona) {
@@ -186,107 +276,99 @@
   }
 </script>
 
+{#snippet copyAction(entry: BotDraftEntry)}
+  <div class="msg-actions" role="group" aria-label="Message actions">
+    <button
+      type="button"
+      class="act-btn"
+      onclick={() => void copyEntry(entry)}
+      title={copiedId === entry.id ? 'Copied' : 'Copy'}
+      aria-label={copiedId === entry.id ? 'Message copied' : 'Copy message'}
+    >
+      {#if copiedId === entry.id}
+        <Check size={13} aria-hidden="true" />
+      {:else}
+        <Copy size={13} aria-hidden="true" />
+      {/if}
+    </button>
+  </div>
+{/snippet}
+
 <div class="builder-panel">
   <div class="builder-scroll" bind:this={scrollEl}>
-    <div class="builder-column">
-      <header class="builder-header" aria-labelledby="persona-builder-heading">
-        <div class="bh-main">
-          {#if canGoBack && onBack}
-            <button
-              type="button"
-              class="tool-btn icon-only"
-              onclick={onBack}
-              aria-label="Back to all bots"
-              title="Back to all bots"
-            >
-              <ArrowLeft size={13} aria-hidden="true" />
-            </button>
-          {/if}
-          {#if currentDraft}
-            <RobotAvatar
-              avatar={currentDraft.avatar}
-              name={currentDraft.name}
-              initials={currentDraft.initials ?? undefined}
-              accent={currentDraft.accent ?? '#5e6ad2'}
-              size={36}
-              rounded="rounded"
-            />
-          {:else}
-            <span class="bh-icon" aria-hidden="true">
-              <Sparkles size={16} />
-            </span>
-          {/if}
-          <div class="bh-text">
-            <div class="bh-title-row">
-              <h1 id="persona-builder-heading" class="bh-title">
-                {activeDraft ? draftDisplayName(activeDraft) : 'New Bot'}
-              </h1>
-              {#if activeDraft && !createdPersona}
-                <span class="draft-pill">Draft</span>
-              {/if}
-            </div>
-            <p class="bh-sub">
-              {#if thinking}
-                Shaping your bot — safe to switch back to a chat while it works.
-              {:else if currentDraft && !createdPersona}
-                {currentDraft.role} — refine together in chat, then create.
-              {:else}
-                Describe the bot you want — refine together in chat, then create.
-              {/if}
-            </p>
-          </div>
-        </div>
-        <div class="bh-actions">
-          {#if activeDraft && !createdPersona}
-            <button
-              type="button"
-              class="tool-btn"
-              onclick={discardCurrentDraft}
-              disabled={creating}
-              title="Discard this draft bot"
-            >
-              <Trash2 size={12} aria-hidden="true" />
-              <span>Discard draft</span>
-            </button>
-          {:else if createdPersona}
-            <button
-              type="button"
-              class="tool-btn"
-              onclick={startNewDraft}
-              title="Start a fresh bot chat"
-            >
-              <RotateCcw size={12} aria-hidden="true" />
-              <span>Start over</span>
-            </button>
-          {/if}
-          {#if onOpenManualForm}
-            <button
-              type="button"
-              class="tool-btn"
-              aria-haspopup="dialog"
-              onclick={() => onOpenManualForm?.(currentDraft, activeDraft?.id ?? null)}
-              title="Configure bot fields manually"
-            >
-              <SlidersHorizontal size={12} aria-hidden="true" />
-              <span>Manual form</span>
-            </button>
-          {/if}
-        </div>
-      </header>
+    <header class="builder-header" aria-labelledby="persona-builder-heading">
+      {#if canGoBack && onBack}
+        <IconButton ariaLabel="Back to all bots" size="sm" onclick={onBack}>
+          <ArrowLeft size={14} aria-hidden="true" />
+        </IconButton>
+      {/if}
+      {#if currentDraft}
+        <RobotAvatar
+          avatar={currentDraft.avatar}
+          name={currentDraft.name}
+          initials={currentDraft.initials ?? undefined}
+          accent={currentDraft.accent ?? '#5e6ad2'}
+          size={20}
+          rounded="rounded"
+        />
+      {:else}
+        <span class="bh-icon" aria-hidden="true">
+          <Sparkles size={12} />
+        </span>
+      {/if}
+      <h1 id="persona-builder-heading" class="bh-title">
+        {activeDraft ? draftDisplayName(activeDraft) : 'New Bot'}
+      </h1>
+      {#if activeDraft && !createdPersona}
+        <Badge tone="warning" size="xs" pill>Draft</Badge>
+      {/if}
+      {#if headerSubtitle}
+        <span class="bh-sub" title={headerSubtitle}>{headerSubtitle}</span>
+      {/if}
+      <div class="bh-actions">
+        {#if activeDraft && !createdPersona}
+          <Button
+            variant="ghost"
+            size="sm"
+            onclick={() => void discardCurrentDraft()}
+            disabled={creating}
+            title="Discard this draft bot"
+          >
+            <Trash2 size={12} aria-hidden="true" />
+            <span>Discard draft</span>
+          </Button>
+        {:else if createdPersona}
+          <Button
+            variant="ghost"
+            size="sm"
+            onclick={() => void startNewDraft()}
+            title="Start a fresh bot chat"
+          >
+            <RotateCcw size={12} aria-hidden="true" />
+            <span>Start over</span>
+          </Button>
+        {/if}
+        {#if onOpenManualForm}
+          <Button
+            variant="ghost"
+            size="sm"
+            aria-haspopup="dialog"
+            onclick={() => onOpenManualForm?.(currentDraft, activeDraft?.id ?? null)}
+            title="Configure bot fields manually"
+          >
+            <SlidersHorizontal size={12} aria-hidden="true" />
+            <span>Manual form</span>
+          </Button>
+        {/if}
+      </div>
+    </header>
 
-      <div class="builder-feed">
-        <article class="msg-row assistant-row" aria-label="Bot Builder welcome">
-          <div class="builder-avatar" aria-hidden="true">
-            <Sparkles size={13} />
-          </div>
+    <div class="messages-body">
+      <div class="messages-inner" bind:this={transcriptEl}>
+        <article class="msg-row" aria-label="Bot Builder welcome">
           <div class="msg-body">
-            <div class="msg-meta">
-              <span class="msg-author">Bot Builder</span>
-            </div>
-            <div class="msg-text">
-              Tell me about the bot you'd like to add — what should they watch, review, or help you
-              with? We'll shape their role, instructions, runtime, and schedule together, and create them
-              as soon as they feel right.
+            <div class="msg-content-col">
+              <MessageMarkdown content={WELCOME_MESSAGE} messageId="builder-welcome" />
             </div>
           </div>
         </article>
@@ -299,172 +381,177 @@
           aria-label="Bot builder conversation"
           aria-relevant="additions"
         >
-        {#each entries as entry, idx (entry.id)}
-          {@const isLatestDraft =
-            entry.role === 'assistant' &&
-            Boolean(entry.draft) &&
-            !createdPersona &&
-            idx === entries.length - 1}
-          {#if entry.role === 'user'}
-            <div class="msg-row user-row">
-              <div class="user-bubble">
-                <div class="msg-meta user-meta">
-                  <span class="msg-author">You</span>
+          {#each entries as entry, idx (entry.id)}
+            {@const isLast = idx === entries.length - 1}
+            {@const isLatestDraft =
+              entry.role === 'assistant' && Boolean(entry.draft) && !createdPersona && isLast}
+            {#if entry.role === 'user'}
+              <article class="msg-row user" class:last-row={isLast} aria-label="Your message">
+                <div class="msg-body">
+                  <div class="msg-content-col">
+                    <UserMessageBubble content={entry.content} />
+                  </div>
+                  <div class="msg-footer">
+                    {@render copyAction(entry)}
+                  </div>
                 </div>
-                <p class="user-text">{entry.content}</p>
-              </div>
-            </div>
-          {:else}
-            <article class="msg-row assistant-row" aria-label="Bot Builder message">
-              <div class="builder-avatar" aria-hidden="true">
-                <Sparkles size={13} />
-              </div>
-              <div class="msg-body">
-                <div class="msg-meta">
-                  <span class="msg-author">Bot Builder</span>
-                </div>
-                <div class="msg-text md-content selectable">
-                  {@html renderMarkdown(entry.content)}
-                </div>
+              </article>
+            {:else}
+              <article class="msg-row" class:last-row={isLast} aria-label="Bot Builder message">
+                <div class="msg-body">
+                  <div class="msg-content-col">
+                    <MessageMarkdown content={entry.content} messageId={entry.id} />
 
-                {#if isLatestDraft && entry.draft}
-                  {@const draft = entry.draft}
-                  <section class="draft-card" aria-label={`Bot draft: ${draft.name}`}>
-                    <div class="draft-top">
-                      <RobotAvatar
-                        avatar={draft.avatar}
-                        name={draft.name}
-                        initials={draft.initials ?? undefined}
-                        accent={draft.accent ?? '#5e6ad2'}
-                        size={38}
-                        rounded="rounded"
-                      />
-                      <div class="draft-id">
-                        <div class="draft-name-row">
-                          <span class="draft-name">{draft.name}</span>
-                          <span class="role-badge">{draft.role}</span>
+                    {#if isLatestDraft && entry.draft}
+                      {@const draft = entry.draft}
+                      <section class="bot-card" aria-label={`Bot draft: ${draft.name}`}>
+                        <div class="card-top">
+                          <RobotAvatar
+                            avatar={draft.avatar}
+                            name={draft.name}
+                            initials={draft.initials ?? undefined}
+                            accent={draft.accent ?? '#5e6ad2'}
+                            size={36}
+                            rounded="rounded"
+                          />
+                          <div class="card-id">
+                            <div class="card-name-row">
+                              <span class="card-name">{draft.name}</span>
+                              <Badge pill>{draft.role}</Badge>
+                            </div>
+                            <div class="card-meta">
+                              <Badge tone={runtimeTone(draft.runtime)}>
+                                {#if draft.runtime === 'llm'}
+                                  <Cloud size={11} aria-hidden="true" />
+                                {:else}
+                                  <Bot size={11} aria-hidden="true" />
+                                {/if}
+                                {draftRuntimeLabel(draft)}
+                              </Badge>
+                              <Badge>
+                                <Clock size={11} aria-hidden="true" />
+                                {scheduleText(draft.scheduleMinutes)}
+                              </Badge>
+                              {#if draft.model}
+                                <Badge mono>
+                                  <Cpu size={11} aria-hidden="true" />
+                                  {draft.model}
+                                </Badge>
+                              {/if}
+                              {#if draft.sources.length > 0}
+                                <Badge title={draft.sources.join(', ')}>
+                                  Sources: {draft.sources.join(', ')}
+                                </Badge>
+                              {/if}
+                            </div>
+                          </div>
                         </div>
-                        <div class="draft-chips">
-                          <span class="meta-chip" data-runtime={draft.runtime}>
-                            {#if draft.runtime === 'llm'}
-                              <Cloud size={11} aria-hidden="true" />
-                            {:else}
-                              <Bot size={11} aria-hidden="true" />
+
+                        {#if draft.systemPrompt}
+                          <details class="card-prompt">
+                            <summary>System instructions</summary>
+                            <p>{draft.systemPrompt}</p>
+                          </details>
+                        {/if}
+
+                        <div class="card-actions">
+                          <Button
+                            variant="primary"
+                            size="sm"
+                            loading={creating}
+                            disabled={thinking}
+                            onclick={() => void createFromDraft(draft)}
+                          >
+                            {#if !creating}
+                              <UserPlus size={12} aria-hidden="true" />
                             {/if}
-                            {draftRuntimeLabel(draft)}
-                          </span>
-                          <span class="meta-chip">
-                            <Clock size={11} aria-hidden="true" />
-                            {scheduleText(draft.scheduleMinutes)}
-                          </span>
-                          {#if draft.model}
-                            <span class="meta-chip">
-                              <Cpu size={11} aria-hidden="true" />
-                              {draft.model}
-                            </span>
-                          {/if}
-                          {#if draft.sources.length > 0}
-                            <span class="meta-chip">
-                              Sources: {draft.sources.join(', ')}
-                            </span>
+                            <span>{creating ? 'Creating…' : `Create ${draft.name}`}</span>
+                          </Button>
+                          {#if onOpenManualForm}
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              disabled={creating}
+                              onclick={() => onOpenManualForm?.(draft, activeDraft?.id ?? null)}
+                            >
+                              <Pencil size={11} aria-hidden="true" />
+                              <span>Edit details</span>
+                            </Button>
                           {/if}
                         </div>
-                      </div>
-                    </div>
-
-                    {#if draft.systemPrompt}
-                      <details class="draft-prompt">
-                        <summary>System instructions</summary>
-                        <p>{draft.systemPrompt}</p>
-                      </details>
+                      </section>
                     {/if}
 
-                    <div class="draft-actions">
-                      <button
-                        type="button"
-                        class="card-btn primary"
-                        disabled={creating || thinking}
-                        aria-busy={creating}
-                        onclick={() => void createFromDraft(draft)}
-                      >
-                        <UserPlus size={12} aria-hidden="true" />
-                        <span>{creating ? 'Creating…' : `Create ${draft.name}`}</span>
-                      </button>
-                      {#if onOpenManualForm}
-                        <button
-                          type="button"
-                          class="card-btn secondary"
-                          disabled={creating}
-                          onclick={() => onOpenManualForm?.(draft, activeDraft?.id ?? null)}
-                        >
-                          <Pencil size={11} aria-hidden="true" />
-                          <span>Edit details</span>
-                        </button>
-                      {/if}
-                    </div>
-                  </section>
-                {/if}
-
-                {#if entry.createdPersona}
-                  {@const persona = entry.createdPersona}
-                  <section class="draft-card created" aria-label={`Created bot: ${persona.name}`}>
-                    <div class="draft-top">
-                      <RobotAvatar
-                        avatar={persona.avatar}
-                        personaId={persona.id}
-                        name={persona.name}
-                        initials={persona.initials}
-                        accent={persona.accent}
-                        size={38}
-                        rounded="rounded"
-                      />
-                      <div class="draft-id">
-                        <div class="draft-name-row">
-                          <span class="draft-name">{persona.name}</span>
-                          <span class="role-badge">{persona.role}</span>
-                          <span class="created-pill">
-                            <CheckCircle2 size={11} aria-hidden="true" />
-                            Added to Bots
-                          </span>
+                    {#if entry.createdPersona}
+                      {@const persona = entry.createdPersona}
+                      <section class="bot-card" aria-label={`Created bot: ${persona.name}`}>
+                        <div class="card-top">
+                          <RobotAvatar
+                            avatar={persona.avatar}
+                            personaId={persona.id}
+                            name={persona.name}
+                            initials={persona.initials}
+                            accent={persona.accent}
+                            size={36}
+                            rounded="rounded"
+                          />
+                          <div class="card-id">
+                            <div class="card-name-row">
+                              <span class="card-name">{persona.name}</span>
+                              <Badge pill>{persona.role}</Badge>
+                              <Badge tone="success" pill>
+                                <CheckCircle2 size={11} aria-hidden="true" />
+                                Added to Bots
+                              </Badge>
+                            </div>
+                            <div class="card-meta">
+                              <Badge tone={runtimeTone(persona.runtime)}>
+                                {#if persona.runtime === 'llm'}
+                                  <Cloud size={11} aria-hidden="true" />
+                                {:else}
+                                  <Bot size={11} aria-hidden="true" />
+                                {/if}
+                                {personaRuntimeLabel(persona, store.agents)}
+                              </Badge>
+                              <Badge>
+                                <Clock size={11} aria-hidden="true" />
+                                {scheduleText(persona.scheduleMinutes)}
+                              </Badge>
+                            </div>
+                          </div>
                         </div>
-                        <div class="draft-chips">
-                          <span class="meta-chip" data-runtime={persona.runtime}>
-                            {#if persona.runtime === 'llm'}
-                              <Cloud size={11} aria-hidden="true" />
-                            {:else}
-                              <Bot size={11} aria-hidden="true" />
-                            {/if}
-                            {personaRuntimeLabel(persona, store.agents)}
-                          </span>
-                          <span class="meta-chip">
-                            <Clock size={11} aria-hidden="true" />
-                            {scheduleText(persona.scheduleMinutes)}
-                          </span>
-                        </div>
-                      </div>
-                    </div>
 
-                    <div class="draft-actions">
-                      <button
-                        type="button"
-                        class="card-btn primary"
-                        onclick={() => openCreatedPersona(persona)}
-                      >
-                        <span>Open {persona.name}</span>
-                        <ArrowUpRight size={12} aria-hidden="true" />
-                      </button>
-                      <button type="button" class="card-btn secondary" onclick={startNewDraft}>
-                        <Plus size={12} aria-hidden="true" />
-                        <span>Create another</span>
-                      </button>
-                    </div>
-                  </section>
-                {/if}
-              </div>
-            </article>
-          {/if}
-        {/each}
+                        <div class="card-actions">
+                          <Button variant="primary" size="sm" onclick={() => openCreatedPersona(persona)}>
+                            <span>Open {persona.name}</span>
+                            <ArrowUpRight size={12} aria-hidden="true" />
+                          </Button>
+                          <Button variant="secondary" size="sm" onclick={() => void startNewDraft()}>
+                            <Plus size={12} aria-hidden="true" />
+                            <span>Create another</span>
+                          </Button>
+                        </div>
+                      </section>
+                    {/if}
+                  </div>
+                  <div class="msg-footer quiet">
+                    {@render copyAction(entry)}
+                  </div>
+                </div>
+              </article>
+            {/if}
+          {/each}
         </div>
+
+        {#if thinking || creating}
+          <div class="msg-row status-row">
+            <StreamingStatusRow
+              label={creating ? 'Creating your bot' : 'Designing your bot'}
+              startedAt={statusStartedAt}
+              expandable={false}
+            />
+          </div>
+        {/if}
 
         {#if activeSuggestions.length > 0}
           <div class="suggestion-bar" role="group" aria-label="Suggested replies">
@@ -473,7 +560,7 @@
                 type="button"
                 class="suggestion-chip"
                 class:create-chip={isCreateChip(chip)}
-                onclick={() => void sendMessage(chip)}
+                onclick={() => sendMessage(chip)}
               >
                 {#if isCreateChip(chip)}
                   <Check size={11} aria-hidden="true" />
@@ -485,85 +572,43 @@
         {/if}
 
         {#if errorText}
-          <div class="builder-error-row" role="alert">
-            <p class="builder-error">{errorText}</p>
+          <div class="builder-notice error" role="alert">
+            <p class="notice-text">{errorText}</p>
             {#if canRetry}
-              <button type="button" class="tool-btn" onclick={retryLastPrompt}>
-                <RotateCcw size={11} aria-hidden="true" />
+              <Button variant="secondary" size="sm" onclick={retryLastPrompt}>
+                <RotateCcw size={12} aria-hidden="true" />
                 <span>Retry</span>
-              </button>
+              </Button>
             {/if}
           </div>
         {:else if canRetry}
-          <div class="retry-row">
-            <span class="retry-hint">Draft interrupted before the builder replied.</span>
-            <button type="button" class="tool-btn" onclick={retryLastPrompt}>
-              <RotateCcw size={11} aria-hidden="true" />
+          <div class="builder-notice">
+            <p class="notice-text">Draft interrupted before the builder replied.</p>
+            <Button variant="secondary" size="sm" onclick={retryLastPrompt}>
+              <RotateCcw size={12} aria-hidden="true" />
               <span>Continue shaping</span>
-            </button>
+            </Button>
           </div>
         {/if}
       </div>
     </div>
-  </div>
 
-  <div class="builder-bottom">
-    <div class="builder-column">
-      <div class="activity-row" class:active={thinking || creating} role="status" aria-live="polite">
-        {#if thinking}
-          <span class="typing-dots" aria-hidden="true"><span></span><span></span><span></span></span>
-          <span class="activity-text">Shaping your bot…</span>
-        {:else if creating}
-          <span class="typing-dots" aria-hidden="true"><span></span><span></span><span></span></span>
-          <span class="activity-text">Creating bot…</span>
-        {/if}
+    <div class="composer-dock" bind:this={dockEl}>
+      <ScrollToBottomPill visible={showJumpPill} onclick={jumpToLatest} />
+      <div class="composer-dock-inner">
+        <ChatComposer
+          bind:this={composerRef}
+          mode="bot"
+          draftKey={composerDraftKey}
+          placeholder={composerPlaceholder}
+          ariaLabel="Describe or refine your new bot"
+          onSubmit={sendMessage}
+          busy={creating}
+          streaming={thinking}
+          onStop={stopThinking}
+          disabled={creating}
+        />
       </div>
-
-      <form
-        class="builder-composer"
-        onsubmit={(e) => {
-          e.preventDefault();
-          void sendMessage();
-        }}
-      >
-        <label for="persona-builder-input" class="sr-only">Describe or refine your new bot</label>
-        <textarea
-          id="persona-builder-input"
-          bind:this={composerEl}
-          rows="1"
-          placeholder={currentDraft && !createdPersona
-            ? `Refine ${currentDraft.name} (rename, change cadence, add rules, or say "create it")…`
-            : 'Describe the bot you want to create…'}
-          aria-describedby="persona-builder-hint"
-          value={inputText}
-          oninput={(e) => setInputText(e.currentTarget.value)}
-          onkeydown={handleComposerKeydown}
-        ></textarea>
-        <span id="persona-builder-hint" class="sr-only">
-          Press Enter to send, Shift+Enter for a new line.
-        </span>
-        {#if thinking}
-          <button
-            type="button"
-            class="send-btn stop"
-            onclick={stopThinking}
-            aria-label="Stop generating"
-            title="Stop"
-          >
-            <Square size={11} aria-hidden="true" />
-          </button>
-        {:else}
-          <button
-            type="submit"
-            class="send-btn"
-            disabled={inputText.trim().length === 0 || creating}
-            aria-label="Send message"
-            title="Send (Enter)"
-          >
-            <Send size={13} aria-hidden="true" />
-          </button>
-        {/if}
-      </form>
     </div>
   </div>
 </div>
@@ -582,46 +627,35 @@
   .builder-scroll {
     flex: 1;
     min-height: 0;
+    min-width: 0;
     overflow-y: auto;
-  }
-
-  .builder-column {
-    width: 100%;
-    max-width: 820px;
-    margin: 0 auto;
-    padding: 0 28px;
-    box-sizing: border-box;
-  }
-
-  .builder-scroll .builder-column {
-    padding-top: 28px;
-    padding-bottom: 24px;
+    overflow-x: hidden;
+    overscroll-behavior-x: none;
     display: flex;
     flex-direction: column;
-    gap: 16px;
   }
+
+  /* --- Header: mirrors ChatView's .chat-header --- */
 
   .builder-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    padding-bottom: 14px;
-    border-bottom: 1px solid var(--border-subtle);
-    flex-wrap: wrap;
-  }
-
-  .bh-main {
-    display: flex;
-    align-items: center;
-    gap: 10px;
+    position: sticky;
+    top: 0;
+    z-index: 15;
+    flex: none;
+    min-height: 44px;
     min-width: 0;
+    padding: 0 18px;
+    border-bottom: 1px solid var(--border-subtle);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    background: var(--bg-chat);
   }
 
   .bh-icon {
-    width: 36px;
-    height: 36px;
-    border-radius: 10px;
+    width: 20px;
+    height: 20px;
+    border-radius: 6px;
     background: var(--accent-soft);
     color: var(--accent-text);
     display: inline-flex;
@@ -630,203 +664,186 @@
     flex-shrink: 0;
   }
 
-  .bh-text {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    min-width: 0;
-  }
-
-  .bh-title-row {
-    display: flex;
-    align-items: center;
-    gap: 7px;
-    min-width: 0;
-  }
-
   .bh-title {
     margin: 0;
-    font-size: 16px;
-    font-weight: 650;
+    font-size: 13.5px;
+    font-weight: 600;
     color: var(--text-strong);
-    letter-spacing: -0.01em;
+    letter-spacing: -0.015em;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+  }
+
+  .bh-sub {
+    min-width: 0;
+    flex: 1 1 0;
+    font-size: 12px;
+    color: var(--text-muted);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
 
-  .draft-pill {
-    flex-shrink: 0;
-    display: inline-flex;
-    align-items: center;
-    height: 18px;
-    padding: 0 7px;
-    border-radius: 999px;
-    font-size: 10.5px;
-    font-weight: 600;
-    letter-spacing: 0.02em;
-    text-transform: uppercase;
-    background: var(--warning-soft);
-    color: var(--warning);
-  }
-
-  .bh-sub {
-    margin: 0;
-    font-size: 12px;
-    color: var(--text-muted);
-  }
-
   .bh-actions {
-    display: flex;
+    margin-left: auto;
+    display: inline-flex;
     align-items: center;
-    gap: 6px;
+    gap: 4px;
     flex-shrink: 0;
   }
 
-  .tool-btn {
-    height: 28px;
-    padding: 0 10px;
-    border-radius: 7px;
-    border: none;
-    background: var(--bg-surface);
-    color: var(--text-secondary);
-    font-size: 12px;
-    font-weight: 500;
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    cursor: pointer;
-    transition: background-color 120ms ease, color 120ms ease;
+  /* --- Transcript: mirrors ChatView's .messages-body / MessageItem geometry --- */
+
+  .messages-body {
+    flex: 1 0 auto;
+    min-width: 0;
+    padding: 10px 20px 14px;
   }
 
-  .tool-btn:hover:not(:disabled) {
-    background: var(--bg-surface-hover);
-    color: var(--text-strong);
+  .messages-inner {
+    width: 100%;
+    max-width: 760px;
+    min-width: 0;
+    margin: 0 auto;
+    display: flex;
+    flex-direction: column;
   }
 
-  .tool-btn:disabled {
-    opacity: 0.5;
-    cursor: not-allowed;
-  }
-
-  .tool-btn.icon-only {
-    width: 28px;
-    padding: 0;
-    justify-content: center;
-  }
-
-  .builder-feed,
   .builder-log {
     display: flex;
     flex-direction: column;
-    gap: 16px;
-  }
-
-  .builder-log:empty {
-    display: none;
   }
 
   .msg-row {
+    position: relative;
     display: flex;
-    gap: 10px;
-    align-items: flex-start;
+    flex-direction: column;
+    min-width: 0;
+    max-width: 100%;
+    padding: 4px 0;
   }
 
-  .user-row {
-    justify-content: flex-end;
-  }
-
-  .user-bubble {
-    max-width: 78%;
-    padding: 9px 13px;
-    border-radius: 12px;
-    background: var(--bg-surface);
-  }
-
-  .user-meta {
-    justify-content: flex-end;
-  }
-
-  .user-text {
-    margin: 4px 0 0;
-    font-size: 13.5px;
-    line-height: 1.5;
-    color: var(--text-primary);
-    white-space: pre-wrap;
-    word-break: break-word;
-  }
-
-  .builder-avatar {
-    width: 26px;
-    height: 26px;
-    border-radius: 8px;
-    background: var(--accent-soft);
-    color: var(--accent-text);
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    flex-shrink: 0;
-    margin-top: 2px;
+  /* The welcome row always precedes, so every user message opens a new turn. */
+  .msg-row.user {
+    align-items: flex-end;
+    padding-top: 20px;
   }
 
   .msg-body {
-    flex: 1;
+    position: relative;
+    width: 100%;
     min-width: 0;
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 4px;
   }
 
-  .msg-meta {
+  .msg-content-col {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    min-width: 0;
+    width: 100%;
+  }
+
+  .msg-row.user .msg-body {
+    flex-direction: row-reverse;
+    align-items: flex-end;
+    justify-content: flex-start;
+    gap: 6px;
+  }
+
+  .msg-row.user .msg-content-col {
+    width: auto;
+    max-width: min(620px, calc(100% - 96px));
+    align-items: flex-end;
+  }
+
+  .msg-footer {
     display: flex;
     align-items: center;
-    gap: 6px;
-    font-size: 11.5px;
+    gap: 8px;
+    min-height: 26px;
+    opacity: 0;
+    transition: opacity var(--dur-fast, 100ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
   }
 
-  .msg-author {
-    font-weight: 600;
-    color: var(--text-strong);
+  .msg-row.user .msg-footer {
+    min-height: 0;
+    flex-shrink: 0;
   }
 
-  .msg-text {
-    font-size: 13.5px;
-    line-height: 1.55;
+  .msg-row:hover .msg-footer,
+  .msg-row:focus-within .msg-footer,
+  .msg-row.last-row .msg-footer {
+    opacity: 1;
+  }
+
+  @media (hover: none) {
+    .msg-footer {
+      opacity: 1;
+    }
+  }
+
+  .msg-actions {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+  }
+
+  .act-btn {
+    width: 26px;
+    height: 26px;
+    border-radius: 6px;
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition:
+      background-color var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)),
+      color var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
+  }
+
+  .act-btn:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 1px;
+  }
+
+  .act-btn:hover,
+  .act-btn:focus-visible {
+    background: var(--bg-surface-hover);
     color: var(--text-primary);
   }
 
-  .msg-text :global(p) {
-    margin: 0 0 6px;
+  .status-row {
+    padding-top: 8px;
   }
 
-  .msg-text :global(p:last-child) {
-    margin-bottom: 0;
-  }
+  /* --- Draft / created bot card --- */
 
-  /* --- Live Persona Draft / Created Card --- */
-
-  .draft-card {
-    margin-top: 4px;
-    padding: 13px 14px;
-    border-radius: 11px;
+  .bot-card {
+    padding: 12px 14px;
+    border-radius: var(--radius-lg, 12px);
+    border: 1px solid var(--border-subtle);
     background: var(--bg-surface);
     display: flex;
     flex-direction: column;
     gap: 10px;
   }
 
-  .draft-card.created {
-    background: var(--bg-surface);
-  }
-
-  .draft-top {
+  .card-top {
     display: flex;
     align-items: center;
     gap: 11px;
     min-width: 0;
   }
 
-  .draft-id {
+  .card-id {
     min-width: 0;
     flex: 1;
     display: flex;
@@ -834,151 +851,65 @@
     gap: 5px;
   }
 
-  .draft-name-row {
+  .card-name-row,
+  .card-meta {
     display: flex;
     align-items: center;
-    gap: 7px;
+    gap: 6px;
     flex-wrap: wrap;
+    min-width: 0;
   }
 
-  .draft-name {
-    font-size: 14.5px;
-    font-weight: 650;
-    color: var(--text-strong);
-  }
-
-  .role-badge {
-    display: inline-flex;
-    align-items: center;
-    height: 19px;
-    padding: 0 7px;
-    border-radius: 999px;
-    font-size: 11px;
-    font-weight: 550;
-    background: var(--bg-surface-hover);
-    color: var(--text-secondary);
-  }
-
-  .created-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    height: 19px;
-    padding: 0 7px;
-    border-radius: 999px;
-    font-size: 11px;
-    font-weight: 600;
-    color: var(--success);
-    background: rgba(63, 185, 80, 0.12);
-  }
-
-  .draft-chips {
-    display: flex;
-    align-items: center;
+  .card-meta {
     gap: 5px;
-    flex-wrap: wrap;
   }
 
-  .meta-chip {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    height: 21px;
-    padding: 0 7px;
-    border-radius: 6px;
-    background: var(--bg-chat);
-    color: var(--text-secondary);
-    font-size: 11px;
-    font-weight: 500;
+  .card-name {
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--text-strong);
+    letter-spacing: -0.01em;
   }
 
-  .meta-chip[data-runtime='acp'] {
-    color: var(--accent-text);
-    background: var(--accent-soft);
-  }
-
-  .meta-chip[data-runtime='cursor'] {
-    color: var(--warning);
-    background: var(--warning-soft);
-  }
-
-  .draft-prompt {
+  .card-prompt {
     font-size: 12px;
     color: var(--text-secondary);
     border-top: 1px solid var(--border-subtle);
     padding-top: 8px;
   }
 
-  .draft-prompt summary {
+  .card-prompt summary {
     cursor: pointer;
-    font-weight: 550;
+    font-weight: 500;
     color: var(--text-muted);
     user-select: none;
   }
 
-  .draft-prompt summary:hover {
+  .card-prompt summary:hover {
     color: var(--text-primary);
   }
 
-  .draft-prompt p {
+  .card-prompt p {
     margin: 6px 0 0;
     white-space: pre-wrap;
     line-height: 1.5;
     color: var(--text-secondary);
   }
 
-  .draft-actions {
+  .card-actions {
     display: flex;
     align-items: center;
     gap: 8px;
     flex-wrap: wrap;
-    padding-top: 2px;
   }
 
-  .card-btn {
-    height: 30px;
-    padding: 0 12px;
-    border-radius: 7px;
-    font-size: 12px;
-    font-weight: 600;
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    cursor: pointer;
-    border: 1px solid transparent;
-    transition: background-color 120ms ease, border-color 120ms ease, opacity 120ms ease;
-  }
-
-  .card-btn.primary {
-    background: var(--accent-color);
-    color: #ffffff;
-  }
-
-  .card-btn.primary:hover:not(:disabled) {
-    filter: brightness(1.06);
-  }
-
-  .card-btn.secondary {
-    background: var(--bg-chat);
-    color: var(--text-primary);
-  }
-
-  .card-btn.secondary:hover:not(:disabled) {
-    background: var(--bg-surface-hover);
-  }
-
-  .card-btn:disabled {
-    opacity: 0.55;
-    cursor: not-allowed;
-  }
-
-  /* --- Suggestion Chips --- */
+  /* --- Suggestion chips --- */
 
   .suggestion-bar {
     display: flex;
     flex-wrap: wrap;
     gap: 7px;
-    padding-left: 36px;
+    padding-top: 12px;
   }
 
   .suggestion-chip {
@@ -994,12 +925,19 @@
     font-weight: 500;
     cursor: pointer;
     text-align: left;
-    transition: background-color 120ms ease, color 120ms ease;
+    transition:
+      background-color var(--motion-fast, 120ms) ease,
+      color var(--motion-fast, 120ms) ease;
   }
 
   .suggestion-chip:hover {
     background: var(--bg-surface-hover);
     color: var(--text-strong);
+  }
+
+  .suggestion-chip:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 1px;
   }
 
   .suggestion-chip.create-chip {
@@ -1009,165 +947,55 @@
 
   .suggestion-chip.create-chip:hover {
     background: var(--accent-color);
-    color: #ffffff;
+    color: var(--text-on-accent);
   }
 
-  .builder-error-row,
-  .retry-row {
+  .builder-notice {
+    margin-top: 12px;
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 10px;
-    padding: 8px 11px;
-    border-radius: 8px;
+    padding: 6px 6px 6px 11px;
+    border-radius: var(--radius-md, 8px);
+    background: var(--bg-surface);
+    color: var(--text-secondary);
     font-size: 12px;
   }
 
-  .builder-error-row {
+  .builder-notice.error {
     background: var(--danger-soft);
     color: var(--danger);
   }
 
-  .builder-error {
+  .notice-text {
+    flex: 1;
+    min-width: 0;
     margin: 0;
-    flex: 1;
-    min-width: 0;
+    padding: 3px 0;
+    overflow-wrap: anywhere;
   }
 
-  .retry-row {
-    background: var(--bg-surface);
-    color: var(--text-secondary);
-  }
+  /* --- Composer dock: mirrors ChatView's .composer-dock --- */
 
-  .retry-hint {
-    flex: 1;
-    min-width: 0;
-  }
-
-  /* --- Bottom Composer --- */
-
-  .builder-bottom {
-    border-top: 1px solid var(--border-subtle);
-    padding: 8px 0 18px;
-    background: var(--bg-chat);
-  }
-
-  .activity-row {
-    min-height: 22px;
-    display: flex;
-    align-items: center;
-    gap: 7px;
-    padding: 0 2px 4px;
-    opacity: 0;
-    transition: opacity 150ms ease;
-  }
-
-  .activity-row.active {
-    opacity: 1;
-  }
-
-  .activity-text {
-    font-size: 12px;
-    color: var(--text-muted);
-  }
-
-  .typing-dots {
-    display: inline-flex;
-    gap: 3px;
-    align-items: center;
-  }
-
-  .typing-dots span {
-    width: 4px;
-    height: 4px;
-    border-radius: 50%;
-    background: var(--accent-color);
-    animation: builder-bounce 1.2s infinite ease-in-out;
-  }
-
-  .typing-dots span:nth-child(2) {
-    animation-delay: 0.16s;
-  }
-
-  .typing-dots span:nth-child(3) {
-    animation-delay: 0.32s;
-  }
-
-  @media (prefers-reduced-motion: reduce) {
-    .typing-dots span {
-      animation: none;
-      opacity: 0.6;
-    }
-  }
-
-  @keyframes builder-bounce {
-    0%, 80%, 100% {
-      opacity: 0.3;
-      transform: translateY(0);
-    }
-    40% {
-      opacity: 1;
-      transform: translateY(-2px);
-    }
-  }
-
-  .builder-composer {
-    display: flex;
-    align-items: flex-end;
-    gap: 8px;
-    padding: 8px 10px 8px 14px;
-    border-radius: 12px;
-    background: var(--bg-surface);
-  }
-
-  .builder-composer:focus-within {
-    background: var(--bg-surface-hover);
-  }
-
-  .builder-composer textarea {
-    flex: 1;
-    min-height: 24px;
-    max-height: 140px;
-    resize: none;
-    border: none;
-    background: transparent;
-    color: var(--text-primary);
-    font: inherit;
-    font-size: 13.5px;
-    line-height: 1.45;
-    outline: none;
-    padding: 2px 0;
-  }
-
-  .builder-composer textarea::placeholder {
-    color: var(--text-muted);
-  }
-
-  .send-btn {
-    width: 30px;
-    height: 30px;
-    border-radius: 8px;
-    border: none;
-    background: var(--accent-color);
-    color: #ffffff;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    cursor: pointer;
+  .composer-dock {
+    position: sticky;
+    bottom: 0;
+    z-index: 25;
+    padding: 6px 20px 12px;
     flex-shrink: 0;
-    transition: opacity 120ms ease, filter 120ms ease;
+    min-width: 0;
+    background: linear-gradient(
+      to bottom,
+      color-mix(in srgb, var(--bg-chat) 0%, transparent) 0%,
+      var(--bg-chat) 14px
+    );
   }
 
-  .send-btn:hover:not(:disabled) {
-    filter: brightness(1.06);
-  }
-
-  .send-btn:disabled {
-    opacity: 0.35;
-    cursor: not-allowed;
-  }
-
-  .send-btn.stop {
-    background: var(--danger);
+  .composer-dock-inner {
+    width: 100%;
+    max-width: 760px;
+    min-width: 0;
+    margin: 0 auto;
   }
 </style>

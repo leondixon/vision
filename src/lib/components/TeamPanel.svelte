@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { ArrowDown, ShieldCheck } from 'lucide-svelte';
+  import { ShieldCheck } from 'lucide-svelte';
   import { onMount, tick, untrack } from 'svelte';
   import { createStickToBottomController, type StickToBottomController } from '../stickToBottom';
   import { store } from '../stores/app.svelte';
@@ -8,6 +8,8 @@
   import { formatDayLabel, messageDayKey } from '../teamDisplay';
   import type { PersonaBuilderDraft, TeamMessage } from '../teamTypes';
   import PermissionCard from './PermissionCard.svelte';
+  import ScrollToBottomPill from './ScrollToBottomPill.svelte';
+  import StreamingStatusRow from './StreamingStatusRow.svelte';
   import TeamPersonaBuilder from './TeamPersonaBuilder.svelte';
   import TeamPersonaModal from './TeamPersonaModal.svelte';
   import TeamAllHeader from './team/TeamAllHeader.svelte';
@@ -28,7 +30,6 @@
   const CLOCK_TICK_MS = 30_000;
   const RECENT_RUNS_LIMIT = 10;
 
-  let draft = $state('');
   let personaModal = $state<{
     personaId: string | null;
     startNew: boolean;
@@ -43,6 +44,7 @@
   let triggerPayload = $state('');
 
   let columnEl = $state<HTMLDivElement | null>(null);
+  let dockEl = $state<HTMLDivElement | null>(null);
   let scroller: StickToBottomController | null = null;
   let pinned = $state(true);
   let showJumpPill = $state(false);
@@ -76,6 +78,31 @@
 
   const feedSize = $derived(teamStore.filteredMessages.length + teamPermissions.length);
 
+  const runningPersonas = $derived(teamStore.personas.filter((p) => teamStore.isPersonaRunning(p.id)));
+  const replyPersona = $derived(teamStore.getPersona(teamStore.replyPendingPersonaId));
+  const activityText = $derived.by(() => {
+    if (replyPersona) return `${replyPersona.name} is typing`;
+    if (selectedPersona) {
+      return teamStore.isPersonaRunning(selectedPersona.id) ? `${selectedPersona.name} is working` : '';
+    }
+    if (runningPersonas.length === 1) return `${runningPersonas[0].name} is working`;
+    if (runningPersonas.length > 1) return `${runningPersonas.length} teammates are working`;
+    if (teamStore.replyPendingPersonaId) return 'A bot is typing';
+    return '';
+  });
+  const activityActive = $derived(activityText.length > 0);
+  // The store has no run start for chat replies or Run Check, so time from when activity first shows;
+  // a single bot's trigger run carries its real start.
+  let activitySince = $state(0);
+  $effect(() => {
+    if (activityActive) untrack(() => (activitySince ||= Date.now()));
+    else activitySince = 0;
+  });
+  const activityStartedAt = $derived.by(() => {
+    const triggerStart = activeRun?.startedAt ? Date.parse(activeRun.startedAt) : NaN;
+    return Number.isFinite(triggerStart) ? triggerStart : activitySince || Date.now();
+  });
+
   onMount(() => {
     // Optional integration: backends without Grok Bot (older builds, remote brains) 404 here.
     void grokBotStore.loadBots().catch(() => {});
@@ -86,10 +113,12 @@
   $effect(() => {
     const node = scrollEl;
     const contentEl = columnEl;
+    const dock = dockEl;
     if (!node) return;
     const controller = untrack(() =>
       createStickToBottomController(node, {
         contentEl,
+        dockEl: dock,
         onStateChange: (state) => {
           pinned = state.pinned;
           showJumpPill = state.showJumpPill;
@@ -102,6 +131,12 @@
       controller.destroy();
       if (scroller === controller) scroller = null;
     };
+  });
+
+  // The live row appearing or clearing changes the feed height; pinned readers should follow it.
+  $effect(() => {
+    void activityActive;
+    untrack(() => void tick().then(() => scroller?.notifyContentChanged()));
   });
 
   // Only count arrivals while the reader is scrolled up; pinned readers follow the feed.
@@ -135,6 +170,11 @@
     scroller?.scrollToBottom({ smooth: true, forcePin: true });
   }
 
+  function followSent() {
+    newCount = 0;
+    void tick().then(() => scroller?.scrollToBottom({ smooth: false, forcePin: true }));
+  }
+
   function showDaySeparator(messages: TeamMessage[], index: number): boolean {
     const key = messageDayKey(messages[index].createdAt);
     if (!key) return false;
@@ -164,7 +204,7 @@
 {:else}
 <div class="team-panel">
   <div class="team-scroll" bind:this={scrollEl}>
-    <div class="team-column" bind:this={columnEl}>
+    <div class="team-head">
       {#if selectedPersona}
         {@const persona = selectedPersona}
         <TeamPersonaHeader
@@ -174,106 +214,123 @@
           onToggleTrigger={() => (triggerOpen = !triggerOpen)}
           onEdit={() => (personaModal = { personaId: persona.id, startNew: false })}
         />
-
-        {#if triggerOpen}
-          <TeamTriggerForm
-            {persona}
-            bind:event={triggerEvent}
-            bind:source={triggerSource}
-            bind:payload={triggerPayload}
-            onClose={closeTrigger}
-          />
-        {/if}
-
-        {#if persona.lastError}
-          <Banner tone="error" title="Last run failed">
-            <span class="pre-wrap">{persona.lastError}</span>
-          </Banner>
-        {/if}
-
-        {#if recentRuns.length > 0}
-          <TeamRecentRuns runs={recentRuns} {activeRun} {nowMs} />
-        {/if}
       {:else}
         <TeamAllHeader onManagePersonas={() => (personaModal = { personaId: null, startNew: false })} />
       {/if}
+    </div>
 
-      {#if teamStore.connectionStatus === 'error'}
-        <Banner tone="error" title={isRemote ? 'Cloud Brain unreachable' : 'Bot brain offline'}>
-          <span class="pre-wrap">{teamStore.connectionError || 'The team backend did not respond.'}</span>
-          {#snippet actions()}
-            <Button size="xs" loading={teamStore.isLoading} onclick={() => void teamStore.refresh()}>
-              {teamStore.isLoading ? 'Retrying…' : 'Retry'}
-            </Button>
-          {/snippet}
-        </Banner>
-      {/if}
+    <div class="team-body">
+      <div class="team-column" bind:this={columnEl}>
+        {#if selectedPersona}
+          {@const persona = selectedPersona}
+          {#if triggerOpen}
+            <TeamTriggerForm
+              {persona}
+              bind:event={triggerEvent}
+              bind:source={triggerSource}
+              bind:payload={triggerPayload}
+              onClose={closeTrigger}
+            />
+          {/if}
 
-      <div
-        class="team-feed"
-        role="log"
-        aria-label={selectedPersona ? `Messages from ${selectedPersona.name}` : 'Bot messages'}
-        aria-busy={teamStore.isLoading}
-      >
-        {#if teamStore.isLoading && teamStore.filteredMessages.length === 0}
-          <div class="feed-skeleton" aria-hidden="true">
-            <div class="skeleton-row"><span class="sk-avatar"></span><span class="sk-lines"></span></div>
-            <div class="skeleton-row"><span class="sk-avatar"></span><span class="sk-lines"></span></div>
-          </div>
-        {:else if teamStore.filteredMessages.length === 0}
-          <EmptyState
-            compact
-            title={selectedPersona ? `No messages from ${selectedPersona.name} yet` : 'Your team is quiet'}
-            description={selectedPersona && selectedPersona.runtime !== 'llm'
-              ? 'Fire a trigger or run a check to wake this bot up.'
-              : 'Run a check to have your bots scan Linear and recent chats.'}
-          />
+          {#if persona.lastError}
+            <Banner tone="error" title="Last run failed">
+              <span class="pre-wrap">{persona.lastError}</span>
+            </Banner>
+          {/if}
+
+          {#if recentRuns.length > 0}
+            <TeamRecentRuns runs={recentRuns} {activeRun} {nowMs} />
+          {/if}
         {/if}
 
-        {#each teamStore.filteredMessages as msg, i (msg.id)}
-          {#if showDaySeparator(teamStore.filteredMessages, i)}
-            <div class="day-separator" role="separator" aria-label={formatDayLabel(msg.createdAt, nowMs)}>
-              <span aria-hidden="true">{formatDayLabel(msg.createdAt, nowMs)}</span>
+        {#if teamStore.connectionStatus === 'error'}
+          <Banner tone="error" title={isRemote ? 'Cloud Brain unreachable' : 'Bot brain offline'}>
+            <span class="pre-wrap">{teamStore.connectionError || 'The team backend did not respond.'}</span>
+            {#snippet actions()}
+              <Button size="xs" loading={teamStore.isLoading} onclick={() => void teamStore.refresh()}>
+                {teamStore.isLoading ? 'Retrying…' : 'Retry'}
+              </Button>
+            {/snippet}
+          </Banner>
+        {/if}
+
+        <div
+          class="team-feed"
+          role="log"
+          aria-label={selectedPersona ? `Messages from ${selectedPersona.name}` : 'Bot messages'}
+          aria-busy={teamStore.isLoading}
+        >
+          {#if teamStore.isLoading && teamStore.filteredMessages.length === 0}
+            <div class="feed-skeleton" aria-hidden="true">
+              <div class="skeleton-row"><span class="sk-avatar"></span><span class="sk-lines"></span></div>
+              <div class="skeleton-row"><span class="sk-avatar"></span><span class="sk-lines"></span></div>
+            </div>
+          {:else if teamStore.filteredMessages.length === 0}
+            <EmptyState
+              compact
+              title={selectedPersona ? `No messages from ${selectedPersona.name} yet` : 'Your team is quiet'}
+              description={selectedPersona && selectedPersona.runtime !== 'llm'
+                ? 'Fire a trigger or run a check to wake this bot up.'
+                : 'Run a check to have your bots scan Linear and recent chats.'}
+            />
+          {/if}
+
+          {#each teamStore.filteredMessages as msg, i (msg.id)}
+            {#if showDaySeparator(teamStore.filteredMessages, i)}
+              <div class="day-separator" role="separator" aria-label={formatDayLabel(msg.createdAt, nowMs)}>
+                <span aria-hidden="true">{formatDayLabel(msg.createdAt, nowMs)}</span>
+              </div>
+            {/if}
+            <div class="msg-slot">
+              <TeamFeedMessage
+                {msg}
+                filtered={Boolean(selectedPersona)}
+                isLast={i === teamStore.filteredMessages.length - 1 && !activityActive}
+              />
+            </div>
+          {/each}
+
+          {#if teamPermissions.length > 0}
+            <section class="perm-section" aria-label="Bot approvals waiting for you">
+              <h2 class="perm-heading">
+                <ShieldCheck size={12} aria-hidden="true" />
+                Waiting for your approval
+              </h2>
+              {#each teamPermissions as permission (permission.id)}
+                {@const owner = teamStore.getPersona(permission.chat_id.slice('team:'.length))}
+                {#if owner && !selectedPersona}
+                  <p class="perm-owner">{owner.name} is asking:</p>
+                {/if}
+                <PermissionCard {permission} />
+              {/each}
+            </section>
+          {/if}
+
+          {#if activityActive}
+            <div class="live-row">
+              <StreamingStatusRow label={activityText} startedAt={activityStartedAt} expandable={false} />
             </div>
           {/if}
-          <TeamFeedMessage {msg} filtered={Boolean(selectedPersona)} />
-        {/each}
-
-        {#if teamPermissions.length > 0}
-          <section class="perm-section" aria-label="Bot approvals waiting for you">
-            <h2 class="perm-heading">
-              <ShieldCheck size={12} aria-hidden="true" />
-              Waiting for your approval
-            </h2>
-            {#each teamPermissions as permission (permission.id)}
-              {@const owner = teamStore.getPersona(permission.chat_id.slice('team:'.length))}
-              {#if owner && !selectedPersona}
-                <p class="perm-owner">{owner.name} is asking:</p>
-              {/if}
-              <PermissionCard {permission} />
-            {/each}
-          </section>
-        {/if}
+        </div>
       </div>
     </div>
-  </div>
 
-  <div class="team-bottom">
-    <span class="sr-only" aria-live="polite" aria-atomic="true">
-      {newCount > 0 ? `${newCount} new ${newCount === 1 ? 'message' : 'messages'}` : ''}
-    </span>
-    {#if !pinned && newCount > 0}
-      <button type="button" class="jump-pill" onclick={jumpToLatest}>
-        <ArrowDown size={12} aria-hidden="true" />
-        <span>{newCount} new · Jump to latest</span>
-      </button>
-    {:else if showJumpPill}
-      <button type="button" class="jump-pill quiet" onclick={jumpToLatest} aria-label="Jump to latest message">
-        <ArrowDown size={12} aria-hidden="true" />
-      </button>
-    {/if}
-    <div class="team-column">
-      <TeamFeedComposer {selectedPersona} bind:draft />
+    <div class="composer-dock" bind:this={dockEl}>
+      <span class="sr-only" aria-live="polite" aria-atomic="true">
+        {newCount > 0 ? `${newCount} new ${newCount === 1 ? 'message' : 'messages'}` : ''}
+      </span>
+      <ScrollToBottomPill
+        visible={showJumpPill || (!pinned && newCount > 0)}
+        onclick={jumpToLatest}
+        label={newCount > 0 ? `${newCount} new` : 'Latest'}
+        ariaLabel={newCount > 0
+          ? `${newCount} new ${newCount === 1 ? 'message' : 'messages'}. Scroll to latest`
+          : 'Scroll to latest messages'}
+      />
+      <div class="composer-dock-inner">
+        <TeamFeedComposer {selectedPersona} onSent={followSent} />
+      </div>
     </div>
   </div>
 </div>
@@ -305,22 +362,38 @@
     background: var(--bg-chat);
   }
 
+  /* Same shell as ChatView: one scroller with a sticky header and a sticky composer dock. */
   .team-scroll {
     flex: 1;
     min-height: 0;
+    min-width: 0;
     overflow-y: auto;
+    overflow-x: hidden;
+    overscroll-behavior-x: none;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .team-head {
+    position: sticky;
+    top: 0;
+    z-index: 15;
+    flex: none;
+    min-width: 0;
+    background: var(--bg-chat);
+  }
+
+  .team-body {
+    flex: 1 0 auto;
+    min-width: 0;
+    padding: 10px 20px 14px;
   }
 
   .team-column {
     width: 100%;
-    max-width: 820px;
+    max-width: 760px;
+    min-width: 0;
     margin: 0 auto;
-    padding: 0 28px;
-    box-sizing: border-box;
-  }
-
-  .team-scroll .team-column {
-    padding-top: 28px;
     display: flex;
     flex-direction: column;
     gap: 12px;
@@ -336,8 +409,21 @@
   .team-feed {
     display: flex;
     flex-direction: column;
-    gap: 20px;
-    padding: 4px 0 16px;
+    min-width: 0;
+  }
+
+  .msg-slot {
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  /* 20px between turns, matching ChatView's .msg-slot rhythm. */
+  .msg-slot:not(:first-child) :global(.msg-row.user) {
+    padding-top: 20px;
+  }
+
+  .live-row {
+    padding: 4px 0;
   }
 
   .feed-skeleton {
@@ -373,6 +459,7 @@
 
   .day-separator {
     display: flex;
+    margin: 14px 0 6px;
     align-items: center;
     gap: 10px;
     font-size: 10.5px;
@@ -380,6 +467,10 @@
     letter-spacing: 0.03em;
     text-transform: uppercase;
     color: var(--text-muted);
+  }
+
+  .day-separator:first-child {
+    margin-top: 4px;
   }
 
   .day-separator::before,
@@ -394,7 +485,7 @@
     display: flex;
     flex-direction: column;
     gap: 8px;
-    padding-top: 4px;
+    padding-top: 16px;
   }
 
   .perm-heading {
@@ -415,50 +506,27 @@
     color: var(--text-secondary);
   }
 
-  /* --- Bottom: jump pill + composer ---------------------------------------- */
+  /* --- Composer dock (mirrors ChatView's .composer-dock) ------------------- */
 
-  .team-bottom {
-    position: relative;
+  .composer-dock {
+    position: sticky;
+    bottom: 0;
+    z-index: 25;
     flex-shrink: 0;
-    border-top: 1px solid var(--border-subtle);
-    background: var(--bg-chat);
-    padding-bottom: 12px;
+    min-width: 0;
+    padding: 6px 20px 12px;
+    background: linear-gradient(
+      to bottom,
+      color-mix(in srgb, var(--bg-chat) 0%, transparent) 0%,
+      var(--bg-chat) 14px
+    );
   }
 
-  .jump-pill {
-    position: absolute;
-    left: 50%;
-    bottom: calc(100% + 10px);
-    transform: translateX(-50%);
-    z-index: 2;
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    height: 28px;
-    padding: 0 12px;
-    border-radius: 999px;
-    border: none;
-    background: var(--bg-surface);
-    color: var(--text-strong);
-    font-size: 11.5px;
-    font-weight: 600;
-    cursor: pointer;
-    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.18);
-  }
-
-  .jump-pill.quiet {
-    width: 28px;
-    padding: 0;
-    justify-content: center;
-  }
-
-  .jump-pill:hover {
-    background: var(--bg-surface-hover);
-  }
-
-  .jump-pill:focus-visible {
-    outline: 2px solid var(--focus-ring);
-    outline-offset: 1px;
+  .composer-dock-inner {
+    width: 100%;
+    max-width: 760px;
+    min-width: 0;
+    margin: 0 auto;
   }
 
   @keyframes shimmer {

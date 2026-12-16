@@ -101,8 +101,8 @@
   }
 </script>
 
-<header class="persona-header" aria-labelledby="team-persona-heading">
-  <div class="ph-main">
+<div class="team-header">
+  <header class="ph-bar" aria-labelledby="team-persona-heading">
     <span class="ph-avatar" aria-hidden="true">
       <RobotAvatar
         avatar={persona.avatar}
@@ -110,154 +110,150 @@
         name={persona.name}
         initials={persona.initials}
         accent={persona.accent}
-        size={40}
+        size={22}
         rounded="rounded"
       />
       <span class="ph-status" data-health={health}></span>
     </span>
-    <div class="ph-text">
-      <div class="ph-title-row">
-        <h1 id="team-persona-heading" class="ph-name">{persona.name}</h1>
-        <span class="ph-role">{persona.role}</span>
-        <span class="ph-health" data-health={health}>
-          {health === 'off' ? 'Paused' : PERSONA_HEALTH_LABELS[health]}
-        </span>
-      </div>
-      <div class="ph-chips">
-        <span
-          class="meta-chip"
-          data-runtime={persona.runtime}
-          title={personaRuntimeDescription(persona, store.agents)}
-        >
-          {#if persona.runtime === 'llm'}
-            <Cloud size={11} aria-hidden="true" />
-          {:else}
-            <Bot size={11} aria-hidden="true" />
-          {/if}
-          <span class="sr-only">Runtime:</span>
-          {agentName}
-        </span>
-        <span
-          class="meta-item schedule-item"
-          title={persona.lastRunAt ? `Last run ${absoluteTime(persona.lastRunAt)}` : 'Never run'}
-        >
-          <Clock size={11} aria-hidden="true" />
-          <span class="sr-only">Schedule:</span>
-          {scheduleLine}
-        </span>
-        {#if persona.model}
-          <span class="meta-item mono" title="Model">
-            <Cpu size={11} aria-hidden="true" />
-            <span class="sr-only">Model:</span>
-            {persona.model}
-          </span>
-        {/if}
-        {#if persona.workspaceDir}
-          <button
-            type="button"
-            class="meta-item path-chip"
-            onclick={() => void copyWorkspacePath(persona.workspaceDir)}
-            title={`${persona.workspaceDir} — click to copy`}
-            aria-label={`Copy workspace path ${persona.workspaceDir}`}
-          >
-            <FolderOpen size={11} aria-hidden="true" />
-            <span class="path-text">{shortenHomePath(persona.workspaceDir)}</span>
-            {#if pathCopied}
-              <Check size={11} aria-hidden="true" />
-            {:else}
-              <Copy size={11} aria-hidden="true" class="path-copy-icon" />
-            {/if}
-          </button>
-        {/if}
-      </div>
-    </div>
-  </div>
+    <h1 id="team-persona-heading" class="ph-name" title={persona.name}>{persona.name}</h1>
+    <span class="ph-role" title={persona.role}>{persona.role}</span>
+    <span class="ph-health" data-health={health}>
+      {health === 'off' ? 'Paused' : PERSONA_HEALTH_LABELS[health]}
+    </span>
 
-  <div class="ph-actions">
-    <Button
-      id="team-trigger-toggle"
-      size="sm"
-      aria-expanded={triggerOpen}
-      aria-controls="team-trigger-form"
-      disabled={!persona.enabled}
-      title={persona.enabled ? `Send a test event to ${persona.name}` : `${persona.name} is paused`}
-      onclick={onToggleTrigger}
-    >
-      <Zap size={12} aria-hidden="true" />
-      <span>Trigger</span>
-    </Button>
-    {#if running}
+    <div class="ph-actions">
       <Button
-        variant="danger"
+        id="team-trigger-toggle"
         size="sm"
-        loading={stopping}
-        onclick={() => void handleStop()}
-        aria-label={`Stop ${persona.name}'s current turn`}
-      >
-        {#if !stopping}<Square size={10} aria-hidden="true" />{/if}
-        <span>{stopping ? 'Stopping…' : 'Stop'}</span>
-      </Button>
-    {:else}
-      <Button
-        variant="primary"
-        size="sm"
-        onclick={() => void handleRunCheck()}
+        aria-expanded={triggerOpen}
+        aria-controls="team-trigger-form"
+        aria-label={`Trigger ${persona.name}`}
         disabled={!persona.enabled}
-        aria-label={runCheckLabel}
-        title={runCheckLabel}
+        title={persona.enabled ? `Send a test event to ${persona.name}` : `${persona.name} is paused`}
+        onclick={onToggleTrigger}
       >
-        <Play size={11} aria-hidden="true" />
-        <span>Run</span>
+        <Zap size={12} aria-hidden="true" />
+        <span class="btn-label">Trigger</span>
       </Button>
-    {/if}
-    <Button
-      size="sm"
-      loading={togglingEnabled}
-      aria-pressed={!persona.enabled}
-      aria-label={persona.enabled ? `Pause ${persona.name}` : `Resume ${persona.name}`}
-      title={persona.enabled
-        ? 'Pause: skip scheduled runs and Run Check'
-        : 'Resume scheduled runs and Run Check'}
-      onclick={() => void toggleEnabled()}
-    >
-      {#if persona.enabled}
-        <Pause size={11} aria-hidden="true" />
-        <span>Pause</span>
+      {#if running}
+        <Button
+          variant="danger"
+          size="sm"
+          loading={stopping}
+          onclick={() => void handleStop()}
+          aria-label={`Stop ${persona.name}'s current turn`}
+        >
+          {#if !stopping}<Square size={10} aria-hidden="true" />{/if}
+          <span class="btn-label">{stopping ? 'Stopping…' : 'Stop'}</span>
+        </Button>
       {:else}
-        <Play size={11} aria-hidden="true" />
-        <span>Resume</span>
+        <Button
+          variant="primary"
+          size="sm"
+          onclick={() => void handleRunCheck()}
+          disabled={!persona.enabled}
+          aria-label={runCheckLabel}
+          title={runCheckLabel}
+        >
+          <Play size={11} aria-hidden="true" />
+          <span class="btn-label">Run</span>
+        </Button>
       {/if}
-    </Button>
-    <Button size="sm" aria-haspopup="dialog" onclick={onEdit} aria-label={`Edit ${persona.name}`}>
-      <Pencil size={12} aria-hidden="true" />
-      <span>Edit</span>
-    </Button>
+      <Button
+        size="sm"
+        loading={togglingEnabled}
+        aria-pressed={!persona.enabled}
+        aria-label={persona.enabled ? `Pause ${persona.name}` : `Resume ${persona.name}`}
+        title={persona.enabled
+          ? 'Pause: skip scheduled runs and Run Check'
+          : 'Resume scheduled runs and Run Check'}
+        onclick={() => void toggleEnabled()}
+      >
+        {#if persona.enabled}
+          <Pause size={11} aria-hidden="true" />
+          <span class="btn-label">Pause</span>
+        {:else}
+          <Play size={11} aria-hidden="true" />
+          <span class="btn-label">Resume</span>
+        {/if}
+      </Button>
+      <Button size="sm" aria-haspopup="dialog" onclick={onEdit} aria-label={`Edit ${persona.name}`}>
+        <Pencil size={12} aria-hidden="true" />
+        <span class="btn-label">Edit</span>
+      </Button>
+    </div>
+  </header>
+
+  <div class="ph-chips">
+    <span
+      class="meta-chip"
+      data-runtime={persona.runtime}
+      title={personaRuntimeDescription(persona, store.agents)}
+    >
+      {#if persona.runtime === 'llm'}
+        <Cloud size={11} aria-hidden="true" />
+      {:else}
+        <Bot size={11} aria-hidden="true" />
+      {/if}
+      <span class="sr-only">Runtime:</span>
+      {agentName}
+    </span>
+    <span
+      class="meta-item schedule-item"
+      title={persona.lastRunAt ? `Last run ${absoluteTime(persona.lastRunAt)}` : 'Never run'}
+    >
+      <Clock size={11} aria-hidden="true" />
+      <span class="sr-only">Schedule:</span>
+      {scheduleLine}
+    </span>
+    {#if persona.model}
+      <span class="meta-item mono" title="Model">
+        <Cpu size={11} aria-hidden="true" />
+        <span class="sr-only">Model:</span>
+        {persona.model}
+      </span>
+    {/if}
+    {#if persona.workspaceDir}
+      <button
+        type="button"
+        class="meta-item path-chip"
+        onclick={() => void copyWorkspacePath(persona.workspaceDir)}
+        title={`${persona.workspaceDir} — click to copy`}
+        aria-label={`Copy workspace path ${persona.workspaceDir}`}
+      >
+        <FolderOpen size={11} aria-hidden="true" />
+        <span class="path-text">{shortenHomePath(persona.workspaceDir)}</span>
+        {#if pathCopied}
+          <Check size={11} aria-hidden="true" />
+        {:else}
+          <Copy size={11} aria-hidden="true" class="path-copy-icon" />
+        {/if}
+      </button>
+    {/if}
   </div>
-</header>
+</div>
 
 <style>
-  .persona-header {
-    display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
-    gap: 16px;
-    padding-bottom: 14px;
+  .team-header {
     border-bottom: 1px solid var(--border-subtle);
-    flex-wrap: wrap;
+    background: var(--bg-chat);
   }
 
-  .ph-main {
+  .ph-bar {
+    container: team-header / inline-size;
     display: flex;
     align-items: center;
-    gap: 12px;
+    gap: 8px;
+    min-height: 44px;
     min-width: 0;
-    flex: 1 1 320px;
+    padding: 0 18px;
+    box-sizing: border-box;
   }
 
   .ph-avatar {
     position: relative;
-    width: 40px;
-    height: 40px;
+    width: 22px;
+    height: 22px;
     flex-shrink: 0;
     display: inline-flex;
     align-items: center;
@@ -269,11 +265,12 @@
     position: absolute;
     right: -2px;
     bottom: -2px;
-    width: 10px;
-    height: 10px;
+    width: 8px;
+    height: 8px;
     border-radius: 50%;
     background: var(--health);
-    border: 2px solid var(--bg-chat);
+    border: 1.5px solid var(--bg-chat);
+    box-sizing: border-box;
   }
 
   [data-health='idle'] {
@@ -296,39 +293,37 @@
     animation: dot-pulse 1.2s ease-in-out infinite;
   }
 
-  .ph-text {
-    min-width: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-  }
-
-  .ph-title-row {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
-  }
-
   .ph-name {
     margin: 0;
-    font-size: 17px;
-    font-weight: 650;
-    letter-spacing: -0.01em;
+    min-width: 0;
+    flex-shrink: 1;
+    font-size: 13.5px;
+    font-weight: 600;
+    letter-spacing: -0.015em;
     color: var(--text-strong);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .ph-role {
+    min-width: 0;
+    flex-shrink: 2;
     font-size: 11.5px;
     color: var(--text-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .ph-health {
+    flex-shrink: 0;
     display: inline-flex;
     align-items: center;
     gap: 5px;
     font-size: 11.5px;
     color: var(--text-secondary);
+    white-space: nowrap;
   }
 
   .ph-health::before {
@@ -336,28 +331,37 @@
     width: 6px;
     height: 6px;
     border-radius: 50%;
-    background: var(--health);
+    background: var(--health, var(--success));
   }
 
   .ph-health[data-health='error'] {
     color: var(--danger);
   }
 
+  .ph-actions {
+    margin-left: auto;
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+
   .ph-chips {
     display: flex;
     align-items: center;
-    gap: 5px;
+    gap: 4px 10px;
     flex-wrap: wrap;
     min-width: 0;
+    margin-top: -6px;
+    padding: 0 18px 7px 48px;
   }
 
-  .ph-actions {
-    display: inline-flex;
-    flex-wrap: wrap;
-    min-width: 0;
-    max-width: 100%;
-    align-items: center;
-    gap: 6px;
+  /* Narrow panes: icon-only actions keep the bar a single 44px line (labels stay in aria-label). */
+  @container team-header (max-width: 560px) {
+    .btn-label,
+    .ph-health {
+      display: none;
+    }
   }
 
   .meta-chip {
@@ -365,9 +369,9 @@
     align-items: center;
     gap: 4px;
     max-width: 100%;
-    height: 21px;
-    padding: 0 7px;
-    border-radius: 6px;
+    height: 19px;
+    padding: 0 6px;
+    border-radius: 5px;
     background: var(--bg-surface);
     color: var(--text-secondary);
     font-size: 11px;
@@ -412,7 +416,7 @@
 
   .path-chip {
     cursor: pointer;
-    height: 21px;
+    height: 19px;
     padding: 0 5px;
     margin-left: -5px;
     border: none;

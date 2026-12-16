@@ -1,147 +1,203 @@
 <script lang="ts">
-  import { handleMarkdownClickEvent, renderMarkdown } from '../../markdown';
+  import { Check, Copy } from 'lucide-svelte';
+  import { onDestroy } from 'svelte';
   import { store } from '../../stores/app.svelte';
   import { teamStore } from '../../stores/team.svelte';
   import { personaHealth } from '../../teamDisplay';
   import type { TeamMessage } from '../../teamTypes';
   import RobotAvatar from '../RobotAvatar.svelte';
+  import MessageMarkdown from '../message/MessageMarkdown.svelte';
+  import UserMessageBubble from '../message/UserMessageBubble.svelte';
+  import { writeClipboard } from '../message/clipboard';
   import { Badge } from '../ui';
   import TeamActionCard from './TeamActionCard.svelte';
-  import { errorMessage } from './teamPanelFormat';
+  import { absoluteTime } from './teamPanelFormat';
 
   interface Props {
     msg: TeamMessage;
     /** In a single-persona view the author name is plain text instead of a filter link. */
     filtered: boolean;
+    /** Last row in the feed: its hover footer stays visible, like main chat. */
+    isLast?: boolean;
   }
 
-  let { msg, filtered }: Props = $props();
+  let { msg, filtered, isLast = false }: Props = $props();
 
-  const persona = $derived(msg.authorKind === 'user' ? undefined : teamStore.getPersona(msg.personaId));
+  const COPIED_RESET_MS = 1600;
+
+  let copied = $state(false);
+  let copiedTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const isUser = $derived(msg.authorKind === 'user');
+  const persona = $derived(isUser ? undefined : teamStore.getPersona(msg.personaId));
   const authorName = $derived(persona?.name ?? 'Team');
+  const fullTime = $derived(absoluteTime(msg.createdAt));
 
-  function handleMarkdownClick(e: MouseEvent) {
-    handleMarkdownClickEvent(e, {
-      onOpenFile: (filePath, lineStart, lineEnd) => void store.openDocFile(filePath, lineStart, lineEnd),
-      onCopyCode: async (code) => {
-        try {
-          if (window.clankers?.copyText) await window.clankers.copyText(code);
-          else await navigator.clipboard.writeText(code);
-          store.showToast('Code copied', { variant: 'success' });
-          return true;
-        } catch (err) {
-          store.showToast(errorMessage(err, 'Copy failed'), { variant: 'error' });
-          return false;
-        }
-      },
-      onOpenUrl: (url) => {
-        store.openExternalUrl(url);
-      }
-    });
+  onDestroy(() => {
+    if (copiedTimer) clearTimeout(copiedTimer);
+  });
+
+  async function copyMessage() {
+    if (!(await writeClipboard(msg.text))) return;
+    copied = true;
+    if (copiedTimer) clearTimeout(copiedTimer);
+    copiedTimer = setTimeout(() => {
+      copiedTimer = null;
+      copied = false;
+    }, COPIED_RESET_MS);
   }
 </script>
 
-{#if msg.authorKind === 'user'}
-  <div class="feed-row user-row">
-    <div class="user-bubble">
-      <div class="msg-meta user-meta">
-        <span class="msg-author">You</span>
-        <span class="msg-time">{msg.timestamp}</span>
-      </div>
-      <p class="msg-text">{msg.text}</p>
-    </div>
-  </div>
-{:else}
-  <article class="feed-row" aria-label={`Message from ${authorName}${persona ? `, ${persona.role}` : ''}`}>
-    <div class="avatar-wrap" aria-hidden="true">
-      {#if persona}
-        <RobotAvatar
-          avatar={persona.avatar}
-          personaId={persona.id}
-          name={persona.name}
-          initials={persona.initials}
-          accent={persona.accent}
-          size={26}
-          rounded="rounded"
-        />
-        <span class="status-dot" data-health={personaHealth(persona, teamStore.isPersonaRunning(persona.id))}
-        ></span>
+{#snippet footer()}
+  {#if msg.text}
+    <button
+      type="button"
+      class="act-btn"
+      onclick={() => void copyMessage()}
+      title={copied ? 'Copied' : 'Copy'}
+      aria-label={copied ? 'Message copied' : 'Copy message'}
+    >
+      {#if copied}
+        <Check size={13} aria-hidden="true" />
       {:else}
-        <span class="avatar">··</span>
+        <Copy size={13} aria-hidden="true" />
+      {/if}
+    </button>
+  {/if}
+  {#if msg.timestamp}
+    <span class="msg-meta" title={fullTime}>{msg.timestamp}</span>
+  {/if}
+{/snippet}
+
+{#if isUser}
+  <article class="msg-row user" class:last-row={isLast} aria-label="Your message">
+    <div class="msg-body">
+      <div class="msg-content-col">
+        <UserMessageBubble content={msg.text} />
+      </div>
+      <div class="msg-footer quiet">
+        {@render footer()}
+      </div>
+    </div>
+  </article>
+{:else}
+  <article
+    class="msg-row"
+    class:last-row={isLast}
+    aria-label={`Message from ${authorName}${persona ? `, ${persona.role}` : ''}`}
+  >
+    <div class="msg-author">
+      <span class="avatar-wrap" aria-hidden="true">
+        {#if persona}
+          <RobotAvatar
+            avatar={persona.avatar}
+            personaId={persona.id}
+            name={persona.name}
+            initials={persona.initials}
+            accent={persona.accent}
+            size={18}
+            rounded="rounded"
+          />
+          <span class="status-dot" data-health={personaHealth(persona, teamStore.isPersonaRunning(persona.id))}
+          ></span>
+        {:else}
+          <span class="avatar-fallback">··</span>
+        {/if}
+      </span>
+      {#if persona && !filtered}
+        <button
+          type="button"
+          class="author-name author-link"
+          onclick={() => store.openTeam(persona.id)}
+          aria-label={`Show only ${persona.name}'s messages`}
+        >
+          {authorName}
+        </button>
+      {:else}
+        <span class="author-name">{authorName}</span>
+      {/if}
+      {#if persona}
+        <Badge size="xs">{persona.role}</Badge>
       {/if}
     </div>
 
-    <div class="msg-body">
-      <div class="msg-meta">
-        {#if persona && !filtered}
-          <button
-            type="button"
-            class="msg-author author-link"
-            onclick={() => store.openTeam(persona.id)}
-            aria-label={`Show only ${persona.name}'s messages`}
-          >
-            {authorName}
-          </button>
-        {:else}
-          <span class="msg-author">{authorName}</span>
-        {/if}
-        {#if persona}
-          <Badge size="xs">{persona.role}</Badge>
-        {/if}
-        <span class="msg-time">{msg.timestamp}</span>
-      </div>
+    {#if msg.text}
+      <MessageMarkdown content={msg.text} messageId={msg.id} />
+    {/if}
 
-      {#if msg.text}
-        <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-        <div class="msg-text md-content selectable" onclick={handleMarkdownClick}>
-          {@html renderMarkdown(msg.text)}
-        </div>
-      {/if}
-
-      {#if msg.actionCard}
+    {#if msg.actionCard}
+      <div class="action-card-slot">
         <TeamActionCard card={msg.actionCard} />
-      {/if}
+      </div>
+    {/if}
+
+    <div class="msg-footer quiet">
+      {@render footer()}
     </div>
   </article>
 {/if}
 
 <style>
-  .feed-row {
+  .msg-row {
+    position: relative;
     display: flex;
-    gap: 9px;
-    align-items: flex-start;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+    max-width: 100%;
+    padding: 4px 0;
   }
 
-  .user-row {
-    justify-content: flex-end;
+  /* User rows: actions sit beside the bubble, exactly like MessageItem. */
+  .msg-row.user {
+    align-items: flex-end;
   }
 
-  .user-bubble {
-    max-width: 88%;
-    padding: 8px 11px;
-    border-radius: 10px;
-    background: var(--user-bubble-bg);
+  .msg-row.user .msg-body {
+    display: flex;
+    flex-direction: row-reverse;
+    align-items: flex-end;
+    gap: 6px;
+    width: 100%;
+    min-width: 0;
   }
 
-  .user-meta {
-    justify-content: flex-end;
+  .msg-row.user .msg-content-col {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    min-width: 0;
+    max-width: min(620px, calc(100% - 96px));
+  }
+
+  .msg-row.user .msg-footer {
+    min-height: 0;
+    flex-shrink: 0;
+    flex-direction: row-reverse;
+  }
+
+  .msg-author {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    line-height: 1.2;
   }
 
   .avatar-wrap {
     position: relative;
     flex-shrink: 0;
-    margin-top: 1px;
+    display: inline-flex;
   }
 
-  .avatar {
-    width: 30px;
-    height: 30px;
-    border-radius: 7px;
+  .avatar-fallback {
+    width: 18px;
+    height: 18px;
+    border-radius: 5px;
     background: var(--bg-surface-active);
-    color: #ffffff;
-    font-size: 11.5px;
+    color: var(--text-secondary);
+    font-size: 8.5px;
     font-weight: 700;
-    letter-spacing: -0.02em;
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -152,11 +208,11 @@
     position: absolute;
     right: -2px;
     bottom: -2px;
-    width: 8px;
-    height: 8px;
+    width: 7px;
+    height: 7px;
     border-radius: 50%;
     background: var(--health);
-    border: 2px solid var(--bg-chat);
+    border: 1.5px solid var(--bg-chat);
   }
 
   .status-dot[data-health='idle'] {
@@ -176,25 +232,14 @@
     animation: dot-pulse 1.2s ease-in-out infinite;
   }
 
-  .msg-body {
-    flex: 1;
+  .author-name {
     min-width: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-  }
-
-  .msg-meta {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    line-height: 1.2;
-  }
-
-  .msg-author {
-    font-size: 13px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 12.5px;
     font-weight: 600;
-    color: var(--text-strong);
+    color: var(--text-secondary);
   }
 
   .author-link {
@@ -203,9 +248,11 @@
     padding: 0;
     cursor: pointer;
     border-radius: 3px;
+    font-family: inherit;
   }
 
   .author-link:hover {
+    color: var(--text-strong);
     text-decoration: underline;
   }
 
@@ -214,23 +261,70 @@
     outline-offset: 1px;
   }
 
-  .msg-time {
-    font-size: 10.5px;
+  .action-card-slot {
+    margin-top: 4px;
+  }
+
+  .msg-footer {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 26px;
+  }
+
+  .msg-meta {
+    font-size: 11px;
     color: var(--text-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
     font-variant-numeric: tabular-nums;
   }
 
-  .msg-text {
-    margin: 0;
-    font-size: 13.5px;
-    line-height: 1.55;
-    color: var(--text-primary);
-    white-space: pre-wrap;
-    word-break: break-word;
+  .act-btn {
+    width: 26px;
+    height: 26px;
+    border-radius: 6px;
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition:
+      background-color var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)),
+      color var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
   }
 
-  .msg-text.md-content {
-    white-space: normal;
+  .act-btn:hover,
+  .act-btn:focus-visible {
+    background: var(--bg-surface-hover);
+    color: var(--text-primary);
+  }
+
+  .act-btn:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 1px;
+  }
+
+  /* Hidden but still focusable; :focus-within reveals it for keyboard users. */
+  .msg-footer.quiet {
+    opacity: 0;
+    transition: opacity var(--dur-fast, 100ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
+  }
+
+  .msg-row:hover .msg-footer.quiet,
+  .msg-row:focus-within .msg-footer.quiet,
+  .msg-row.last-row .msg-footer.quiet {
+    opacity: 1;
+  }
+
+  @media (hover: none) {
+    .msg-footer.quiet {
+      opacity: 1;
+    }
   }
 
   @keyframes dot-pulse {
