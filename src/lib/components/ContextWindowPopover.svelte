@@ -458,10 +458,10 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    gap: 5px;
+    gap: 4px;
     min-width: 28px;
     height: 28px;
-    padding: 0 6px;
+    padding: 0 5px;
     border-radius: 999px;
     border: 1px solid transparent;
     background: transparent;
@@ -474,6 +474,26 @@
       background var(--dur-fast, 100ms) var(--ease-out, ease),
       border-color var(--dur-fast, 100ms) var(--ease-out, ease),
       color var(--dur-fast, 100ms) var(--ease-out, ease);
+  }
+
+  @container composer (max-width: 510px) {
+    .ctx-win-trigger {
+      min-width: 26px;
+      height: 26px;
+      padding: 0 4px;
+    }
+  }
+
+  @container composer (max-width: 380px) {
+    .ctx-win-trigger {
+      min-width: 24px;
+      height: 24px;
+      padding: 0 3px;
+    }
+
+    .ctx-win-pct {
+      display: none;
+    }
   }
 
   .ctx-win-trigger:hover,

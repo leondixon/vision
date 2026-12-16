@@ -263,7 +263,7 @@
       title={triggerTitle}
       onclick={toggleMenu}
     >
-      {#if activeChat?.worktree_path}
+      {#if isWorktreeMode}
         <GitFork size={14} class="bpm-ico wt" />
       {:else}
         <GitBranch size={14} class="bpm-ico" />
@@ -465,29 +465,51 @@
   .bpm-trigger {
     display: inline-flex;
     align-items: center;
-    gap: 5px;
-    height: 30px;
-    padding: 0 8px;
-    border-radius: 9px;
+    gap: 4px;
+    height: 28px;
+    padding: 0 6px;
+    border-radius: 8px;
     background: transparent;
     border: none;
     color: var(--text-primary);
-    font-size: 13px;
+    font-size: 12.5px;
     font-weight: 450;
     cursor: pointer;
-    max-width: 260px;
+    max-width: 210px;
     min-width: 0;
     overflow: hidden;
     transition: background 0.12s ease;
   }
 
-  @container composer (max-width: 520px) {
+  @container composer (max-width: 620px) {
     .bpm-trigger {
-      max-width: 140px;
+      max-width: 150px;
+      padding: 0 5px;
+      font-size: 12px;
     }
 
     .bpm-wt-tag {
       display: none;
+    }
+  }
+
+  @container composer (max-width: 510px) {
+    .bpm-trigger {
+      max-width: 125px;
+    }
+  }
+
+  @container composer (max-width: 460px) {
+    .bpm-trigger :global(.bpm-caret) {
+      display: none;
+    }
+  }
+
+  @container composer (max-width: 380px) {
+    .bpm-trigger {
+      max-width: 110px;
+      padding: 0 4px;
+      gap: 3px;
     }
   }
 
@@ -506,6 +528,7 @@
   }
 
   .bpm-branch {
+    min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -514,7 +537,7 @@
 
   .bpm-wt-tag {
     color: var(--text-secondary);
-    font-size: 12.5px;
+    font-size: 12px;
     font-weight: 400;
     white-space: nowrap;
     flex-shrink: 0;

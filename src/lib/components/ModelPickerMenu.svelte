@@ -352,11 +352,18 @@
       <span class="mpm-effort">{activeEffortVariant.label}</span>
     {/if}
     {#if showPermissions && activePermissionMode.id !== 'default'}
-      <Badge size="xs" pill tone={activePermissionMode.isBypass ? 'warning' : 'neutral'}>
+      <Badge
+        size="xs"
+        pill
+        tone={activePermissionMode.isBypass ? 'warning' : 'neutral'}
+        class="mpm-perm-badge"
+      >
         {#if activePermissionMode.isBypass}
           <Zap size={10} aria-hidden="true" />
+        {:else}
+          <Shield size={10} class="mpm-perm-shield" aria-hidden="true" />
         {/if}
-        <span>{activePermissionMode.shortLabel ?? activePermissionMode.name}</span>
+        <span class="mpm-perm-label">{activePermissionMode.shortLabel ?? activePermissionMode.name}</span>
       </Badge>
     {/if}
     <ChevronDown size={13} class="mpm-caret" aria-hidden="true" />
@@ -584,14 +591,14 @@
   .mpm-trigger {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
-    height: 30px;
-    padding: 0 10px;
+    gap: 5px;
+    height: 28px;
+    padding: 0 7px;
     border-radius: 999px;
     background: transparent;
     border: 1px solid transparent;
     color: var(--text-secondary);
-    font-size: 13px;
+    font-size: 12.5px;
     font-weight: 500;
     font-family: inherit;
     cursor: pointer;
@@ -599,15 +606,15 @@
       background var(--dur-fast, 100ms) var(--ease-out, ease),
       color var(--dur-fast, 100ms) var(--ease-out, ease);
     min-width: 0;
-    max-width: 380px;
+    max-width: 300px;
     overflow: hidden;
     white-space: nowrap;
   }
 
   .mpm-trigger.compact {
-    height: 28px;
-    padding: 0 9px;
-    font-size: 12.5px;
+    height: 26px;
+    padding: 0 7px;
+    font-size: 12px;
   }
 
   .mpm-trigger:hover,
@@ -629,14 +636,47 @@
     text-overflow: ellipsis;
   }
 
-  /* Effort stays in the trigger's aria-label/title; drop the visible text when the composer is tight. */
-  @container composer (max-width: 520px) {
+  .mpm-trigger :global(.mpm-perm-shield) {
+    display: none;
+    flex-shrink: 0;
+  }
+
+  /* Effort & permission text stay in aria-label/title; compact progressively so the toolbar stays on one line. */
+  @container composer (max-width: 620px) {
+    .mpm-trigger {
+      max-width: 240px;
+      padding: 0 6px;
+      gap: 4px;
+      font-size: 12px;
+    }
+  }
+
+  @container composer (max-width: 510px) {
     .mpm-trigger {
       max-width: 200px;
+      padding: 0 5px;
+      gap: 4px;
     }
 
-    .mpm-effort {
+    .mpm-effort,
+    .mpm-perm-label {
       display: none;
+    }
+
+    .mpm-trigger :global(.mpm-perm-shield) {
+      display: inline;
+    }
+
+    .mpm-trigger :global(.mpm-perm-badge) {
+      padding: 0 4px;
+      gap: 0;
+    }
+  }
+
+  @container composer (max-width: 380px) {
+    .mpm-trigger {
+      padding: 0 4px;
+      gap: 3px;
     }
   }
 

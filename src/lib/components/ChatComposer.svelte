@@ -1248,13 +1248,13 @@
     display: none;
   }
 
-  /* Wraps the send group onto its own row before any control can overlap or clip. */
+  /* Always single-row: child pickers compact via @container composer and ellipsize before overflowing. */
   .composer-bar {
     display: flex;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
     align-items: center;
     justify-content: space-between;
-    gap: 6px 8px;
+    gap: 6px;
     min-width: 0;
   }
 
@@ -1262,13 +1262,12 @@
   .composer-right {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 4px;
     min-width: 0;
-    max-width: 100%;
   }
 
   .composer-left {
-    flex: 0 1 auto;
+    flex: 0 2 auto;
   }
 
   .composer-right {
@@ -1282,15 +1281,19 @@
   }
 
   .composer-left > :global(.repo-anchor),
-  .composer-left > :global(.bpm-anchor),
   .composer-right > :global(.mpm-anchor) {
-    flex-shrink: 1;
+    flex: 0 1 auto;
+    min-width: 0;
+  }
+
+  .composer-left > :global(.bpm-anchor) {
+    flex: 0 2 auto;
     min-width: 0;
   }
 
   .send-btn {
-    width: 32px;
-    height: 32px;
+    width: 30px;
+    height: 30px;
     border-radius: 50%;
     border: none;
     display: inline-flex;
@@ -1300,6 +1303,28 @@
     background: var(--bg-surface-active);
     color: var(--text-secondary);
     transition: background var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)), color var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)), opacity var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
+  }
+
+  @container composer (max-width: 620px) {
+    .composer-bar {
+      gap: 4px;
+    }
+
+    .composer-left,
+    .composer-right {
+      gap: 2px;
+    }
+  }
+
+  @container composer (max-width: 380px) {
+    .composer-left > :global(.repo-anchor) {
+      flex-shrink: 0;
+    }
+
+    .send-btn {
+      width: 28px;
+      height: 28px;
+    }
   }
 
   .send-btn.ready {

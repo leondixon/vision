@@ -294,8 +294,8 @@
 
 <style>
   .plus-btn {
-    width: 30px;
-    height: 30px;
+    width: 28px;
+    height: 28px;
     border-radius: 50%;
     border: none;
     background: transparent;
@@ -305,6 +305,13 @@
     justify-content: center;
     cursor: pointer;
     transition: background var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)), color var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)), transform var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
+  }
+
+  @container composer (max-width: 380px) {
+    .plus-btn {
+      width: 26px;
+      height: 26px;
+    }
   }
 
   .plus-btn:hover,

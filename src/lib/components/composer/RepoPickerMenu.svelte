@@ -78,9 +78,10 @@
     aria-haspopup="menu"
     aria-expanded={open}
     aria-label={activeProject ? `Workspace folder: ${activeProject.name}` : 'Select workspace folder'}
+    title={activeProject ? activeProject.name : 'Select workspace folder'}
     onclick={toggle}
   >
-    <Folder size={15} class="repo-ico" />
+    <Folder size={14} class="repo-ico" />
     <span class="repo-label">{activeProject ? activeProject.name : 'No repo'}</span>
   </button>
 
@@ -159,19 +160,19 @@
   .repo-trigger {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
-    height: 30px;
-    padding: 0 8px;
-    border-radius: 9px;
+    gap: 5px;
+    height: 28px;
+    padding: 0 6px;
+    border-radius: 8px;
     background: transparent;
     border: none;
     color: var(--text-secondary);
-    font-size: 13px;
+    font-size: 12.5px;
     font-weight: 450;
     font-family: inherit;
     cursor: pointer;
     min-width: 0;
-    max-width: 220px;
+    max-width: 160px;
     overflow: hidden;
     transition: background var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
   }
@@ -192,14 +193,37 @@
     flex-shrink: 0;
   }
 
-  @container composer (max-width: 520px) {
+  @container composer (max-width: 620px) {
     .repo-trigger {
-      max-width: 150px;
+      max-width: 120px;
+      padding: 0 5px;
+      gap: 4px;
+      font-size: 12px;
+    }
+  }
+
+  @container composer (max-width: 510px) {
+    .repo-trigger {
+      max-width: 100px;
+    }
+  }
+
+  @container composer (max-width: 380px) {
+    .repo-trigger {
+      width: 26px;
+      height: 26px;
+      padding: 0;
+      justify-content: center;
+    }
+
+    .repo-label {
+      display: none;
     }
   }
 
   .repo-label,
   .repo-item-name {
+    min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
