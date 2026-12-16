@@ -184,6 +184,13 @@ export const BASE_ENTRIES: SettingEntry[] = [
     keywords: 'linear slack browser playwright configured connected screenshot'
   },
   {
+    id: 'grok-bots',
+    section: 'integrations',
+    label: 'Grok Bots',
+    description: 'Ask headless Grok Bot routines over a webhook and route replies back to your Clankers bots.',
+    keywords: 'grok bot webhook cloudflared tunnel callback pm qa routine'
+  },
+  {
     id: 'cloud-brain',
     section: 'brain',
     label: 'Bot brain location',

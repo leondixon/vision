@@ -4,6 +4,7 @@
   import { api } from '../../api';
   import { store } from '../../stores/app.svelte';
   import Button from '../ui/Button.svelte';
+  import GrokBotSettingsCard from './GrokBotSettingsCard.svelte';
   import type { SectionId } from './model';
   import type { SettingsSearch } from './search.svelte';
   import SecretInput from './SecretInput.svelte';
@@ -187,6 +188,10 @@
         </SettingRow>
       </div>
     </div>
+  {/if}
+
+  {#if search.show('grok-bots')}
+    <GrokBotSettingsCard {search} />
   {/if}
 </SettingsSection>
 
