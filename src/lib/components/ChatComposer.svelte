@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy, untrack } from 'svelte';
+  import { onDestroy, untrack, type Snippet } from 'svelte';
   import { ArrowUp, Plus, Square, X, Clock, Users } from 'lucide-svelte';
   import BranchPickerMenu from './BranchPickerMenu.svelte';
   import ContextWindowPopover from './ContextWindowPopover.svelte';
@@ -50,8 +50,27 @@
     onSent?: () => void;
     /** Chat this composer targets; defaults to the active chat (split view mounts one per pane). */
     chatId?: string;
-    /** `'sidechat'` keeps the exact main composer chrome without workspace/model/queue extras. */
-    mode?: 'chat' | 'sidechat';
+    /**
+     * `'sidechat'` keeps the exact main composer chrome without workspace/model/queue extras.
+     * `'bot'` keeps the same shell, input and send button but is driven entirely by props:
+     * no chat store, attachments, menus, pickers or global composer events.
+     */
+    mode?: 'chat' | 'sidechat' | 'bot';
+    /** Bot mode: localStorage draft slot (e.g. `team:all`); omitted means the draft is not persisted. */
+    draftKey?: string | null;
+    /** Bot mode: return `false` (or throw) to keep the draft; anything else clears it and fires `onSent`. */
+    onSubmit?: (text: string) => Promise<boolean | void> | boolean | void;
+    /** Bot mode: external sending state; blocks submit and shows the spinner. */
+    busy?: boolean;
+    /** Bot mode: external running state; with `onStop` shows the stop button and arms Esc-Esc to stop. */
+    streaming?: boolean;
+    onStop?: () => void;
+    /** Bot mode: disables the textarea and submit. */
+    disabled?: boolean;
+    /** Bot mode: textarea label; defaults to the placeholder. */
+    ariaLabel?: string;
+    /** Bot mode: optional controls rendered on the left of the composer bar. */
+    leftContent?: Snippet;
   }
 
   let {
@@ -59,24 +78,52 @@
     autofocus = false,
     onSent,
     chatId,
-    mode = 'chat'
+    mode = 'chat',
+    draftKey: botDraftKey = null,
+    onSubmit,
+    busy = false,
+    streaming = false,
+    onStop,
+    disabled = false,
+    ariaLabel,
+    leftContent
   }: Props = $props();
 
   const isSideChat = $derived(mode === 'sidechat');
+  const isBot = $derived(mode === 'bot');
+  const isMainChat = $derived(mode === 'chat');
+  // Side chats have no queue, and a stoppable bot behaves the same: while running, stop replaces send.
+  const blocksWhileStreaming = $derived(isSideChat || (isBot && Boolean(onStop)));
   const targetChatId = $derived<string | null>(
-    isSideChat ? store.activeSideChatId : (chatId ?? store.activeChatId)
+    isBot ? null : isSideChat ? store.activeSideChatId : (chatId ?? store.activeChatId)
   );
   const draftKey = $derived<string | null>(
-    isSideChat
-      ? (store.activeSideChatId ?? getSideChatDraftKey(store.pendingSideChat?.parentChatId))
-      : targetChatId
+    isBot
+      ? botDraftKey || null
+      : isSideChat
+        ? (store.activeSideChatId ?? getSideChatDraftKey(store.pendingSideChat?.parentChatId))
+        : targetChatId
   );
-  const isPaneComposer = $derived(!isSideChat && Boolean(chatId) && chatId !== store.activeChatId);
+  const isPaneComposer = $derived(isMainChat && Boolean(chatId) && chatId !== store.activeChatId);
 
   function initialDraftKey(): string | null {
+    if (mode === 'bot') return botDraftKey || null;
     return mode === 'sidechat'
       ? (store.activeSideChatId ?? getSideChatDraftKey(store.pendingSideChat?.parentChatId))
       : (chatId ?? store.activeChatId);
+  }
+
+  // A null key maps to the new-chat draft slot, which a bot composer must never read or write.
+  function persistsDraft(key: string | null): boolean {
+    return mode !== 'bot' || Boolean(key);
+  }
+
+  function loadDraftFor(key: string | null): string {
+    return persistsDraft(key) ? loadComposerDraft(key) : '';
+  }
+
+  function saveDraftFor(key: string | null, text: string) {
+    if (persistsDraft(key)) saveComposerDraft(key, text);
   }
 
   let draftChatId = $state<string | null>(untrack(initialDraftKey));
@@ -84,7 +131,7 @@
   let lastPendingSideChat = $state(
     untrack(() => (mode === 'sidechat' ? store.pendingSideChat : null))
   );
-  let draft = $state(loadComposerDraft(untrack(initialDraftKey)));
+  let draft = $state(loadDraftFor(untrack(initialDraftKey)));
   let picking = $state(false);
   let submitting = $state(false);
   let shellEl = $state<HTMLDivElement | null>(null);
@@ -126,7 +173,7 @@
   const attachShortcutLabel = isMac ? '⌘U' : 'Ctrl+U';
   const attachKeyShortcuts = isMac ? 'Meta+U' : 'Control+U';
 
-  const pendingItems = $derived(store.getPendingAttachments(draftKey));
+  const pendingItems = $derived(isBot ? [] : store.getPendingAttachments(draftKey));
   const uploading = $derived(pendingItems.some((item) => item.uploading));
   const readyAttachments = $derived(
     pendingItems
@@ -134,22 +181,45 @@
       .filter((a): a is Attachment => a !== null)
   );
   const isStreaming = $derived(
-    isSideChat ? store.isActiveSideChatStreaming : store.isChatStreaming(targetChatId)
+    isBot
+      ? streaming
+      : isSideChat
+        ? store.isActiveSideChatStreaming
+        : store.isChatStreaming(targetChatId)
   );
   const isCreating = $derived(
-    isSideChat ? !targetChatId && store.creatingSideChat : !targetChatId && store.creatingChat
+    isBot
+      ? false
+      : isSideChat
+        ? !targetChatId && store.creatingSideChat
+        : !targetChatId && store.creatingChat
   );
-  const isBusy = $derived(isCreating || submitting);
-  const paneContextItems = $derived(isSideChat ? [] : store.getPendingContextItems(targetChatId));
+  const isBusy = $derived(isCreating || submitting || (isBot && busy));
+  const isDisabled = $derived(isBot && disabled);
+  const paneContextItems = $derived(!isMainChat ? [] : store.getPendingContextItems(targetChatId));
   const hasContent = $derived(
     draft.trim().length > 0 ||
       readyAttachments.length > 0 ||
       paneContextItems.length > 0
   );
-  const canSend = $derived(!isBusy && !uploading && hasContent && (!isSideChat || !isStreaming));
-  const queuedMessages = $derived(isSideChat ? [] : store.getQueuedMessages(targetChatId));
+  const canSend = $derived(
+    !isDisabled && !isBusy && !uploading && hasContent && (!blocksWhileStreaming || !isStreaming)
+  );
+  const queuedMessages = $derived(!isMainChat ? [] : store.getQueuedMessages(targetChatId));
   const effectivePlaceholder = $derived(
-    !isSideChat && isStreaming ? 'Queue a follow-up…' : placeholder
+    isMainChat && isStreaming ? 'Queue a follow-up…' : placeholder
+  );
+  const canStop = $derived(!isBot || Boolean(onStop));
+  const sendLabel = $derived(
+    isBusy
+      ? isBot
+        ? 'Sending…'
+        : isSideChat
+          ? 'Starting side chat…'
+          : 'Creating chat…'
+      : isSideChat
+        ? 'Send side chat message'
+        : 'Send message'
   );
   const sendHint = $derived(
     store.settings.send_with_cmd_enter
@@ -167,7 +237,7 @@
     lastQueueCount = count;
   });
 
-  const slashMatch = $derived(isSideChat ? null : matchSlashTrigger(draft, slashCursorPos));
+  const slashMatch = $derived(!isMainChat ? null : matchSlashTrigger(draft, slashCursorPos));
   const slashMatchKey = $derived(slashMatch ? `${slashMatch.start}:${slashMatch.query}` : null);
   const slashMenuOpen = $derived(slashMatch !== null && slashMatchKey !== slashDismissedKey);
   const filteredSlashSkills = $derived(
@@ -177,7 +247,7 @@
     filteredSlashSkills[slashSelectedIndex] ?? filteredSlashSkills[0] ?? null
   );
 
-  const atMatch = $derived(isSideChat ? null : matchAtTrigger(draft, slashCursorPos));
+  const atMatch = $derived(!isMainChat ? null : matchAtTrigger(draft, slashCursorPos));
   const atMatchKey = $derived(atMatch ? `${atMatch.start}:${atMatch.query}` : null);
   const atMenuOpen = $derived(!slashMenuOpen && atMatch !== null && atMatchKey !== atDismissedKey);
   const linearNeedsSetup = $derived(
@@ -195,7 +265,7 @@
 
   const knownLinearPreviews = $derived.by(() => {
     const map = new Map<string, LinearIssuePreviewData>();
-    if (isSideChat) return map;
+    if (!isMainChat) return map;
     for (const item of paneContextItems) {
       if (item.kind !== 'linear') continue;
       const preview = extractLinearPreviewFromContextItem(item);
@@ -211,7 +281,7 @@
   });
 
   const draftSegments = $derived(
-    isSideChat ? [] : tokenizeComposerRichText(draft, store.skills, knownLinearPreviews)
+    !isMainChat ? [] : tokenizeComposerRichText(draft, store.skills, knownLinearPreviews)
   );
   const hasUsedSkills = $derived(draftSegments.some((seg) => Boolean(seg.skill)));
   const hasClankSkill = $derived(hasClankSkillSegment(draftSegments));
@@ -231,6 +301,10 @@
 
   function requestStop() {
     disarmStop();
+    if (isBot) {
+      onStop?.();
+      return;
+    }
     if (isSideChat) {
       void store.stopSideChatGeneration();
       return;
@@ -263,7 +337,7 @@
   }
 
   $effect(() => {
-    if (isSideChat) return;
+    if (!isMainChat) return;
     const onFocusComposer = () => {
       if (isPaneComposer) return;
       requestAnimationFrame(() => textareaEl?.focus());
@@ -329,7 +403,7 @@
 
   // Team card "Edit prompt" hands the composer a one-shot draft; consume it so remounts keep user edits.
   $effect(() => {
-    if (isSideChat) return;
+    if (!isMainChat) return;
     const prefill = store.composerPrefill;
     if (!prefill) return;
     if (untrack(() => isPaneComposer)) return;
@@ -353,7 +427,7 @@
     const nextNewChatVersion = store.newChatSessionVersion;
     const nextPendingSideChat = isSideChat ? store.pendingSideChat : null;
     const resetNewChat =
-      !isSideChat &&
+      isMainChat &&
       nextDraftKey === null &&
       draftChatId === null &&
       nextNewChatVersion !== lastNewChatVersion;
@@ -371,10 +445,12 @@
                 nextDraftKey &&
                 !nextDraftKey.startsWith('sidechat:')
             )
-          : draftChatId === null && nextDraftKey !== null) && untrack(() => submitting);
+          : draftChatId === null && nextDraftKey !== null) &&
+        !isBot &&
+        untrack(() => submitting);
       draftChatId = nextDraftKey;
       if (!createdBySubmit) {
-        draft = loadComposerDraft(nextDraftKey);
+        draft = loadDraftFor(nextDraftKey);
         composerSelection = null;
         slashCursorPos = draft.length;
         slashDismissedKey = null;
@@ -432,6 +508,16 @@
     textareaEl?.focus();
   }
 
+  export function clearDraft() {
+    draft = '';
+    composerSelection = null;
+    slashCursorPos = 0;
+    slashDismissedKey = null;
+    atDismissedKey = null;
+    saveDraftFor(draftKey, '');
+    requestAnimationFrame(() => autoResize());
+  }
+
   export function insertQuote(quotedText: string) {
     const sel = composerSelection;
     const applied = insertInlineQuote(draft, quotedText, sel?.start, sel?.end);
@@ -441,7 +527,7 @@
     composerSelection = { start: applied.cursorPos, end: applied.cursorPos };
     slashDismissedKey = null;
     atDismissedKey = null;
-    saveComposerDraft(draftKey, draft);
+    saveDraftFor(draftKey, draft);
     requestAnimationFrame(() => {
       autoResize();
       if (!textareaEl) return;
@@ -454,7 +540,7 @@
     slashDismissedKey = null;
     atDismissedKey = null;
     syncSlashCursor();
-    saveComposerDraft(draftKey, draft);
+    saveDraftFor(draftKey, draft);
     autoResize();
   }
 
@@ -668,6 +754,7 @@
   }
 
   function handlePaste(e: ClipboardEvent) {
+    if (isBot) return;
     const items = e.clipboardData?.files;
     if (items && items.length > 0) {
       e.preventDefault();
@@ -734,8 +821,33 @@
     return sendToChat.call(store, chatId, text, atts);
   }
 
+  async function submitBot() {
+    const submitDraftKey = draftKey;
+    const text = draft;
+    submitting = true;
+    try {
+      const result = await onSubmit?.(text);
+      if (result === false) return;
+      saveDraftFor(submitDraftKey, '');
+      // The draft key may have switched mid-send; only clear the box if it still shows the sent draft.
+      if (draftKey === submitDraftKey) {
+        const remaining =
+          draft === text ? '' : draft.startsWith(text) ? draft.slice(text.length).trimStart() : draft;
+        draft = remaining;
+        if (remaining) saveDraftFor(draftKey, remaining);
+        composerSelection = null;
+        slashCursorPos = 0;
+      }
+      requestAnimationFrame(() => autoResize());
+      onSent?.();
+    } finally {
+      submitting = false;
+    }
+  }
+
   async function submit() {
     if (!canSend || submitting) return;
+    if (isBot) return submitBot();
     const submitDraftKey = draftKey;
     const text = draft;
     const itemsSnapshot = [...pendingItems];
@@ -828,13 +940,13 @@
   }
 
   function handleKeydown(e: KeyboardEvent) {
-    if (isAttachShortcut(e) && !e.isComposing) {
+    if (!isBot && isAttachShortcut(e) && !e.isComposing) {
       e.preventDefault();
       void handleAttachClick();
       return;
     }
 
-    if (handlesStopShortcut && isStreaming && (e.metaKey || e.ctrlKey) && e.key === '.') {
+    if (handlesStopShortcut && isStreaming && canStop && (e.metaKey || e.ctrlKey) && e.key === '.') {
       e.preventDefault();
       e.stopPropagation();
       requestStop();
@@ -891,6 +1003,7 @@
     if (
       e.key === 'Escape' &&
       isStreaming &&
+      canStop &&
       !e.isComposing &&
       draft.trim().length === 0 &&
       !e.defaultPrevented
@@ -922,7 +1035,7 @@
   <span class="sr-only" aria-live="polite" aria-atomic="true">
     {stopArmed ? 'Press Escape again to stop the response' : ''}
   </span>
-  {#if !isSideChat && queuedMessages.length > 0 && targetChatId}
+  {#if isMainChat && queuedMessages.length > 0 && targetChatId}
     <QueuedMessagesTray
       chatId={targetChatId}
       messages={queuedMessages}
@@ -931,7 +1044,7 @@
     />
   {/if}
 
-  {#if !isSideChat && store.pendingTeamCardLink && !targetChatId}
+  {#if isMainChat && store.pendingTeamCardLink && !targetChatId}
     {@const link = store.pendingTeamCardLink}
     <div class="team-draft-banner" role="status">
       <Users size={12} aria-hidden="true" />
@@ -961,16 +1074,18 @@
     <ClankLogoBackdrop />
   {/if}
 
-  <ContextAttachmentStrip
-    chatId={draftKey}
-    contextItems={paneContextItems}
-    attachments={pendingItems}
-    onRemoveContextItem={removeContextItem}
-    onRetryAttachment={retryAttachment}
-    onRemoveAttachment={removeAttachment}
-  />
+  {#if !isBot}
+    <ContextAttachmentStrip
+      chatId={draftKey}
+      contextItems={paneContextItems}
+      attachments={pendingItems}
+      onRemoveContextItem={removeContextItem}
+      onRetryAttachment={retryAttachment}
+      onRemoveAttachment={removeAttachment}
+    />
+  {/if}
 
-  {#if !isSideChat}
+  {#if isMainChat}
     <SlashCommandMenu
       open={slashMenuOpen}
       anchorEl={shellEl}
@@ -1027,18 +1142,23 @@
       rows={1}
       spellcheck="true"
       placeholder={effectivePlaceholder}
-      role={isSideChat ? undefined : 'combobox'}
-      aria-label={isSideChat ? 'Message in side chat' : 'Chat message'}
-      aria-autocomplete={isSideChat ? undefined : 'list'}
-      aria-expanded={isSideChat ? undefined : slashMenuOpen || atMenuOpen}
-      aria-controls={isSideChat
+      disabled={isDisabled}
+      role={!isMainChat ? undefined : 'combobox'}
+      aria-label={isBot
+        ? ariaLabel || placeholder || 'Message'
+        : isSideChat
+          ? 'Message in side chat'
+          : 'Chat message'}
+      aria-autocomplete={!isMainChat ? undefined : 'list'}
+      aria-expanded={!isMainChat ? undefined : slashMenuOpen || atMenuOpen}
+      aria-controls={!isMainChat
         ? undefined
         : slashMenuOpen
           ? slashListboxId
           : atMenuOpen
             ? atListboxId
             : undefined}
-      aria-activedescendant={isSideChat
+      aria-activedescendant={!isMainChat
         ? undefined
         : slashMenuOpen && activeSlashSkill
           ? slashOptionId(slashSelectedIndex)
@@ -1048,14 +1168,14 @@
       oninput={handleInput}
       onscroll={syncHighlightScroll}
       onclick={() => {
-        if (!isSideChat) syncSlashCursor();
+        if (isMainChat) syncSlashCursor();
       }}
       onselect={() => {
-        if (!isSideChat) syncSlashCursor();
+        if (isMainChat) syncSlashCursor();
       }}
       onkeyup={(e) => {
         if (
-          !isSideChat &&
+          isMainChat &&
           (e.key === 'ArrowLeft' ||
             e.key === 'ArrowRight' ||
             e.key === 'ArrowUp' ||
@@ -1066,18 +1186,18 @@
           syncSlashCursor();
         }
       }}
-      aria-describedby={isSideChat && isStreaming && !stopArmed
+      aria-describedby={blocksWhileStreaming && isStreaming && !stopArmed
         ? `${sendHintId} ${streamingHintId}`
         : sendHintId}
-      aria-keyshortcuts={attachKeyShortcuts}
+      aria-keyshortcuts={isBot ? undefined : attachKeyShortcuts}
       onkeydown={handleKeydown}
       onpaste={handlePaste}
     ></textarea>
   </div>
   <!-- Keyboard help is screen-reader only; the visible UI stays quiet. -->
   <span id={sendHintId} class="sr-only">
-    {sendHint} {attachShortcutLabel} adds files.{#if isStreaming}
-      {#if isSideChat}
+    {sendHint}{#if !isBot}{' '}{attachShortcutLabel} adds files.{/if}{#if isStreaming && canStop}
+      {#if blocksWhileStreaming}
         You can send once this reply finishes, or press Escape twice to stop.
       {:else}
         Messages queue while a response runs; press Escape twice to stop.
@@ -1085,26 +1205,33 @@
   </span>
   {#if stopArmed}
     <p class="composer-hint" aria-hidden="true">
-      Press Esc again to stop · {stopShortcutLabel} stops immediately
+      Press Esc again to stop{#if !isBot || handlesStopShortcut}{' '}· {stopShortcutLabel} stops immediately{/if}
     </p>
-  {:else if isSideChat && isStreaming}
+  {:else if blocksWhileStreaming && isStreaming}
     <!-- Side chats have no queue: say why Enter won't send instead of silently ignoring it. -->
     <p id={streamingHintId} class="composer-streaming-hint">
       You can send once this reply finishes, or stop it.
     </p>
   {/if}
 
-  <input
-    bind:this={fileInputEl}
-    type="file"
-    multiple
-    class="sr-file-input"
-    onchange={handleFileInputChange}
-    aria-hidden="true"
-    tabindex="-1"
-  />
+  {#if !isBot}
+    <input
+      bind:this={fileInputEl}
+      type="file"
+      multiple
+      class="sr-file-input"
+      onchange={handleFileInputChange}
+      aria-hidden="true"
+      tabindex="-1"
+    />
+  {/if}
 
   <div class="composer-bar">
+    {#if isBot}
+      {#if leftContent}
+        <div class="composer-left">{@render leftContent()}</div>
+      {/if}
+    {:else}
     <div
       class="composer-left"
       role="group"
@@ -1141,32 +1268,45 @@
         <BranchPickerMenu />
       {/if}
     </div>
+    {/if}
 
     <div
       class="composer-right"
       role="group"
-      aria-label={isSideChat ? 'Context and send controls' : 'Model and send controls'}
+      aria-label={isBot
+        ? 'Send controls'
+        : isSideChat
+          ? 'Context and send controls'
+          : 'Model and send controls'}
     >
-      {#if !isSideChat}
+      {#if isMainChat}
         <ModelPickerMenu />
       {/if}
 
-      <ContextWindowPopover mode={isSideChat ? 'sidechat' : 'chat'} />
+      {#if !isBot}
+        <ContextWindowPopover mode={isSideChat ? 'sidechat' : 'chat'} />
+      {/if}
 
-      {#if isStreaming && (isSideChat || !hasContent)}
+      {#if isStreaming && canStop && (blocksWhileStreaming || !hasContent)}
         <button
           type="button"
           class="send-btn stop"
           onclick={requestStop}
-          title={isSideChat
-            ? `Stop side chat response (${stopShortcutLabel}, or Esc twice in an empty composer)`
-            : `Stop generating (${stopShortcutLabel}, or Esc twice in an empty composer)`}
-          aria-label={isSideChat ? 'Stop side chat response' : 'Stop generating'}
-          aria-keyshortcuts="Meta+Period Control+Period"
+          title={isBot
+            ? handlesStopShortcut
+              ? `Stop (${stopShortcutLabel}, or Esc twice in an empty composer)`
+              : 'Stop (Esc twice in an empty composer)'
+            : isSideChat
+              ? `Stop side chat response (${stopShortcutLabel}, or Esc twice in an empty composer)`
+              : `Stop generating (${stopShortcutLabel}, or Esc twice in an empty composer)`}
+          aria-label={isBot ? 'Stop' : isSideChat ? 'Stop side chat response' : 'Stop generating'}
+          aria-keyshortcuts={isBot && !handlesStopShortcut
+            ? undefined
+            : 'Meta+Period Control+Period'}
         >
           <Square size={12} fill="currentColor" aria-hidden="true" />
         </button>
-      {:else if isStreaming}
+      {:else if isStreaming && isMainChat}
         <button
           type="button"
           class="send-btn queue"
@@ -1191,20 +1331,8 @@
           disabled={!canSend}
           aria-busy={isBusy ? 'true' : undefined}
           onclick={() => void submit()}
-          title={isBusy
-            ? isSideChat
-              ? 'Starting side chat…'
-              : 'Creating chat…'
-            : isSideChat
-              ? 'Send side chat message'
-              : 'Send message'}
-          aria-label={isBusy
-            ? isSideChat
-              ? 'Starting side chat…'
-              : 'Creating chat…'
-            : isSideChat
-              ? 'Send side chat message'
-              : 'Send message'}
+          title={sendLabel}
+          aria-label={sendLabel}
         >
           {#if isBusy}
             <Spinner size={14} />
