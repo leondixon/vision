@@ -57,4 +57,9 @@
     flex: 1;
     min-width: 0;
   }
+
+  .secret-input > :global(.ui-icon-btn) {
+    width: 30px;
+    height: 30px;
+  }
 </style>

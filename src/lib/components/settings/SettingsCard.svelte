@@ -86,4 +86,23 @@
     font-family: var(--font-mono);
     font-size: 11px;
   }
+
+  /* Controls inside a card sit on --bg-surface, so lift secondary/surface buttons to --bg-elevated. */
+  .settings-card :global(.ui-btn-secondary),
+  .settings-card :global(.ui-icon-btn-surface) {
+    background: var(--bg-elevated);
+    border-color: var(--border-subtle);
+  }
+
+  .settings-card :global(.ui-btn-secondary:hover:not(:disabled, [aria-disabled='true'])),
+  .settings-card :global(.ui-icon-btn-surface:hover:not(:disabled, [aria-disabled='true'])) {
+    background: color-mix(in srgb, var(--text-primary) 5%, var(--bg-elevated));
+    border-color: var(--border-medium);
+  }
+
+  .settings-card :global(.ui-btn-secondary.active),
+  .settings-card :global(.ui-icon-btn-surface.active) {
+    background: color-mix(in srgb, var(--text-primary) 9%, var(--bg-elevated));
+    border-color: var(--border-medium);
+  }
 </style>

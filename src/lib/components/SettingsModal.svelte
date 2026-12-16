@@ -135,6 +135,22 @@
     overflow-y: auto;
   }
 
+  /* SearchInput defaults to --bg-surface; lift it off the --bg-surface nav pane. */
+  .settings-nav :global(.ui-search) {
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .settings-nav :global(.ui-search:hover) {
+    background: var(--bg-elevated);
+    border-color: var(--border-medium);
+  }
+
+  .settings-nav :global(.ui-search:focus-within) {
+    background: var(--bg-elevated);
+    border-color: var(--focus-ring);
+  }
+
   .settings-content {
     min-height: 0;
     overflow-y: auto;

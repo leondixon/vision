@@ -289,10 +289,16 @@
     border-top: 1px solid var(--border-subtle);
   }
 
+  .rule-row :global(.ui-btn-secondary) {
+    background: var(--bg-elevated);
+    border-color: var(--border-subtle);
+  }
+
   /* Quiet until hovered: destructive intent shows on interaction, not at rest. */
   .approval-group-hdr :global(.ui-btn.quiet-danger:hover:not(:disabled)),
   .rule-row :global(.ui-btn.quiet-danger:hover:not(:disabled)) {
     background: var(--danger-soft);
+    border-color: transparent;
     color: var(--danger);
   }
 

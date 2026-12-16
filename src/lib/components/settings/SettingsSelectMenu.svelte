@@ -137,20 +137,25 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    min-width: 170px;
+    width: 240px;
+    max-width: 100%;
     height: 30px;
     padding: 0 8px 0 10px;
     border-radius: 7px;
-    border: none;
-    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-elevated);
     color: var(--text-primary);
     font-size: 12.5px;
     cursor: pointer;
+    transition:
+      background-color var(--dur-fast) ease,
+      border-color var(--dur-fast) ease;
   }
 
   .menu-trigger:hover,
   .menu-trigger[aria-expanded='true'] {
-    background: var(--bg-surface-hover);
+    background: color-mix(in srgb, var(--text-primary) 5%, var(--bg-elevated));
+    border-color: var(--border-medium);
   }
 
   .menu-trigger:focus-visible {
@@ -214,5 +219,11 @@
     font-size: 11.5px;
     line-height: 1.35;
     color: var(--text-secondary);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .menu-trigger {
+      transition: none;
+    }
   }
 </style>
