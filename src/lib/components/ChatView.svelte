@@ -31,7 +31,7 @@
   import ResizeHandle from './ResizeHandle.svelte';
   import SelectionToolbar from './SelectionToolbar.svelte';
   import StreamingStatusRow from './StreamingStatusRow.svelte';
-  import TaskPlanCard, { type PlanStepComment } from './TaskPlanCard.svelte';
+  import TaskPlanCard from './TaskPlanCard.svelte';
   import { resolveAttachmentUrl } from '../api';
   import { deriveLiveStatusLabel } from '../chatStreams';
   import { ms } from '../motion';
@@ -174,43 +174,6 @@
     if (plan && plan.length > 0) heldPlan = plan;
   });
   const livePlanEntries = $derived(stream?.plan.length ? stream.plan : heldPlan);
-
-  // #12: a turn that ended with open plan steps is a proposal the user can comment on and approve.
-  let proceededPlanIds = $state<Record<string, boolean>>({});
-  const proposedPlan = $derived.by(() => {
-    if (isStreaming || hasPendingInput || sendFailure) return null;
-    const lastMsg = messages.at(-1);
-    if (!lastMsg || lastMsg.role !== 'assistant' || lastMsg.pending) return null;
-    const plan = lastMsg.plan ?? [];
-    if (plan.length === 0 || proceededPlanIds[lastMsg.id]) return null;
-    if (!plan.some((e) => isOpenPlanStatus(e.status))) return null;
-    return { messageId: lastMsg.id, entries: plan };
-  });
-
-  function isOpenPlanStatus(raw: string): boolean {
-    const s = (raw || '').toLowerCase();
-    return s === '' || s === 'pending' || s === 'in_progress' || s === 'in-progress' || s === 'proposed';
-  }
-
-  function formatProceedMessage(comments: PlanStepComment[]): string {
-    if (comments.length === 0) return 'Proceed with the plan.';
-    const lines = comments.map(
-      (c) => `- **${c.step}**: ${c.comment.replace(/\n+/g, '\n  ')}`
-    );
-    return `Proceed with the plan, taking these step comments into account:\n\n${lines.join('\n')}`;
-  }
-
-  async function proceedWithPlan(messageId: string, comments: PlanStepComment[]) {
-    if (!targetChatId) return;
-    proceededPlanIds = { ...proceededPlanIds, [messageId]: true };
-    // Explicit empties so approving a plan never sweeps unrelated composer context into the message.
-    const sent = store.sendMessageToChat(targetChatId, formatProceedMessage(comments), [], []);
-    followOwnSend();
-    if (!(await sent)) {
-      const { [messageId]: _restored, ...rest } = proceededPlanIds;
-      proceededPlanIds = rest;
-    }
-  }
 
   // #1: inline failure row; scrolled into view when a new failure lands.
   let failureEl = $state<HTMLDivElement | null>(null);
@@ -1012,8 +975,7 @@
 
             {#if showLivePlan}
               <!-- Holds ~1s on the final ticks after chat:done, then collapses so a pinned transcript glides. -->
-              <!-- When the turn ends on a proposal, the interactive card replaces this one at once instead of stacking. -->
-              {@const holdExit = canAnimateIn(targetChatId) && !proposedPlan}
+              {@const holdExit = canAnimateIn(targetChatId)}
               <div
                 out:slide|global={{
                   duration: holdExit ? ms(280) : 0,
@@ -1022,17 +984,6 @@
                 }}
               >
                 <TaskPlanCard entries={livePlanEntries} live />
-              </div>
-            {/if}
-
-            {#if proposedPlan}
-              {@const plan = proposedPlan}
-              <div class="inline-cards" in:fly|global={cardIn(targetChatId)}>
-                <TaskPlanCard
-                  entries={plan.entries}
-                  canProceed
-                  onProceed={(comments) => void proceedWithPlan(plan.messageId, comments)}
-                />
               </div>
             {/if}
 
