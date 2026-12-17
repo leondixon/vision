@@ -14,6 +14,7 @@ mod integrations;
 mod llm;
 mod markdown_files;
 mod mcp_registry;
+mod mcp_sign_in;
 mod models;
 mod routes;
 mod skills;

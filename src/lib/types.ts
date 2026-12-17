@@ -328,6 +328,20 @@ export interface DiscoveredMcpServer {
   already_configured: boolean;
 }
 
+export type McpSignInStatus = 'needs_sign_in' | 'signing_in' | 'signed_in' | 'expired';
+
+export interface McpSignInServer {
+  server: string;
+  status: McpSignInStatus;
+  url: string;
+}
+
+export interface McpSignInSnapshot {
+  /** The workspace whose servers were checked; `null` when no check is running. */
+  workspace_dir: string | null;
+  servers: McpSignInServer[];
+}
+
 export interface WorkspaceTrust {
   /** Main checkout of the repo; worktrees and local clones share its decision. */
   root: string;

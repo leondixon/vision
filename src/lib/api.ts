@@ -17,6 +17,7 @@ import type {
   DiscoveredMcpServer,
   ImportMcpServersResponse,
   McpServerConfig,
+  McpSignInSnapshot,
   UpsertMcpServerRequest,
   DocComment,
   ExternalIntegrationsStatus,
@@ -471,6 +472,13 @@ export const api = {
     if (target.projectId) params.set('project_id', target.projectId);
     return req<WorkspaceTrust>(`/api/workspace-trust/check?${params}`);
   },
+  getMcpSignIns: () => req<McpSignInSnapshot>('/api/mcp/sign-in'),
+  checkMcpSignIns: (body: { chat_id?: string | null; project_id?: string | null }) =>
+    req<McpSignInSnapshot>('/api/mcp/sign-in/check', { method: 'POST', body: JSON.stringify(body) }),
+  startMcpSignIn: (server: string) =>
+    req<{ url: string }>('/api/mcp/sign-in/start', { method: 'POST', body: JSON.stringify({ server }) }),
+  skipMcpSignIn: (server: string) =>
+    req<McpSignInSnapshot>('/api/mcp/sign-in/skip', { method: 'POST', body: JSON.stringify({ server }) }),
   listWorkspaceTrust: () => req<WorkspaceTrust[]>('/api/workspace-trust'),
   /** `trusted: null` forgets the decision so the user is asked again. */
   setWorkspaceTrust: (root: string, trusted: boolean | null) =>

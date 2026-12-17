@@ -147,6 +147,14 @@ export const BASE_ENTRIES: SettingEntry[] = [
     keywords: 'new create acp agent command arguments transport default model'
   },
   {
+    id: 'mcp-sign-in',
+    section: 'mcp',
+    label: 'Sign in to MCP servers',
+    description:
+      'Find the MCP servers this project’s chats get that need a sign-in, and sign in from your browser. Chats pick it up on their next message.',
+    keywords: 'mcp sign in login oauth authenticate auth reconnect needs authentication linear vercel'
+  },
+  {
     id: 'mcp-list',
     section: 'mcp',
     label: 'Configured MCP servers',

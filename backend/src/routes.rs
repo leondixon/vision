@@ -13,6 +13,7 @@ use crate::grok_bot::GrokBotManager;
 use crate::integrations;
 use crate::markdown_files::{self, ReadMarkdownError};
 use crate::mcp_registry::{McpRegistry, UpsertMcpServerReq};
+use crate::mcp_sign_in::McpSignIns;
 use crate::models::*;
 use crate::swarm::engine::SwarmInstance;
 use crate::swarm::SwarmManager;
@@ -63,6 +64,7 @@ pub struct AppState {
     pub active_streams: Arc<Mutex<HashMap<String, ActiveStreamEntry>>>,
     pub agents: AgentRegistry,
     pub mcp: McpRegistry,
+    pub mcp_sign_ins: McpSignIns,
     pub agent_updates: AgentUpdateService,
     pub acp_manager: AcpSessionManager,
     pub events: EventHub,
@@ -101,6 +103,7 @@ impl AppState {
             events.clone(),
             port,
         );
+        let mcp_sign_ins = McpSignIns::new(agents.clone(), mcp.clone());
         let external = ExternalIntegrations::with_data_dir(data_dir.clone());
         let approval_gate = ApprovalGate::new();
         let swarms = SwarmManager::new(
@@ -123,6 +126,7 @@ impl AppState {
             active_streams: Arc::new(Mutex::new(HashMap::new())),
             agents,
             mcp,
+            mcp_sign_ins,
             agent_updates,
             acp_manager,
             events,
@@ -158,6 +162,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/mcp", get(list_mcp_servers).post(create_mcp_server))
         .route("/api/mcp/import", post(import_mcp_servers))
         .route("/api/mcp/discover", get(discover_mcp_servers))
+        .route("/api/mcp/sign-in", get(get_mcp_sign_ins))
+        .route("/api/mcp/sign-in/check", post(check_mcp_sign_ins))
+        .route("/api/mcp/sign-in/start", post(start_mcp_sign_in))
+        .route("/api/mcp/sign-in/skip", post(skip_mcp_sign_in))
         .route(
             "/api/workspace-trust",
             get(list_workspace_trust).put(set_workspace_trust),
@@ -3494,6 +3502,95 @@ struct ListSkillsQuery {
     refresh: bool,
 }
 
+/// A chat's worktree, else its project's folder, else the configured working directory.
+fn resolve_request_workspace(
+    chat: Option<&Chat>,
+    project: Option<&Project>,
+    settings: &AppSettings,
+) -> PathBuf {
+    chat
+        .and_then(|c| c.worktree_path.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .or_else(|| {
+            project
+                .map(|p| p.path.trim())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .filter(|p| p.is_dir())
+        })
+        .or_else(|| {
+            let configured = settings.antigravity_working_dir.trim();
+            (!configured.is_empty())
+                .then(|| PathBuf::from(configured))
+                .filter(|p| p.is_dir())
+        })
+        .or_else(|| std::env::current_dir().ok().filter(|p| p.is_dir()))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+#[derive(Debug, Deserialize)]
+struct McpSignInCheckReq {
+    #[serde(default)]
+    chat_id: Option<String>,
+    #[serde(default)]
+    project_id: Option<String>,
+}
+
+async fn get_mcp_sign_ins(State(state): State<AppState>) -> Response {
+    Json(state.mcp_sign_ins.snapshot().await).into_response()
+}
+
+async fn check_mcp_sign_ins(
+    State(state): State<AppState>,
+    Json(req): Json<McpSignInCheckReq>,
+) -> Response {
+    let settings = state.db.get_settings().unwrap_or_default();
+    let chat = req
+        .chat_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .and_then(|id| state.db.get_chat(id).ok().flatten());
+    let project = req
+        .project_id
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| chat.as_ref().and_then(|c| c.project_id.clone()))
+        .and_then(|id| state.db.get_project(&id).ok().flatten());
+    let workspace = resolve_request_workspace(chat.as_ref(), project.as_ref(), &settings);
+    match state.mcp_sign_ins.check(&workspace, &settings).await {
+        Ok(snapshot) => Json(snapshot).into_response(),
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct McpSignInServerReq {
+    server: String,
+}
+
+async fn start_mcp_sign_in(
+    State(state): State<AppState>,
+    Json(req): Json<McpSignInServerReq>,
+) -> Response {
+    match state.mcp_sign_ins.start(&req.server).await {
+        Ok(url) => Json(json!({ "url": url })).into_response(),
+        Err(e) => (StatusCode::CONFLICT, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn skip_mcp_sign_in(
+    State(state): State<AppState>,
+    Json(req): Json<McpSignInServerReq>,
+) -> Response {
+    match state.mcp_sign_ins.skip(&req.server).await {
+        Ok(()) => Json(state.mcp_sign_ins.snapshot().await).into_response(),
+        Err(e) => (StatusCode::CONFLICT, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
 async fn list_skills(
     State(state): State<AppState>,
     Query(q): Query<ListSkillsQuery>,
@@ -3527,29 +3624,7 @@ async fn list_skills(
         .map(str::to_string)
         .or_else(|| chat.as_ref().map(|c| c.agent_id.clone()));
 
-    let workspace_dir = chat
-        .as_ref()
-        .and_then(|c| c.worktree_path.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .filter(|p| p.is_dir())
-        .or_else(|| {
-            project
-                .as_ref()
-                .map(|p| p.path.trim())
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from)
-                .filter(|p| p.is_dir())
-        })
-        .or_else(|| {
-            let configured = settings.antigravity_working_dir.trim();
-            (!configured.is_empty())
-                .then(|| PathBuf::from(configured))
-                .filter(|p| p.is_dir())
-        })
-        .or_else(|| std::env::current_dir().ok().filter(|p| p.is_dir()))
-        .unwrap_or_else(|| PathBuf::from("."));
+    let workspace_dir = resolve_request_workspace(chat.as_ref(), project.as_ref(), &settings);
 
     let mut res = state
         .acp_manager

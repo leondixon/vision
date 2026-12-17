@@ -1,9 +1,9 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
-  import { Download, Pencil, Plus, RefreshCw, Server, Trash2, Upload } from 'lucide-svelte';
+  import { Download, ExternalLink, KeyRound, Pencil, Plus, RefreshCw, Server, Trash2, Upload } from 'lucide-svelte';
   import { store } from '../../stores/app.svelte';
   import { api } from '../../api';
-  import type { McpServerConfig, McpTransport, WorkspaceTrust } from '../../types';
+  import type { McpServerConfig, McpSignInServer, McpSignInSnapshot, McpTransport, WorkspaceTrust } from '../../types';
   import Badge from '../ui/Badge.svelte';
   import Banner from '../ui/Banner.svelte';
   import Button from '../ui/Button.svelte';
@@ -38,6 +38,75 @@
   const addEntry = $derived(search.entry('mcp-add'));
   const discoverEntry = $derived(search.entry('mcp-discover'));
   const trustEntry = $derived(search.entry('mcp-trust'));
+  const signInEntry = $derived(search.entry('mcp-sign-in'));
+
+  const SIGN_IN_POLL_MS = 2000;
+  const SIGN_IN_BADGE: Record<McpSignInServer['status'], { tone: 'ok' | 'warn' | 'neutral'; label: string }> = {
+    needs_sign_in: { tone: 'warn', label: 'Needs sign-in' },
+    signing_in: { tone: 'neutral', label: 'Waiting for browser' },
+    signed_in: { tone: 'ok', label: 'Signed in' },
+    expired: { tone: 'warn', label: 'Link expired' }
+  };
+
+  let signIns = $state<McpSignInSnapshot | null>(null);
+  let checkingSignIns = $state(false);
+  let startingSignIn = $state<string | null>(null);
+  let signInError = $state('');
+  const checkRunning = $derived(Boolean(signIns?.workspace_dir));
+  const signInWorkspace = $derived(signIns?.workspace_dir?.split('/').filter(Boolean).pop() ?? '');
+
+  async function checkSignIns() {
+    checkingSignIns = true;
+    signInError = '';
+    try {
+      signIns = await api.checkMcpSignIns({
+        chat_id: store.activeChatId,
+        project_id: store.activeProjectId
+      });
+    } catch (e) {
+      signInError = e instanceof Error ? e.message : String(e);
+    } finally {
+      checkingSignIns = false;
+    }
+  }
+
+  async function signIn(server: string) {
+    startingSignIn = server;
+    signInError = '';
+    try {
+      const { url } = await api.startMcpSignIn(server);
+      if (window.clankers?.openExternal) {
+        void window.clankers.openExternal(url);
+      } else {
+        window.open(url, '_blank', 'noopener,noreferrer');
+      }
+      signIns = await api.getMcpSignIns();
+    } catch (e) {
+      signInError = e instanceof Error ? e.message : String(e);
+    } finally {
+      startingSignIn = null;
+    }
+  }
+
+  async function skipSignIn(server: string) {
+    signInError = '';
+    try {
+      signIns = await api.skipMcpSignIn(server);
+    } catch (e) {
+      signInError = e instanceof Error ? e.message : String(e);
+    }
+  }
+
+  // The adapter asks for one server at a time, so the next appears while the check runs.
+  $effect(() => {
+    if (!checkRunning) return;
+    const timer = setInterval(() => {
+      void api.getMcpSignIns().then((snapshot) => {
+        if (snapshot.workspace_dir) signIns = snapshot;
+      });
+    }, SIGN_IN_POLL_MS);
+    return () => clearInterval(timer);
+  });
 
   let trustedWorkspaces = $state<WorkspaceTrust[]>([]);
   let forgettingRoot = $state<string | null>(null);
@@ -78,6 +147,7 @@
     void store.refreshMcpServers();
     void store.discoverMcpServers();
     void loadTrustedWorkspaces();
+    void api.getMcpSignIns().then((snapshot) => (signIns = snapshot.workspace_dir ? snapshot : null));
   });
 
   async function toggleEnabled(server: McpServerConfig) {
@@ -142,6 +212,64 @@
       <span>Refresh</span>
     </Button>
   {/snippet}
+
+  {#if search.show('mcp-sign-in')}
+    <div class="setting-block">
+      <SettingText
+        labelId="mcp-sign-in-label"
+        label={signInEntry.label}
+        description={signInEntry.description}
+        {search}
+      />
+      {#if signInError}
+        <Banner tone="error" compact>{signInError}</Banner>
+      {/if}
+      <div>
+        <Button size="sm" variant="secondary" loading={checkingSignIns} onclick={() => void checkSignIns()}>
+          <KeyRound size={12} aria-hidden="true" />
+          <span>{signIns ? 'Check again' : 'Check sign-ins'}</span>
+        </Button>
+      </div>
+      {#if signIns && signIns.servers.length === 0}
+        <p class="card-meta">No MCP server for {signInWorkspace} has asked for a sign-in.</p>
+      {:else if signIns}
+        <p class="card-meta">
+          Servers in {signInWorkspace} ask one at a time: the next appears once you sign in to or skip this
+          one.
+        </p>
+        <ul class="mcp-list" role="list" aria-labelledby="mcp-sign-in-label">
+          {#each signIns.servers as entry (entry.server)}
+            <SettingsCard as="li">
+              {#snippet icon()}<KeyRound size={14} aria-hidden="true" />{/snippet}
+              {#snippet heading()}
+                <strong>{entry.server}</strong>
+                <StatusBadge tone={SIGN_IN_BADGE[entry.status].tone} label={SIGN_IN_BADGE[entry.status].label} />
+              {/snippet}
+              {#snippet actions()}
+                {#if entry.status === 'needs_sign_in' || entry.status === 'signing_in'}
+                  <Button
+                    size="sm"
+                    variant={entry.status === 'needs_sign_in' ? 'primary' : 'ghost'}
+                    loading={startingSignIn === entry.server}
+                    onclick={() => void signIn(entry.server)}
+                  >
+                    <ExternalLink size={12} aria-hidden="true" />
+                    <span>{entry.status === 'needs_sign_in' ? 'Sign in' : 'Open again'}</span>
+                  </Button>
+                {/if}
+                {#if entry.status === 'needs_sign_in'}
+                  <Button size="sm" variant="ghost" onclick={() => void skipSignIn(entry.server)}>Skip</Button>
+                {/if}
+              {/snippet}
+              {#if entry.status === 'expired'}
+                <p class="card-meta">Check again for a fresh sign-in link.</p>
+              {/if}
+            </SettingsCard>
+          {/each}
+        </ul>
+      {/if}
+    </div>
+  {/if}
 
   {#if search.show('mcp-list')}
     <div class="setting-block">

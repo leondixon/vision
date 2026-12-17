@@ -26,7 +26,7 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{mpsc, oneshot, Mutex};
 use uuid::Uuid;
 
-const STRIPPED_CREDENTIAL_ENV_VARS: [&str; 4] = [
+pub(crate) const STRIPPED_CREDENTIAL_ENV_VARS: [&str; 4] = [
     "LINEAR_API_KEY",
     "SLACK_BOT_TOKEN",
     "ANTHROPIC_API_KEY",
@@ -2299,6 +2299,24 @@ struct McpSignIn {
 /// claude-agent-acp asks for an MCP server's OAuth sign-in as a URL elicitation whose
 /// message is `Authenticate with MCP server <name>`.
 fn mcp_sign_in_of(params: &Value, rpc_id: Value) -> Option<HeldMcpNotice> {
+    let McpSignInRequest { server, url, elicitation_id } = parse_mcp_sign_in(params)?;
+    let text = transcript_block(&format!(
+        "**MCP server \"{server}\" needs you to sign in:** Its tools are unavailable until you do.\n\n[Sign in](<clankers-action:open-url:{url}>) [Reconnect](<clankers-action:mcp-reconnect:{server}>)"
+    ));
+    Some(HeldMcpNotice {
+        servers: vec![server],
+        text,
+        sign_in: Some(McpSignIn { rpc_id, elicitation_id }),
+    })
+}
+
+pub(crate) struct McpSignInRequest {
+    pub server: String,
+    pub url: String,
+    pub elicitation_id: String,
+}
+
+pub(crate) fn parse_mcp_sign_in(params: &Value) -> Option<McpSignInRequest> {
     if params.get("mode").and_then(Value::as_str) != Some("url") {
         return None;
     }
@@ -2308,19 +2326,12 @@ fn mcp_sign_in_of(params: &Value, rpc_id: Value) -> Option<HeldMcpNotice> {
         .strip_prefix("Authenticate with MCP server ")?
         .trim()
         .to_string();
-    let url = params.get("url").and_then(Value::as_str)?;
+    let url = params.get("url").and_then(Value::as_str)?.to_string();
     let elicitation_id = params.get("elicitationId").and_then(Value::as_str)?.to_string();
     if server.is_empty() || !url.starts_with("https://") || url.contains('>') {
         return None;
     }
-    let text = transcript_block(&format!(
-        "**MCP server \"{server}\" needs you to sign in:** Its tools are unavailable until you do.\n\n[Sign in](<clankers-action:open-url:{url}>) [Reconnect](<clankers-action:mcp-reconnect:{server}>)"
-    ));
-    Some(HeldMcpNotice {
-        servers: vec![server],
-        text,
-        sign_in: Some(McpSignIn { rpc_id, elicitation_id }),
-    })
+    Some(McpSignInRequest { server, url, elicitation_id })
 }
 
 fn mcp_needs_auth_markdown(server: &str) -> String {

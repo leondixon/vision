@@ -510,6 +510,12 @@ impl McpRegistry {
         Self::open(&dir)
     }
 
+    /// Respawns live ACP sessions on their next turn, e.g. after an MCP sign-in they
+    /// started without.
+    pub fn bump_version(&self) {
+        self.version.fetch_add(1, Ordering::SeqCst);
+    }
+
     pub fn version(&self) -> u64 {
         self.version.load(Ordering::SeqCst)
     }
