@@ -92,6 +92,7 @@
   const isSideChat = $derived(mode === 'sidechat');
   const isBot = $derived(mode === 'bot');
   const isMainChat = $derived(mode === 'chat');
+  const isInlineBot = $derived(isBot && !leftContent);
   // Side chats have no queue, and a stoppable bot behaves the same: while running, stop replaces send.
   const blocksWhileStreaming = $derived(isSideChat || (isBot && Boolean(onStop)));
   const targetChatId = $derived<string | null>(
@@ -136,6 +137,7 @@
   let submitting = $state(false);
   let shellEl = $state<HTMLDivElement | null>(null);
   let shellWidth = $state(0);
+  let isMultiline = $state(false);
   let textareaEl = $state<HTMLTextAreaElement | null>(null);
   let highlightBackdropEl = $state<HTMLDivElement | null>(null);
   let fileInputEl = $state<HTMLInputElement | null>(null);
@@ -487,12 +489,15 @@
     // Empty drafts must not measure scrollHeight: in Chromium a wrapped placeholder inflates scrollHeight when narrow.
     if (draft.length === 0) {
       textareaEl.style.height = '';
+      isMultiline = false;
       syncHighlightScroll();
       return;
     }
     if (textareaEl.clientWidth === 0) return;
     textareaEl.style.height = 'auto';
-    textareaEl.style.height = Math.min(textareaEl.scrollHeight, 220) + 'px';
+    const nextHeight = Math.min(textareaEl.scrollHeight, 220);
+    textareaEl.style.height = nextHeight + 'px';
+    isMultiline = draft.includes('\n') || nextHeight > 40;
     syncHighlightScroll();
   }
 
@@ -1030,6 +1035,63 @@
   }
 </script>
 
+{#snippet submitButton()}
+  {#if isStreaming && canStop && (blocksWhileStreaming || !hasContent)}
+    <button
+      type="button"
+      class="send-btn stop"
+      onclick={requestStop}
+      title={isBot
+        ? handlesStopShortcut
+          ? `Stop (${stopShortcutLabel}, or Esc twice in an empty composer)`
+          : 'Stop (Esc twice in an empty composer)'
+        : isSideChat
+          ? `Stop side chat response (${stopShortcutLabel}, or Esc twice in an empty composer)`
+          : `Stop generating (${stopShortcutLabel}, or Esc twice in an empty composer)`}
+      aria-label={isBot ? 'Stop' : isSideChat ? 'Stop side chat response' : 'Stop generating'}
+      aria-keyshortcuts={isBot && !handlesStopShortcut
+        ? undefined
+        : 'Meta+Period Control+Period'}
+    >
+      <Square size={12} fill="currentColor" aria-hidden="true" />
+    </button>
+  {:else if isStreaming && isMainChat}
+    <button
+      type="button"
+      class="send-btn queue"
+      class:ready={canSend}
+      disabled={!canSend}
+      onclick={() => void submit()}
+      title="Queue message"
+      aria-label={queuedMessages.length > 0
+        ? `Queue message (${queuedMessages.length} queued)`
+        : 'Queue message'}
+    >
+      <Clock size={14} aria-hidden="true" />
+      {#if queuedMessages.length > 0}
+        <span class="queue-badge" aria-hidden="true">{queuedMessages.length}</span>
+      {/if}
+    </button>
+  {:else}
+    <button
+      type="button"
+      class="send-btn"
+      class:ready={canSend}
+      disabled={!canSend}
+      aria-busy={isBusy ? 'true' : undefined}
+      onclick={() => void submit()}
+      title={sendLabel}
+      aria-label={sendLabel}
+    >
+      {#if isBusy}
+        <Spinner size={14} />
+      {:else}
+        <ArrowUp size={16} />
+      {/if}
+    </button>
+  {/if}
+{/snippet}
+
 <div class="composer-wrap">
   <span class="sr-only" aria-live="polite" aria-atomic="true">{queueAnnouncement}</span>
   <span class="sr-only" aria-live="polite" aria-atomic="true">
@@ -1067,6 +1129,8 @@
   bind:this={shellEl}
   bind:offsetWidth={shellWidth}
   class="composer-shell"
+  class:inline-bot={isInlineBot}
+  class:expanded={isInlineBot && (isMultiline || stopArmed || (blocksWhileStreaming && isStreaming))}
   class:has-skill={hasUsedSkills && !hasClankSkill}
   class:has-clank={hasClankSkill}
 >
@@ -1122,77 +1186,85 @@
     />
   {/if}
 
-  <div class="composer-input-wrap">
-    {#if hasRichHighlights}
-      <div
-        bind:this={highlightBackdropEl}
-        class="composer-highlight-backdrop"
-        aria-hidden="true"
-      >{#each draftSegments as seg}{#if seg.skill}<mark
-            class="composer-skill-mark"
-            class:is-clank={isClankSkillName(seg.skill.name)}
-          >{seg.text}</mark>{:else if seg.linear}<mark class="composer-linear-mark">{seg.text}</mark>{:else if seg.quote}<mark class="composer-quote-mark">{seg.text}</mark>{:else}{seg.text}{/if}{/each}{'​'}</div>
-    {/if}
+  <div class="composer-main" class:inline={isInlineBot}>
+    <div class="composer-input-wrap">
+      {#if hasRichHighlights}
+        <div
+          bind:this={highlightBackdropEl}
+          class="composer-highlight-backdrop"
+          aria-hidden="true"
+        >{#each draftSegments as seg}{#if seg.skill}<mark
+              class="composer-skill-mark"
+              class:is-clank={isClankSkillName(seg.skill.name)}
+            >{seg.text}</mark>{:else if seg.linear}<mark class="composer-linear-mark">{seg.text}</mark>{:else if seg.quote}<mark class="composer-quote-mark">{seg.text}</mark>{:else}{seg.text}{/if}{/each}{'​'}</div>
+      {/if}
 
-    <textarea
-      bind:this={textareaEl}
-      class="composer-input"
-      class:has-skill-highlight={hasRichHighlights}
-      bind:value={draft}
-      rows={1}
-      spellcheck="true"
-      placeholder={effectivePlaceholder}
-      disabled={isDisabled}
-      role={!isMainChat ? undefined : 'combobox'}
-      aria-label={isBot
-        ? ariaLabel || placeholder || 'Message'
-        : isSideChat
-          ? 'Message in side chat'
-          : 'Chat message'}
-      aria-autocomplete={!isMainChat ? undefined : 'list'}
-      aria-expanded={!isMainChat ? undefined : slashMenuOpen || atMenuOpen}
-      aria-controls={!isMainChat
-        ? undefined
-        : slashMenuOpen
-          ? slashListboxId
-          : atMenuOpen
-            ? atListboxId
-            : undefined}
-      aria-activedescendant={!isMainChat
-        ? undefined
-        : slashMenuOpen && activeSlashSkill
-          ? slashOptionId(slashSelectedIndex)
-          : atMenuOpen && activeLinearIssue
-            ? atOptionId(atSelectedIndex)
-            : undefined}
-      oninput={handleInput}
-      onscroll={syncHighlightScroll}
-      onclick={() => {
-        if (isMainChat) syncSlashCursor();
-      }}
-      onselect={() => {
-        if (isMainChat) syncSlashCursor();
-      }}
-      onkeyup={(e) => {
-        if (
-          isMainChat &&
-          (e.key === 'ArrowLeft' ||
-            e.key === 'ArrowRight' ||
-            e.key === 'ArrowUp' ||
-            e.key === 'ArrowDown' ||
-            e.key === 'Home' ||
-            e.key === 'End')
-        ) {
-          syncSlashCursor();
-        }
-      }}
-      aria-describedby={blocksWhileStreaming && isStreaming && !stopArmed
-        ? `${sendHintId} ${streamingHintId}`
-        : sendHintId}
-      aria-keyshortcuts={isBot ? undefined : attachKeyShortcuts}
-      onkeydown={handleKeydown}
-      onpaste={handlePaste}
-    ></textarea>
+      <textarea
+        bind:this={textareaEl}
+        class="composer-input"
+        class:has-skill-highlight={hasRichHighlights}
+        bind:value={draft}
+        rows={1}
+        spellcheck="true"
+        placeholder={effectivePlaceholder}
+        disabled={isDisabled}
+        role={!isMainChat ? undefined : 'combobox'}
+        aria-label={isBot
+          ? ariaLabel || placeholder || 'Message'
+          : isSideChat
+            ? 'Message in side chat'
+            : 'Chat message'}
+        aria-autocomplete={!isMainChat ? undefined : 'list'}
+        aria-expanded={!isMainChat ? undefined : slashMenuOpen || atMenuOpen}
+        aria-controls={!isMainChat
+          ? undefined
+          : slashMenuOpen
+            ? slashListboxId
+            : atMenuOpen
+              ? atListboxId
+              : undefined}
+        aria-activedescendant={!isMainChat
+          ? undefined
+          : slashMenuOpen && activeSlashSkill
+            ? slashOptionId(slashSelectedIndex)
+            : atMenuOpen && activeLinearIssue
+              ? atOptionId(atSelectedIndex)
+              : undefined}
+        oninput={handleInput}
+        onscroll={syncHighlightScroll}
+        onclick={() => {
+          if (isMainChat) syncSlashCursor();
+        }}
+        onselect={() => {
+          if (isMainChat) syncSlashCursor();
+        }}
+        onkeyup={(e) => {
+          if (
+            isMainChat &&
+            (e.key === 'ArrowLeft' ||
+              e.key === 'ArrowRight' ||
+              e.key === 'ArrowUp' ||
+              e.key === 'ArrowDown' ||
+              e.key === 'Home' ||
+              e.key === 'End')
+          ) {
+            syncSlashCursor();
+          }
+        }}
+        aria-describedby={blocksWhileStreaming && isStreaming && !stopArmed
+          ? `${sendHintId} ${streamingHintId}`
+          : sendHintId}
+        aria-keyshortcuts={isBot ? undefined : attachKeyShortcuts}
+        onkeydown={handleKeydown}
+        onpaste={handlePaste}
+      ></textarea>
+    </div>
+
+    {#if isInlineBot}
+      <div class="composer-right composer-inline-right" role="group" aria-label="Send controls">
+        {@render submitButton()}
+      </div>
+    {/if}
   </div>
   <!-- Keyboard help is screen-reader only; the visible UI stays quiet. -->
   <span id={sendHintId} class="sr-only">
@@ -1226,123 +1298,72 @@
     />
   {/if}
 
-  <div class="composer-bar">
-    {#if isBot}
-      {#if leftContent}
-        <div class="composer-left">{@render leftContent()}</div>
-      {/if}
-    {:else}
-    <div
-      class="composer-left"
-      role="group"
-      aria-label={isSideChat ? 'Attachments' : 'Attachments and workspace'}
-    >
-      {#if isSideChat}
-        <button
-          type="button"
-          class="attach-btn"
-          class:picking
-          aria-busy={picking || uploading ? 'true' : undefined}
-          aria-label="Add files or photos"
-          aria-keyshortcuts={attachKeyShortcuts}
-          title={`Add files or photos (${attachShortcutLabel})`}
-          onclick={addFilesFromMenu}
-        >
-          <Plus size={16} aria-hidden="true" />
-        </button>
+  {#if !isInlineBot}
+    <div class="composer-bar">
+      {#if isBot}
+        {#if leftContent}
+          <div class="composer-left">{@render leftContent()}</div>
+        {/if}
       {:else}
-        <ComposerPlusMenu
-          {picking}
-          busy={picking || uploading}
-          {canStartSideChat}
-          {attachShortcutLabel}
-          {attachKeyShortcuts}
-          onAddFiles={addFilesFromMenu}
-          onInsertSlash={insertSlashTrigger}
-          onInsertAt={insertAtTrigger}
-          onStartSideChat={startSideChat}
-        />
+      <div
+        class="composer-left"
+        role="group"
+        aria-label={isSideChat ? 'Attachments' : 'Attachments and workspace'}
+      >
+        {#if isSideChat}
+          <button
+            type="button"
+            class="attach-btn"
+            class:picking
+            aria-busy={picking || uploading ? 'true' : undefined}
+            aria-label="Add files or photos"
+            aria-keyshortcuts={attachKeyShortcuts}
+            title={`Add files or photos (${attachShortcutLabel})`}
+            onclick={addFilesFromMenu}
+          >
+            <Plus size={16} aria-hidden="true" />
+          </button>
+        {:else}
+          <ComposerPlusMenu
+            {picking}
+            busy={picking || uploading}
+            {canStartSideChat}
+            {attachShortcutLabel}
+            {attachKeyShortcuts}
+            onAddFiles={addFilesFromMenu}
+            onInsertSlash={insertSlashTrigger}
+            onInsertAt={insertAtTrigger}
+            onStartSideChat={startSideChat}
+          />
 
-        <RepoPickerMenu />
+          <RepoPickerMenu />
 
-        <BranchPickerMenu />
+          <BranchPickerMenu />
+        {/if}
+      </div>
       {/if}
+
+      <div
+        class="composer-right"
+        role="group"
+        aria-label={isBot
+          ? 'Send controls'
+          : isSideChat
+            ? 'Context and send controls'
+            : 'Model and send controls'}
+      >
+        {#if isMainChat}
+          <ModelPickerMenu />
+        {/if}
+
+        {#if !isBot}
+          <ContextWindowPopover mode={isSideChat ? 'sidechat' : 'chat'} />
+        {/if}
+
+        {@render submitButton()}
+      </div>
     </div>
-    {/if}
-
-    <div
-      class="composer-right"
-      role="group"
-      aria-label={isBot
-        ? 'Send controls'
-        : isSideChat
-          ? 'Context and send controls'
-          : 'Model and send controls'}
-    >
-      {#if isMainChat}
-        <ModelPickerMenu />
-      {/if}
-
-      {#if !isBot}
-        <ContextWindowPopover mode={isSideChat ? 'sidechat' : 'chat'} />
-      {/if}
-
-      {#if isStreaming && canStop && (blocksWhileStreaming || !hasContent)}
-        <button
-          type="button"
-          class="send-btn stop"
-          onclick={requestStop}
-          title={isBot
-            ? handlesStopShortcut
-              ? `Stop (${stopShortcutLabel}, or Esc twice in an empty composer)`
-              : 'Stop (Esc twice in an empty composer)'
-            : isSideChat
-              ? `Stop side chat response (${stopShortcutLabel}, or Esc twice in an empty composer)`
-              : `Stop generating (${stopShortcutLabel}, or Esc twice in an empty composer)`}
-          aria-label={isBot ? 'Stop' : isSideChat ? 'Stop side chat response' : 'Stop generating'}
-          aria-keyshortcuts={isBot && !handlesStopShortcut
-            ? undefined
-            : 'Meta+Period Control+Period'}
-        >
-          <Square size={12} fill="currentColor" aria-hidden="true" />
-        </button>
-      {:else if isStreaming && isMainChat}
-        <button
-          type="button"
-          class="send-btn queue"
-          class:ready={canSend}
-          disabled={!canSend}
-          onclick={() => void submit()}
-          title="Queue message"
-          aria-label={queuedMessages.length > 0
-            ? `Queue message (${queuedMessages.length} queued)`
-            : 'Queue message'}
-        >
-          <Clock size={14} aria-hidden="true" />
-          {#if queuedMessages.length > 0}
-            <span class="queue-badge" aria-hidden="true">{queuedMessages.length}</span>
-          {/if}
-        </button>
-      {:else}
-        <button
-          type="button"
-          class="send-btn"
-          class:ready={canSend}
-          disabled={!canSend}
-          aria-busy={isBusy ? 'true' : undefined}
-          onclick={() => void submit()}
-          title={sendLabel}
-          aria-label={sendLabel}
-        >
-          {#if isBusy}
-            <Spinner size={14} />
-          {:else}
-            <ArrowUp size={16} />
-          {/if}
-        </button>
-      {/if}
-    </div>
-  </div>
+  {/if}
 </div>
 </div>
 
@@ -1409,7 +1430,51 @@
     gap: 8px;
     transition:
       background-color var(--dur-base, 180ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)),
-      box-shadow var(--dur-base, 180ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
+      box-shadow var(--dur-base, 180ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)),
+      border-radius var(--dur-base, 180ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
+  }
+
+  /* Bot composers have no bottom toolbar: stay a compact single-line pill until the input expands. */
+  .composer-shell.inline-bot {
+    padding: 8px 8px 8px 14px;
+    border-radius: 24px;
+    gap: 4px;
+  }
+
+  .composer-shell.inline-bot.expanded {
+    padding: 10px 8px 10px 14px;
+    border-radius: var(--radius-xl, 18px);
+  }
+
+  .composer-main {
+    width: 100%;
+    min-width: 0;
+  }
+
+  .composer-main.inline {
+    display: flex;
+    align-items: flex-end;
+    gap: 8px;
+  }
+
+  .composer-main.inline .composer-input-wrap {
+    flex: 1 1 auto;
+    min-width: 0;
+    width: auto;
+  }
+
+  .composer-inline-right {
+    flex: none;
+    margin-left: 0;
+  }
+
+  .composer-shell.inline-bot .composer-input {
+    min-height: 30px;
+  }
+
+  .composer-shell.inline-bot .composer-hint,
+  .composer-shell.inline-bot .composer-streaming-hint {
+    padding-left: 6px;
   }
 
   .composer-shell.has-skill {
