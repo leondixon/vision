@@ -44,6 +44,20 @@
     else store.removeContextItem(id);
   }
 
+  function handleLinearPillClick(
+    e: MouseEvent,
+    url: string | null | undefined,
+    fallback: (e: MouseEvent) => void
+  ) {
+    if ((e.metaKey || e.ctrlKey) && url) {
+      e.preventDefault();
+      e.stopPropagation();
+      store.openExternalUrl(url);
+      return;
+    }
+    fallback(e);
+  }
+
   let flashIds = $state<Record<string, boolean>>({});
   let knownIds: Set<string> | null = null;
   let lastChatKey: string | null | undefined = undefined;
@@ -120,7 +134,7 @@
                 onmouseleave={props.onmouseleave}
                 onfocus={props.onfocus}
                 onblur={props.onblur}
-                onclick={props.onclick}
+                onclick={(e) => handleLinearPillClick(e, item.url, props.onclick)}
               >
                 <span class="ctx-title">{item.title}</span>
                 {#if item.subtitle}

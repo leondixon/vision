@@ -326,11 +326,169 @@ export function applyLinearMentionSelection(
   };
 }
 
+export interface LinearIssueUrlMatch {
+  code: string;
+  url: string;
+}
+
+const LINEAR_ISSUE_CODE_RE = /^[A-Za-z][A-Za-z0-9]*-\d+$/;
+const RAW_URL_RE = /https?:\/\/[^\s<>]+/gi;
+
+/**
+ * Strip sentence-ending punctuation from a matched URL while preserving
+ * balanced parentheses (e.g. Wikipedia links like `Foo_(bar)`).
+ */
+export function trimTrailingUrlPunctuation(raw: string): { url: string; trailing: string } {
+  let end = raw.length;
+  while (end > 0) {
+    const ch = raw[end - 1];
+    if (/[.,;:!?'"”’>\]]/.test(ch)) {
+      end -= 1;
+      continue;
+    }
+    if (ch === ')') {
+      const slice = raw.slice(0, end);
+      const opens = (slice.match(/\(/g) ?? []).length;
+      const closes = (slice.match(/\)/g) ?? []).length;
+      if (closes > opens) {
+        end -= 1;
+        continue;
+      }
+    }
+    break;
+  }
+  return { url: raw.slice(0, end), trailing: raw.slice(end) };
+}
+
+/**
+ * Parse a Linear issue URL (`https://linear.app/<workspace>/issue/<CODE>/...`)
+ * into its normalized uppercase identifier and canonical URL.
+ */
+export function parseLinearIssueUrl(raw: string): LinearIssueUrlMatch | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(raw.trim());
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+  const host = parsed.hostname.toLowerCase();
+  if (host !== 'linear.app' && host !== 'www.linear.app') return null;
+
+  const parts = parsed.pathname.split('/').filter(Boolean);
+  let code: string | null = null;
+  if (parts.length >= 2 && parts[0].toLowerCase() === 'issue' && LINEAR_ISSUE_CODE_RE.test(parts[1])) {
+    code = parts[1].toUpperCase();
+  } else if (
+    parts.length >= 3 &&
+    parts[1].toLowerCase() === 'issue' &&
+    LINEAR_ISSUE_CODE_RE.test(parts[2])
+  ) {
+    code = parts[2].toUpperCase();
+  }
+  if (!code) return null;
+
+  return { code, url: parsed.href };
+}
+
+/**
+ * Replace any Linear issue URLs inside pasted text with Clankers' `@CODE`
+ * mention syntax and return the deduplicated list of matched tickets.
+ */
+export function replaceLinearIssueUrlsInText(text: string): {
+  text: string;
+  matches: LinearIssueUrlMatch[];
+  isStandaloneUrl: boolean;
+} {
+  if (!text) return { text, matches: [], isStandaloneUrl: false };
+
+  const matches: LinearIssueUrlMatch[] = [];
+  const seenCodes = new Set<string>();
+  let out = '';
+  let lastIndex = 0;
+  let replacedCount = 0;
+
+  RAW_URL_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = RAW_URL_RE.exec(text)) !== null) {
+    const { url, trailing } = trimTrailingUrlPunctuation(m[0]);
+    const parsed = parseLinearIssueUrl(url);
+    if (!parsed) continue;
+
+    out += text.slice(lastIndex, m.index);
+    out += `@${parsed.code}${trailing}`;
+    lastIndex = m.index + m[0].length;
+    replacedCount += 1;
+
+    if (!seenCodes.has(parsed.code)) {
+      seenCodes.add(parsed.code);
+      matches.push(parsed);
+    }
+  }
+
+  if (replacedCount === 0) {
+    return { text, matches: [], isStandaloneUrl: false };
+  }
+
+  out += text.slice(lastIndex);
+  const trimmed = text.trim();
+  const isStandaloneUrl = replacedCount === 1 && parseLinearIssueUrl(trimmed) !== null;
+  return { text: out, matches, isStandaloneUrl };
+}
+
+/**
+ * Build a lightweight placeholder context item for a pasted Linear issue URL
+ * while the full ticket metadata is fetched in the background.
+ */
+export function buildPendingLinearContextItem(
+  code: string,
+  url: string,
+  loading = true
+): AttachedContextItem {
+  const normalizedCode = code.toUpperCase();
+  return {
+    id: `linear:${normalizedCode}`,
+    kind: 'linear',
+    ref_id: normalizedCode,
+    title: normalizedCode,
+    subtitle: loading ? 'Loading…' : 'Linear issue',
+    url,
+    snippet: `${normalizedCode}\n\n${url}`,
+    metadata: {
+      title: normalizedCode,
+      status: ''
+    }
+  };
+}
+
 export interface RichComposerSegment {
   text: string;
   skill?: SkillInfo;
   linear?: LinearIssuePreviewData;
   quote?: string;
+  link?: string;
+}
+
+/**
+ * Find an external URL associated with the rich segment at `offset` (either a
+ * plain http(s) link or a Linear mention that carries an issue URL).
+ */
+export function findRichUrlAtOffset(
+  segments: RichComposerSegment[],
+  offset: number
+): string | null {
+  if (offset < 0) return null;
+  let cursor = 0;
+  for (const seg of segments) {
+    const start = cursor;
+    const end = cursor + seg.text.length;
+    if (offset >= start && offset <= end) {
+      if (seg.link) return seg.link;
+      if (seg.linear?.url) return seg.linear.url;
+    }
+    cursor = end;
+  }
+  return null;
 }
 
 /**
@@ -358,7 +516,7 @@ export function tokenizeComposerRichText(
     if (!normalizedLinear.has(lower)) normalizedLinear.set(lower, preview);
   }
 
-  const pushPlainAndTokens = (slice: string, out: RichComposerSegment[]) => {
+  const pushSkillsAndMentions = (slice: string, out: RichComposerSegment[]) => {
     if (!slice) return;
     if (skillMap.size === 0 && normalizedLinear.size === 0) {
       out.push({ text: slice });
@@ -426,6 +584,38 @@ export function tokenizeComposerRichText(
 
     if (lastIndex < slice.length) {
       out.push({ text: slice.slice(lastIndex) });
+    }
+  };
+
+  const pushPlainAndTokens = (slice: string, out: RichComposerSegment[]) => {
+    if (!slice) return;
+
+    RAW_URL_RE.lastIndex = 0;
+    let lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = RAW_URL_RE.exec(slice)) !== null) {
+      const { url } = trimTrailingUrlPunctuation(m[0]);
+      if (!url) continue;
+      let validHref: string | null = null;
+      try {
+        const parsed = new URL(url);
+        if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+          validHref = parsed.href;
+        }
+      } catch {
+        validHref = null;
+      }
+      if (!validHref) continue;
+
+      if (m.index > lastIndex) {
+        pushSkillsAndMentions(slice.slice(lastIndex, m.index), out);
+      }
+      out.push({ text: url, link: validHref });
+      lastIndex = m.index + url.length;
+    }
+
+    if (lastIndex < slice.length) {
+      pushSkillsAndMentions(slice.slice(lastIndex), out);
     }
   };
 

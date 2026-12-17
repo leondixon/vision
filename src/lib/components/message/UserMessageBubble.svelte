@@ -39,6 +39,26 @@
   const segments = $derived(
     parsedQaAnswers ? [] : tokenizeComposerRichText(content, store.skills, linearPreviews)
   );
+
+  function handleLinearTokenClick(
+    e: MouseEvent,
+    url: string | null,
+    fallback: (e: MouseEvent) => void
+  ) {
+    if ((e.metaKey || e.ctrlKey) && url) {
+      e.preventDefault();
+      e.stopPropagation();
+      store.openExternalUrl(url);
+      return;
+    }
+    fallback(e);
+  }
+
+  function handleUserLinkClick(e: MouseEvent, url: string) {
+    e.preventDefault();
+    e.stopPropagation();
+    store.openExternalUrl(url);
+  }
 </script>
 
 {#if parsedQaAnswers}
@@ -79,8 +99,14 @@
           onmouseleave={props.onmouseleave}
           onfocus={props.onfocus}
           onblur={props.onblur}
-          onclick={props.onclick}
-        ><Ticket size={11} aria-hidden="true" /><span>{seg.text}</span></button>{/snippet}</LinearIssueHoverPreview>{:else if seg.quote}<span class="inline-quote-token"><Quote size={11} class="inline-quote-icon" aria-hidden="true" /><span>{seg.quote}</span></span>{:else}{seg.text}{/if}{/each}</div>
+          onclick={(e) => handleLinearTokenClick(e, linear.url, props.onclick)}
+        ><Ticket size={11} aria-hidden="true" /><span>{seg.text}</span></button>{/snippet}</LinearIssueHoverPreview>{:else if seg.quote}<span class="inline-quote-token"><Quote size={11} class="inline-quote-icon" aria-hidden="true" /><span>{seg.quote}</span></span>{:else if seg.link}{@const href = seg.link}<a
+        {href}
+        class="user-link"
+        target="_blank"
+        rel="noopener noreferrer"
+        onclick={(e) => handleUserLinkClick(e, href)}
+      >{seg.text}</a>{:else}{seg.text}{/if}{/each}</div>
 {/if}
 
 <style>
@@ -223,6 +249,23 @@
   }
 
   .linear-mention-token:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 1px;
+  }
+
+  .user-link {
+    color: var(--accent-text);
+    text-decoration: underline;
+    text-decoration-color: color-mix(in srgb, var(--accent-text) 55%, transparent);
+    text-underline-offset: 2px;
+    border-radius: 3px;
+  }
+
+  .user-link:hover {
+    text-decoration-color: var(--accent-text);
+  }
+
+  .user-link:focus-visible {
     outline: 2px solid var(--focus-ring);
     outline-offset: 1px;
   }

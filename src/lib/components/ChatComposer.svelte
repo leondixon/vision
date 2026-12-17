@@ -17,11 +17,14 @@
   import {
     applyLinearMentionSelection,
     buildLinearContextItem,
+    buildPendingLinearContextItem,
     extractLinearPreviewFromContextItem,
     filterLinearIssues,
+    findRichUrlAtOffset,
     issueCode,
     issueToPreviewData,
     matchAtTrigger,
+    replaceLinearIssueUrlsInText,
     tokenizeComposerRichText,
     type LinearIssuePreviewData
   } from '../linearMentions';
@@ -283,12 +286,16 @@
   });
 
   const draftSegments = $derived(
-    !isMainChat ? [] : tokenizeComposerRichText(draft, store.skills, knownLinearPreviews)
+    tokenizeComposerRichText(
+      draft,
+      isMainChat ? store.skills : [],
+      isMainChat ? knownLinearPreviews : new Map()
+    )
   );
-  const hasUsedSkills = $derived(draftSegments.some((seg) => Boolean(seg.skill)));
-  const hasClankSkill = $derived(hasClankSkillSegment(draftSegments));
+  const hasUsedSkills = $derived(isMainChat && draftSegments.some((seg) => Boolean(seg.skill)));
+  const hasClankSkill = $derived(isMainChat && hasClankSkillSegment(draftSegments));
   const hasRichHighlights = $derived(
-    draftSegments.some((seg) => Boolean(seg.skill || seg.linear || seg.quote))
+    draftSegments.some((seg) => Boolean(seg.skill || seg.linear || seg.quote || seg.link))
   );
 
   onDestroy(() => {
@@ -466,9 +473,23 @@
 
   function syncHighlightScroll() {
     if (!textareaEl || !highlightBackdropEl) return;
+    // Match the textarea's inner text width when its vertical scrollbar appears (6px custom scrollbar),
+    // otherwise wrapped lines and max scrollHeight diverge between the backdrop and invisible textarea.
+    const scrollbarWidth = Math.max(0, textareaEl.offsetWidth - textareaEl.clientWidth);
+    highlightBackdropEl.style.right = `${scrollbarWidth}px`;
     highlightBackdropEl.scrollTop = textareaEl.scrollTop;
     highlightBackdropEl.scrollLeft = textareaEl.scrollLeft;
   }
+
+  $effect(() => {
+    if (!hasRichHighlights || !highlightBackdropEl || !textareaEl) return;
+    // Re-sync after Svelte flushes updated segments or mounts the backdrop;
+    // the next frame catches browser auto-scrolling to reveal the caret after paste/input.
+    void draft;
+    syncHighlightScroll();
+    const raf = requestAnimationFrame(syncHighlightScroll);
+    return () => cancelAnimationFrame(raf);
+  });
 
   $effect(() => {
     const el = textareaEl;
@@ -494,9 +515,13 @@
       return;
     }
     if (textareaEl.clientWidth === 0) return;
+    const prevScrollTop = textareaEl.scrollTop;
     textareaEl.style.height = 'auto';
     const nextHeight = Math.min(textareaEl.scrollHeight, 220);
     textareaEl.style.height = nextHeight + 'px';
+    if (prevScrollTop > 0) {
+      textareaEl.scrollTop = prevScrollTop;
+    }
     isMultiline = draft.includes('\n') || nextHeight > 40;
     syncHighlightScroll();
   }
@@ -758,6 +783,20 @@
     }
   }
 
+  async function resolvePastedLinearIssue(code: string, url: string, pasteChatId: string | null) {
+    try {
+      const res = await api.getLinearIssue(code);
+      if (res?.issue) {
+        store.cacheLinearIssue(res.issue);
+        store.replaceContextItem(buildLinearContextItem(res.issue), pasteChatId);
+        return;
+      }
+    } catch {
+      // Fall back to keeping the link-only context card below.
+    }
+    store.replaceContextItem(buildPendingLinearContextItem(code, url, false), pasteChatId);
+  }
+
   function handlePaste(e: ClipboardEvent) {
     if (isBot) return;
     const items = e.clipboardData?.files;
@@ -774,7 +813,76 @@
       const file = new File([text], `pasted-text-${lines}-lines.txt`, { type: 'text/plain' });
       void addFiles([file]);
       store.showToast(`Large paste attached as a text file (${lines} lines)`);
+      return;
     }
+
+    if (isMainChat && !linearNeedsSetup && text) {
+      const linearPaste = replaceLinearIssueUrlsInText(text);
+      if (linearPaste.matches.length > 0) {
+        e.preventDefault();
+        const start = textareaEl?.selectionStart ?? draft.length;
+        const end = textareaEl?.selectionEnd ?? start;
+        const before = draft.slice(0, start);
+        const after = draft.slice(end);
+
+        let inserted = linearPaste.text;
+        if (linearPaste.isStandaloneUrl) {
+          const code = linearPaste.matches[0].code;
+          const needsLeadingSpace = before.length > 0 && !/[\s(\[{]$/.test(before);
+          const needsTrailingSpace = after.length === 0 || !/^[\s.,;:!?)\]}]/.test(after);
+          inserted = `${needsLeadingSpace ? ' ' : ''}@${code}${needsTrailingSpace ? ' ' : ''}`;
+        }
+
+        const nextCursor = before.length + inserted.length;
+        draft = `${before}${inserted}${after}`;
+        slashCursorPos = nextCursor;
+        composerSelection = { start: nextCursor, end: nextCursor };
+        atDismissedKey = null;
+        saveComposerDraft(targetChatId, draft);
+
+        const pasteChatId = targetChatId;
+        const existingIds = new Set(paneContextItems.map((item) => item.id.toLowerCase()));
+        for (const match of linearPaste.matches) {
+          const cached = store.linearIssues.find(
+            (issue) => issueCode(issue).toLowerCase() === match.code.toLowerCase()
+          );
+          if (cached) {
+            store.attachContextItem(buildLinearContextItem(cached), {
+              silent: true,
+              chatId: pasteChatId
+            });
+            continue;
+          }
+          if (existingIds.has(`linear:${match.code.toLowerCase()}`)) continue;
+          store.attachContextItem(buildPendingLinearContextItem(match.code, match.url, true), {
+            silent: true,
+            chatId: pasteChatId
+          });
+          void resolvePastedLinearIssue(match.code, match.url, pasteChatId);
+        }
+
+        requestAnimationFrame(() => {
+          autoResize();
+          if (textareaEl) {
+            textareaEl.focus();
+            textareaEl.setSelectionRange(nextCursor, nextCursor);
+          }
+        });
+      }
+    }
+  }
+
+  function handleTextareaClick(e: MouseEvent) {
+    if (isMainChat) syncSlashCursor();
+    const modPressed = isMac ? e.metaKey : e.ctrlKey;
+    if (!modPressed || !textareaEl) return;
+    const start = textareaEl.selectionStart ?? -1;
+    const end = textareaEl.selectionEnd ?? -1;
+    if (start < 0 || start !== end) return;
+    const url = findRichUrlAtOffset(draftSegments, start);
+    if (!url) return;
+    e.preventDefault();
+    store.openExternalUrl(url);
   }
 
   function removeAttachment(key: string) {
@@ -1196,7 +1304,7 @@
         >{#each draftSegments as seg}{#if seg.skill}<mark
               class="composer-skill-mark"
               class:is-clank={isClankSkillName(seg.skill.name)}
-            >{seg.text}</mark>{:else if seg.linear}<mark class="composer-linear-mark">{seg.text}</mark>{:else if seg.quote}<mark class="composer-quote-mark">{seg.text}</mark>{:else}{seg.text}{/if}{/each}{'​'}</div>
+            >{seg.text}</mark>{:else if seg.linear}<mark class="composer-linear-mark">{seg.text}</mark>{:else if seg.quote}<mark class="composer-quote-mark">{seg.text}</mark>{:else if seg.link}<mark class="composer-link-mark">{seg.text}</mark>{:else}{seg.text}{/if}{/each}{'​'}</div>
       {/if}
 
       <textarea
@@ -1232,9 +1340,7 @@
               : undefined}
         oninput={handleInput}
         onscroll={syncHighlightScroll}
-        onclick={() => {
-          if (isMainChat) syncSlashCursor();
-        }}
+        onclick={handleTextareaClick}
         onselect={() => {
           if (isMainChat) syncSlashCursor();
         }}
@@ -1543,6 +1649,14 @@
     border-radius: 3px;
   }
 
+  .composer-link-mark {
+    background: transparent;
+    color: var(--accent-text);
+    text-decoration: underline;
+    text-decoration-color: color-mix(in srgb, var(--accent-text) 55%, transparent);
+    text-underline-offset: 2px;
+  }
+
   .composer-input {
     position: relative;
     display: block;
@@ -1551,6 +1665,8 @@
     background: transparent;
     color: var(--text-primary);
     resize: none;
+    overflow-y: auto;
+    overflow-x: hidden;
     min-height: 36px;
     max-height: 220px;
   }

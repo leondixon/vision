@@ -2,10 +2,14 @@ import { describe, expect, test } from 'bun:test';
 import {
   applyLinearMentionSelection,
   buildLinearContextItem,
+  buildPendingLinearContextItem,
   extractLinearPreviewFromContextItem,
   filterLinearIssues,
+  findRichUrlAtOffset,
   issueToPreviewData,
   matchAtTrigger,
+  parseLinearIssueUrl,
+  replaceLinearIssueUrlsInText,
   tokenizeComposerRichText,
   truncateMarkdownPreview,
   truncatePreviewText
@@ -287,5 +291,122 @@ describe('tokenizeComposerRichText', () => {
       { text: '“Truncated passage…”', quote: 'Truncated passage…' },
       { text: ' Correct' }
     ]);
+  });
+
+  test('tokenizes http(s) links cleanly alongside punctuation, skills, and Linear mentions', () => {
+    const previews = new Map([['ENG-101', issueToPreviewData(SAMPLE_ISSUES[0])]]);
+    const segments = tokenizeComposerRichText(
+      'Check https://example.com/docs?tab=1, (https://en.wikipedia.org/wiki/Foo_(bar)), and @ENG-101 with /plan.',
+      SAMPLE_SKILLS,
+      previews
+    );
+    expect(segments).toEqual([
+      { text: 'Check ' },
+      { text: 'https://example.com/docs?tab=1', link: 'https://example.com/docs?tab=1' },
+      { text: ', (' },
+      {
+        text: 'https://en.wikipedia.org/wiki/Foo_(bar)',
+        link: 'https://en.wikipedia.org/wiki/Foo_(bar)'
+      },
+      { text: '), and ' },
+      { text: '@ENG-101', linear: previews.get('ENG-101') },
+      { text: ' with ' },
+      { text: '/plan', skill: SAMPLE_SKILLS[0] },
+      { text: '.' }
+    ]);
+  });
+
+  test('does not misparse /skills or @mentions inside URLs and works with empty skills/previews', () => {
+    const segments = tokenizeComposerRichText(
+      'See https://example.com/@ENG-101/plan now',
+      SAMPLE_SKILLS,
+      new Map([['ENG-101', issueToPreviewData(SAMPLE_ISSUES[0])]])
+    );
+    expect(segments).toEqual([
+      { text: 'See ' },
+      { text: 'https://example.com/@ENG-101/plan', link: 'https://example.com/@ENG-101/plan' },
+      { text: ' now' }
+    ]);
+
+    const plainLinkOnly = tokenizeComposerRichText('https://example.com', [], new Map());
+    expect(plainLinkOnly).toEqual([{ text: 'https://example.com', link: 'https://example.com/' }]);
+  });
+});
+
+describe('parseLinearIssueUrl and replaceLinearIssueUrlsInText', () => {
+  test('parses workspace, slugged, query/hash, and short Linear issue URLs', () => {
+    expect(parseLinearIssueUrl('https://linear.app/quint-group/issue/CA-893')).toEqual({
+      code: 'CA-893',
+      url: 'https://linear.app/quint-group/issue/CA-893'
+    });
+    expect(
+      parseLinearIssueUrl('https://linear.app/quint-group/issue/ca-893/some-slug-title#comment-123')
+    ).toEqual({
+      code: 'CA-893',
+      url: 'https://linear.app/quint-group/issue/ca-893/some-slug-title#comment-123'
+    });
+    expect(parseLinearIssueUrl('https://linear.app/issue/ENG-42?view=full')).toEqual({
+      code: 'ENG-42',
+      url: 'https://linear.app/issue/ENG-42?view=full'
+    });
+  });
+
+  test('ignores non-issue Linear URLs and external URLs', () => {
+    expect(parseLinearIssueUrl('https://linear.app/quint-group/project/roadmap-abc')).toBeNull();
+    expect(parseLinearIssueUrl('https://linear.app/quint-group/team/CA/active')).toBeNull();
+    expect(parseLinearIssueUrl('https://github.com/org/repo/issues/123')).toBeNull();
+    expect(parseLinearIssueUrl('not a url')).toBeNull();
+  });
+
+  test('replaces standalone and embedded Linear URLs while preserving punctuation and non-Linear links', () => {
+    const standalone = replaceLinearIssueUrlsInText('https://linear.app/quint-group/issue/CA-893');
+    expect(standalone).toEqual({
+      text: '@CA-893',
+      matches: [{ code: 'CA-893', url: 'https://linear.app/quint-group/issue/CA-893' }],
+      isStandaloneUrl: true
+    });
+
+    const embedded = replaceLinearIssueUrlsInText(
+      'Look at (https://linear.app/quint-group/issue/CA-893/fix-bug) and https://example.com/docs and https://linear.app/quint-group/issue/ca-893.'
+    );
+    expect(embedded).toEqual({
+      text: 'Look at (@CA-893) and https://example.com/docs and @CA-893.',
+      matches: [{ code: 'CA-893', url: 'https://linear.app/quint-group/issue/CA-893/fix-bug' }],
+      isStandaloneUrl: false
+    });
+  });
+
+  test('builds pending Linear context items with loading and fallback subtitles', () => {
+    const loadingItem = buildPendingLinearContextItem(
+      'ca-893',
+      'https://linear.app/quint-group/issue/CA-893',
+      true
+    );
+    expect(loadingItem.id).toBe('linear:CA-893');
+    expect(loadingItem.title).toBe('CA-893');
+    expect(loadingItem.subtitle).toBe('Loading…');
+    expect(loadingItem.url).toBe('https://linear.app/quint-group/issue/CA-893');
+
+    const fallbackItem = buildPendingLinearContextItem(
+      'CA-893',
+      'https://linear.app/quint-group/issue/CA-893',
+      false
+    );
+    expect(fallbackItem.subtitle).toBe('Linear issue');
+  });
+});
+
+describe('findRichUrlAtOffset', () => {
+  test('resolves URLs for both plain links and Linear mentions at character offsets', () => {
+    const previews = new Map([['ENG-101', issueToPreviewData(SAMPLE_ISSUES[0])]]);
+    const text = 'See https://example.com/a and @ENG-101 please';
+    const segments = tokenizeComposerRichText(text, [], previews);
+
+    expect(findRichUrlAtOffset(segments, 0)).toBeNull();
+    expect(findRichUrlAtOffset(segments, 4)).toBe('https://example.com/a');
+    expect(findRichUrlAtOffset(segments, 12)).toBe('https://example.com/a');
+    expect(findRichUrlAtOffset(segments, 27)).toBeNull();
+    expect(findRichUrlAtOffset(segments, 31)).toBe('https://linear.app/acme/issue/ENG-101');
+    expect(findRichUrlAtOffset(segments, text.length)).toBeNull();
   });
 });
