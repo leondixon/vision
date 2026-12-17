@@ -3736,18 +3736,18 @@ impl ClankNarrationRouter {
     }
 
     fn on_tool_call(&mut self, live_clank: Option<&SwarmInstance>) {
+        // Agents stream each text block between tool calls without its own
+        // separator, so without this break consecutive blocks run together.
+        self.needs_paragraph_break = true;
         if self.buffer.is_empty() {
             return;
         }
         let buffered = std::mem::take(&mut self.buffer);
         let trimmed = buffered.trim();
-        if !trimmed.is_empty() {
-            if let Some(clank) = live_clank {
-                if trimmed != self.last_published_text {
-                    let _ = clank.set_live_status(trimmed, "coordinator");
-                }
+        if let (Some(clank), false) = (live_clank, trimmed.is_empty()) {
+            if trimmed != self.last_published_text {
+                let _ = clank.set_live_status(trimmed, "coordinator");
             }
-            self.needs_paragraph_break = true;
         }
         self.last_published_text.clear();
         self.last_published_at = None;
@@ -3767,7 +3767,7 @@ impl ClankNarrationRouter {
     }
 
     fn with_paragraph_break_if_needed(&mut self, text: String, accumulated_chat: &str) -> String {
-        if !self.needs_paragraph_break {
+        if !self.needs_paragraph_break || text.trim().is_empty() {
             return text;
         }
         self.needs_paragraph_break = false;
@@ -3935,5 +3935,20 @@ mod clank_narration_router_tests {
 
         mgr.shutdown_all();
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn separates_text_blocks_around_tool_calls_without_a_clank() {
+        let mut router = ClankNarrationRouter::default();
+        let mut chat = String::new();
+        let t0 = Instant::now();
+
+        chat.push_str(&router.on_delta("Checking servers.", None, t0, &chat).unwrap());
+        router.on_tool_call(None);
+        router.on_tool_call(None);
+        chat.push_str(&router.on_delta(" ", None, t0, &chat).unwrap());
+        chat.push_str(&router.on_delta("Building the check.", None, t0, &chat).unwrap());
+
+        assert_eq!(chat, "Checking servers. \n\nBuilding the check.");
     }
 }
