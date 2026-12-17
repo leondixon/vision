@@ -34,7 +34,11 @@ export interface MarkdownClickHandlers {
   onOpenImage?: (imgEl: HTMLImageElement) => void;
   onAnchor?: (id: string) => void;
   onOpenContextRef?: (index: number) => void;
+  /** `[label](<clankers-action:<action>:<arg>>)` links, e.g. an MCP notice's Reconnect. */
+  onAction?: (action: string, arg: string) => void;
 }
+
+const ACTION_HREF_RE = /^clankers-action:([a-z-]+):(.+)$/;
 
 export function parseTicketRefLabel(ref: Pick<ContextRef, 'label' | 'subtitle'>): {
   code: string;
@@ -628,6 +632,14 @@ function formatInline(
       if (href.startsWith('#')) {
         const idx = linkPlaceholders.length;
         linkPlaceholders.push(`<a href="${escapeAttr(href)}" data-md-anchor="true">${label}</a>`);
+        return `@@MDLINK_${idx}@@`;
+      }
+      const actionMatch = ACTION_HREF_RE.exec(unescapeBasicEntities(href));
+      if (actionMatch) {
+        const idx = linkPlaceholders.length;
+        linkPlaceholders.push(
+          `<button type="button" class="md-action-btn" data-md-action="${escapeAttr(actionMatch[1])}" data-md-action-arg="${escapeAttr(actionMatch[2])}">${label}</button>`
+        );
         return `@@MDLINK_${idx}@@`;
       }
       if (/^file:\/\//i.test(href)) {
@@ -1943,6 +1955,14 @@ export function handleMarkdownClickEvent(
     if (Number.isFinite(parsedIdx) && parsedIdx >= 0) {
       handlers.onOpenContextRef?.(parsedIdx);
     }
+    return true;
+  }
+
+  const actionBtn = target.closest<HTMLButtonElement>('button[data-md-action]');
+  if (actionBtn) {
+    e.preventDefault();
+    e.stopPropagation();
+    handlers.onAction?.(actionBtn.dataset.mdAction ?? '', actionBtn.dataset.mdActionArg ?? '');
     return true;
   }
 

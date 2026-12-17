@@ -187,6 +187,13 @@ struct LiveAcpSession {
     skip_permissions: bool,
     last_context_size: Option<u64>,
     mcp_version: u64,
+    /// MCP startup notices and sign-in requests held back until a tool call needs their server.
+    held_mcp_notices: Vec<HeldMcpNotice>,
+    /// Servers whose notice the user has seen: a later sign-in request for one (after a
+    /// Reconnect) shows at once.
+    shown_mcp_servers: HashSet<String>,
+    /// Shown sign-ins by elicitation id, to say so when the adapter reports one complete.
+    shown_mcp_sign_ins: HashMap<String, String>,
     token: String,
     last_used: Instant,
 }
@@ -228,6 +235,60 @@ fn extract_config_option_state(resp: &Value) -> (Option<String>, Option<String>,
 }
 
 impl LiveAcpSession {
+    /// Shows a held MCP notice: accepts its sign-in request, if any, and returns its text.
+    async fn show_mcp_notice(&mut self, notice: HeldMcpNotice) -> String {
+        self.shown_mcp_servers.extend(notice.servers.iter().cloned());
+        if let Some(sign_in) = notice.sign_in {
+            let _ = self
+                .send_json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": sign_in.rpc_id,
+                    "result": { "action": "accept" }
+                }))
+                .await;
+            if let Some(server) = notice.servers.first() {
+                self.shown_mcp_sign_ins.insert(sign_in.elicitation_id, server.clone());
+            }
+        }
+        notice.text
+    }
+
+    /// Holds an `elicitation/create` for MCP sign-in, or returns it to show now when the user
+    /// already saw its server's notice. Declines any other elicitation.
+    async fn receive_elicitation(&mut self, msg: &Value) -> Option<HeldMcpNotice> {
+        let rpc_id = msg.get("id").cloned()?;
+        let params = msg.get("params").unwrap_or(&Value::Null);
+        let Some(notice) = mcp_sign_in_of(params, rpc_id.clone()) else {
+            let _ = self
+                .send_json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "result": { "action": "decline" }
+                }))
+                .await;
+            return None;
+        };
+        if notice.servers.iter().any(|s| self.shown_mcp_servers.contains(s)) {
+            return Some(notice);
+        }
+        self.held_mcp_notices.push(notice);
+        None
+    }
+
+    /// The adapter gave up on a sign-in (its OAuth flow timed out): keep a Reconnect-only
+    /// notice in its place.
+    fn cancel_held_sign_in(&mut self, params: &Value) {
+        let Some(request_id) = params.get("requestId") else {
+            return;
+        };
+        for notice in &mut self.held_mcp_notices {
+            if notice.sign_in.as_ref().is_some_and(|s| &s.rpc_id == request_id) {
+                notice.sign_in = None;
+                notice.text = mcp_needs_auth_markdown(&notice.servers[0]);
+            }
+        }
+    }
+
     fn next_id(&mut self) -> u64 {
         self.next_rpc_id += 1;
         self.next_rpc_id
@@ -1187,6 +1248,14 @@ impl AcpSessionManager {
                         "available_commands_update" => {
                             self.record_available_commands(&agent_cfg.id, &cwd_str, update);
                         }
+                        "notice" => {
+                            let held = held_mcp_notices_of(update);
+                            if !held.is_empty() {
+                                session.held_mcp_notices.extend(held);
+                            } else if !cancelled {
+                                let _ = tx.send(AcpStreamEvent::Delta(notice_markdown(update, None))).await;
+                            }
+                        }
                         "usage_update" => {
                             if agent_cfg.id == "claude" {
                                 if let Some(rl) = update.pointer("/_meta/_claude/rateLimit") {
@@ -1210,6 +1279,10 @@ impl AcpSessionManager {
                         "tool_call" | "tool_call_update" => {
                             if cancelled {
                                 continue;
+                            }
+                            for notice in release_mcp_notices_for(&mut session.held_mcp_notices, update) {
+                                let text = session.show_mcp_notice(notice).await;
+                                let _ = tx.send(AcpStreamEvent::Delta(text)).await;
                             }
                             let tc = parse_tool_call_record(update, kind == "tool_call");
                             let is_mutating_complete = tc.status == "completed"
@@ -1248,6 +1321,26 @@ impl AcpSessionManager {
                             self.record_and_publish_claude_usage(claude_usage).await;
                         }
                     }
+                }
+                "elicitation/create" => {
+                    if let Some(notice) = session.receive_elicitation(&msg).await {
+                        let text = session.show_mcp_notice(notice).await;
+                        if !cancelled {
+                            let _ = tx.send(AcpStreamEvent::Delta(text)).await;
+                        }
+                    }
+                }
+                "elicitation/complete" => {
+                    let id = params.get("elicitationId").and_then(Value::as_str).unwrap_or("");
+                    if let Some(server) = session.shown_mcp_sign_ins.remove(id) {
+                        if !cancelled {
+                            let text = transcript_block(&format!("**Signed in to MCP server \"{server}\".**"));
+                            let _ = tx.send(AcpStreamEvent::Delta(text)).await;
+                        }
+                    }
+                }
+                "$/cancel_request" => {
+                    session.cancel_held_sign_in(&params);
                 }
                 "session/request_permission" => {
                     let Some(rpc_id) = msg.get("id").cloned() else {
@@ -1624,6 +1717,9 @@ impl AcpSessionManager {
             skip_permissions: is_bypass,
             last_context_size: None,
             mcp_version: self.mcp.version(),
+            held_mcp_notices: Vec::new(),
+            shown_mcp_servers: HashSet::new(),
+            shown_mcp_sign_ins: HashMap::new(),
             token: token_info.token,
             last_used: Instant::now(),
         };
@@ -1639,7 +1735,9 @@ impl AcpSessionManager {
                     "protocolVersion": 1,
                     "clientCapabilities": {
                         "fs": { "readTextFile": false, "writeTextFile": false },
-                        "terminal": false
+                        "terminal": false,
+                        "session": { "notices": {} },
+                        "elicitation": { "url": {} }
                     },
                     "clientInfo": {
                         "name": "clankers",
@@ -1942,8 +2040,30 @@ impl AcpSessionManager {
                                     }
                                 }
                             }
+                            Some("notice") => {
+                                // No turn is streaming yet; a notice for this session has no
+                                // transcript to land in except an MCP one, held for a tool call.
+                                session.held_mcp_notices.extend(held_mcp_notices_of(update));
+                            }
                             _ => {}
                         }
+                    }
+                    // No turn is streaming to show these in: hold them for the next one.
+                    match val.get("method").and_then(Value::as_str) {
+                        Some("elicitation/create") => {
+                            if let Some(notice) = session.receive_elicitation(&val).await {
+                                session.held_mcp_notices.push(notice);
+                            }
+                        }
+                        Some("elicitation/complete") => {
+                            if let Some(id) = val.pointer("/params/elicitationId").and_then(Value::as_str) {
+                                session.shown_mcp_sign_ins.remove(id);
+                            }
+                        }
+                        Some("$/cancel_request") => {
+                            session.cancel_held_sign_in(val.get("params").unwrap_or(&Value::Null));
+                        }
+                        _ => {}
                     }
                     if val.get("id").and_then(Value::as_u64) == Some(target_id)
                         && val.get("method").is_none()
@@ -2158,6 +2278,156 @@ fn build_acp_prompt(
     } else {
         format!("{}\n\n{body}", context_block.trim())
     }
+}
+
+/// A client MCP server's startup notice (`needs authentication`, `failed to start`), shown
+/// only once a tool call reaches for one of `servers`: most turns never touch the server.
+#[derive(Debug, Clone, PartialEq)]
+struct HeldMcpNotice {
+    servers: Vec<String>,
+    text: String,
+    /// The adapter's `elicitation/create`, answered once the notice is shown.
+    sign_in: Option<McpSignIn>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct McpSignIn {
+    rpc_id: Value,
+    elicitation_id: String,
+}
+
+/// claude-agent-acp asks for an MCP server's OAuth sign-in as a URL elicitation whose
+/// message is `Authenticate with MCP server <name>`.
+fn mcp_sign_in_of(params: &Value, rpc_id: Value) -> Option<HeldMcpNotice> {
+    if params.get("mode").and_then(Value::as_str) != Some("url") {
+        return None;
+    }
+    let server = params
+        .get("message")
+        .and_then(Value::as_str)?
+        .strip_prefix("Authenticate with MCP server ")?
+        .trim()
+        .to_string();
+    let url = params.get("url").and_then(Value::as_str)?;
+    let elicitation_id = params.get("elicitationId").and_then(Value::as_str)?.to_string();
+    if server.is_empty() || !url.starts_with("https://") || url.contains('>') {
+        return None;
+    }
+    let text = transcript_block(&format!(
+        "**MCP server \"{server}\" needs you to sign in:** Its tools are unavailable until you do.\n\n[Sign in](<clankers-action:open-url:{url}>) [Reconnect](<clankers-action:mcp-reconnect:{server}>)"
+    ));
+    Some(HeldMcpNotice {
+        servers: vec![server],
+        text,
+        sign_in: Some(McpSignIn { rpc_id, elicitation_id }),
+    })
+}
+
+fn mcp_needs_auth_markdown(server: &str) -> String {
+    notice_markdown(
+        &json!({
+            "title": format!("MCP server \"{server}\" needs authentication"),
+            "description": "Its tools are unavailable until the server is authenticated."
+        }),
+        Some(&[server.to_string()]),
+    )
+}
+
+/// claude-agent-acp titles these `MCP server "x" needs authentication`, `MCP server "x"
+/// failed to start`, or `3 MCP servers failed to start` with the names quoted in the
+/// description. Any other notice gives an empty list.
+fn held_mcp_notices_of(update: &Value) -> Vec<HeldMcpNotice> {
+    let title = update.get("title").and_then(Value::as_str).unwrap_or("");
+    let description = update.get("description").and_then(Value::as_str).unwrap_or("");
+    let servers = if title.starts_with("MCP server \"") {
+        quoted_names(title)
+    } else if title.ends_with(" MCP servers failed to start") {
+        quoted_names(description.split(" are unavailable").next().unwrap_or(""))
+    } else {
+        Vec::new()
+    };
+    if servers.is_empty() {
+        return Vec::new();
+    }
+    let text = notice_markdown(update, Some(&servers));
+    vec![HeldMcpNotice { servers, text, sign_in: None }]
+}
+
+fn quoted_names(text: &str) -> Vec<String> {
+    text.split('"')
+        .skip(1)
+        .step_by(2)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// The transcript block claude-agent-acp writes for clients without notices, plus a
+/// Reconnect action per MCP server (the frontend runs `/mcp reconnect <server>`).
+fn notice_markdown(update: &Value, mcp_servers: Option<&[String]>) -> String {
+    let title = update.get("title").and_then(Value::as_str).unwrap_or("Notice").trim();
+    let description = update
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|d| !d.is_empty());
+    let mut text = match description {
+        Some(d) => format!("**{title}:** {d}"),
+        None => format!("**{title}**"),
+    };
+    if let Some(servers) = mcp_servers {
+        let actions = servers
+            .iter()
+            .map(|name| {
+                let label = if servers.len() == 1 {
+                    "Reconnect".to_string()
+                } else {
+                    format!("Reconnect {name}")
+                };
+                format!("[{label}](<clankers-action:mcp-reconnect:{name}>)")
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        text = format!("{text}\n\n{actions}");
+    }
+    transcript_block(&text)
+}
+
+/// Its own blockquote paragraph, so it neither joins the reply's last sentence nor swallows
+/// the next chunk.
+fn transcript_block(text: &str) -> String {
+    let quoted = text
+        .lines()
+        .map(|line| if line.is_empty() { ">".to_string() } else { format!("> {line}") })
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!("\n\n{quoted}\n\n")
+}
+
+/// Claude Code names a server's tools `mcp__<server>__<tool>`, with every character outside
+/// `[A-Za-z0-9_-]` replaced by `_`.
+fn mcp_tool_prefix(server: &str) -> String {
+    let normalized: String = server
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .collect();
+    format!("mcp__{normalized}__")
+}
+
+/// Takes the held notices whose server the tool call names: as the tool it calls, or in its
+/// input (a ToolSearch `select:mcp__linear__…`).
+fn release_mcp_notices_for(held: &mut Vec<HeldMcpNotice>, tool_update: &Value) -> Vec<HeldMcpNotice> {
+    if held.is_empty() {
+        return Vec::new();
+    }
+    let haystack = tool_update.to_string();
+    let (released, kept): (Vec<_>, Vec<_>) = std::mem::take(held).into_iter().partition(|n| {
+        n.servers
+            .iter()
+            .any(|server| haystack.contains(&mcp_tool_prefix(server)))
+    });
+    *held = kept;
+    released
 }
 
 fn extract_content_text(update: &Value) -> Option<String> {
@@ -2452,6 +2722,92 @@ pub(crate) fn parse_prompt_result_usage(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mcp_needs_auth_notice_is_held_until_a_tool_call_names_its_server() {
+        let notice = json!({
+            "sessionUpdate": "notice",
+            "severity": "info",
+            "title": "MCP server \"credit-angel-mcp-dev\" needs authentication",
+            "description": "Its tools are unavailable until the server is authenticated."
+        });
+        let mut held = held_mcp_notices_of(&notice);
+        assert_eq!(held.len(), 1);
+
+        let unrelated = json!({
+            "sessionUpdate": "tool_call",
+            "title": "Read file",
+            "_meta": { "claudeCode": { "toolName": "Read" } }
+        });
+        assert!(release_mcp_notices_for(&mut held, &unrelated).is_empty());
+        assert_eq!(held.len(), 1);
+
+        let search = json!({
+            "sessionUpdate": "tool_call",
+            "title": "ToolSearch",
+            "rawInput": { "query": "select:mcp__credit-angel-mcp-dev__whoami" }
+        });
+        let released: Vec<String> =
+            release_mcp_notices_for(&mut held, &search).into_iter().map(|n| n.text).collect();
+        assert!(held.is_empty());
+        assert_eq!(
+            released,
+            vec![
+                "\n\n> **MCP server \"credit-angel-mcp-dev\" needs authentication:** Its tools are unavailable until the server is authenticated.\n>\n> [Reconnect](<clankers-action:mcp-reconnect:credit-angel-mcp-dev>)\n\n"
+                    .to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn grouped_mcp_failure_notice_releases_on_any_of_its_servers() {
+        let notice = json!({
+            "title": "2 MCP servers failed to start",
+            "description": "The tools of \"miro\" and \"my server\" are unavailable in this session. boom"
+        });
+        let mut held = held_mcp_notices_of(&notice);
+        assert_eq!(held[0].servers, vec!["miro", "my server"]);
+        let call = json!({ "_meta": { "claudeCode": { "toolName": "mcp__my_server__list" } } });
+        let released = release_mcp_notices_for(&mut held, &call);
+        assert_eq!(released.len(), 1);
+        assert!(released[0].text.contains("[Reconnect miro](<clankers-action:mcp-reconnect:miro>)"));
+    }
+
+    #[test]
+    fn mcp_sign_in_elicitation_becomes_a_held_sign_in_notice() {
+        let params = json!({
+            "sessionId": "s1",
+            "mode": "url",
+            "message": "Authenticate with MCP server linear",
+            "url": "https://mcp.linear.app/authorize?client_id=a&state=b",
+            "elicitationId": "mcp-oauth-1"
+        });
+        let notice = mcp_sign_in_of(&params, json!(7)).expect("sign-in");
+        assert_eq!(notice.servers, vec!["linear"]);
+        assert_eq!(
+            notice.sign_in,
+            Some(McpSignIn { rpc_id: json!(7), elicitation_id: "mcp-oauth-1".into() })
+        );
+        assert!(notice.text.contains(
+            "[Sign in](<clankers-action:open-url:https://mcp.linear.app/authorize?client_id=a&state=b>)"
+        ));
+        assert!(notice.text.contains("[Reconnect](<clankers-action:mcp-reconnect:linear>)"));
+
+        let form = json!({ "mode": "form", "message": "Pick one", "requestedSchema": {} });
+        assert!(mcp_sign_in_of(&form, json!(8)).is_none());
+        let http = json!({ "mode": "url", "message": "Authenticate with MCP server x", "url": "http://x", "elicitationId": "e" });
+        assert!(mcp_sign_in_of(&http, json!(9)).is_none());
+    }
+
+    #[test]
+    fn other_notices_are_not_held() {
+        let notice = json!({ "title": "Task stopped by user", "description": "build." });
+        assert!(held_mcp_notices_of(&notice).is_empty());
+        assert_eq!(
+            notice_markdown(&notice, None),
+            "\n\n> **Task stopped by user:** build.\n\n"
+        );
+    }
 
     fn mk_agent(id: &str, transport: &str) -> AgentConfig {
         AgentConfig {

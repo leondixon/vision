@@ -111,6 +111,14 @@
     if (collapsed) block.scrollIntoView({ block: 'nearest' });
   }
 
+  function openUrl(url: string) {
+    if (window.clankers?.openExternal) {
+      void window.clankers.openExternal(url);
+    } else {
+      window.open(url, '_blank', 'noopener,noreferrer');
+    }
+  }
+
   function handleMarkdownClick(e: MouseEvent) {
     const expandBtn = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>('.code-expand-btn');
     if (expandBtn) {
@@ -158,13 +166,14 @@
         if (ok) store.showToast('Code copied', { variant: 'success' });
         return ok;
       },
-      onOpenUrl: (url) => {
-        if (window.clankers?.openExternal) {
-          void window.clankers.openExternal(url);
-        } else {
-          window.open(url, '_blank', 'noopener,noreferrer');
+      onAction: (action, arg) => {
+        if (action === 'open-url' && arg.startsWith('https://')) {
+          openUrl(arg);
+        } else if (action === 'mcp-reconnect' && chatId) {
+          void store.sendMessageToChat(chatId, `/mcp reconnect ${arg}`, [], []);
         }
-      }
+      },
+      onOpenUrl: openUrl
     });
   }
 </script>
@@ -312,6 +321,31 @@
   :global(.assistant-content) :global(.code-expand-btn:focus-visible) {
     outline: 2px solid var(--focus-ring);
     outline-offset: -2px;
+  }
+
+  :global(.assistant-content) :global(.md-action-btn) {
+    display: inline-flex;
+    align-items: center;
+    min-height: 24px;
+    padding: 2px 10px;
+    margin-right: 6px;
+    border: 1px solid var(--border-medium);
+    border-radius: 6px;
+    background: var(--bg-surface);
+    color: var(--text-primary);
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+
+  :global(.assistant-content) :global(.md-action-btn:hover) {
+    background: var(--bg-surface-hover);
+  }
+
+  :global(.assistant-content) :global(.md-action-btn:focus-visible) {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 1px;
   }
 
   :global(.assistant-content) :global(.md-table-wrap) {
