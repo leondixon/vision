@@ -164,8 +164,8 @@ export const BASE_ENTRIES: SettingEntry[] = [
     id: 'mcp-discover',
     section: 'mcp',
     label: 'Import from local configs',
-    description: 'Scan ~/.claude.json and ~/.gemini/config/mcp_config.json to bring in existing MCP servers.',
-    keywords: 'mcp discover import claude antigravity local config scan'
+    description: 'Bring in MCP servers already set up in Claude Code, Claude Desktop, Claude plugins, Antigravity, and Antigravity plugins.',
+    keywords: 'mcp discover import claude desktop plugin antigravity local config scan'
   },
   {
     id: 'provider-antigravity',

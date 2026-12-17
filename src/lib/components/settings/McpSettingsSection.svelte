@@ -387,7 +387,7 @@
         <p class="card-meta">Scanning local harness configs…</p>
       {:else if store.discoveredMcpServers.length === 0}
         <p class="card-meta">
-          No MCP servers found in <code>~/.claude.json</code> or <code>~/.gemini/config/mcp_config.json</code>.
+          No MCP servers found in Claude Code, Claude Desktop, Claude plugins, Antigravity, or Antigravity plugins.
         </p>
       {:else}
         <ul class="mcp-list" role="list" aria-labelledby="mcp-discover-label">

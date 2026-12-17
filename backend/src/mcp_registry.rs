@@ -595,58 +595,29 @@ impl McpRegistry {
         out
     }
 
-    /// Read-only scan of standard local harness MCP config files (`~/.claude.json` and
-    /// `~/.gemini/config/mcp_config.json`) so users can import existing servers in one click.
+    /// Read-only scan of the MCP servers Claude (Code, Desktop, plugins) and Antigravity
+    /// (global config, plugins) already know about, so users can import them in one click.
     pub fn discover_local(&self) -> Vec<DiscoveredMcpServer> {
         let Some(home) = dirs::home_dir() else {
             return Vec::new();
         };
-        let sources = [
-            (
-                "claude",
-                "Claude Code (~/.claude.json)",
-                home.join(".claude.json"),
-            ),
-            (
-                "antigravity",
-                "Antigravity (~/.gemini/config/mcp_config.json)",
-                home.join(".gemini/config/mcp_config.json"),
-            ),
-            (
-                "antigravity-cli",
-                "Antigravity CLI (~/.gemini/antigravity-cli/mcp_config.json)",
-                home.join(".gemini/antigravity-cli/mcp_config.json"),
-            ),
-        ];
-        self.discover_from_paths(&sources)
+        let mut sources = claude_sources(&home, dirs::config_dir().as_deref());
+        sources.extend(antigravity_sources(&home));
+        self.discover_from_sources(sources)
     }
 
-    fn discover_from_paths(&self, sources: &[(&str, &str, PathBuf)]) -> Vec<DiscoveredMcpServer> {
+    fn discover_from_sources(&self, sources: Vec<DiscoverySource>) -> Vec<DiscoveredMcpServer> {
         let configured_ids: std::collections::HashSet<String> =
             self.list().into_iter().map(|s| s.id).collect();
         let mut results = Vec::new();
 
-        for (source, label, path) in sources {
-            if !path.is_file() {
-                continue;
-            }
-            let Ok(text) = fs::read_to_string(path) else {
-                continue;
-            };
-            let Ok(val) = serde_json::from_str::<Value>(&text) else {
-                continue;
-            };
-            let Some(mcp_map) = val
-                .get("mcpServers")
-                .or_else(|| val.get("mcp_servers"))
-                .and_then(Value::as_object)
-            else {
-                continue;
-            };
-            let mut keys: Vec<&String> = mcp_map.keys().collect();
+        for src in sources {
+            let mut keys: Vec<&String> = src.servers.keys().collect();
             keys.sort();
             for key in keys {
-                let Some(entry_obj) = mcp_map.get(key).and_then(Value::as_object) else {
+                let mut entry = src.servers[key].clone();
+                substitute_placeholders(&mut entry, &src.substitutions);
+                let Some(entry_obj) = entry.as_object() else {
                     continue;
                 };
                 let Some(req) = parse_single_mcp_entry(key, entry_obj) else {
@@ -655,8 +626,8 @@ impl McpRegistry {
                 if let Ok(cfg) = validate_and_normalize(req) {
                     let already_configured = configured_ids.contains(&cfg.id);
                     results.push(DiscoveredMcpServer {
-                        source: (*source).to_string(),
-                        source_label: (*label).to_string(),
+                        source: src.source.clone(),
+                        source_label: src.label.clone(),
                         config: cfg,
                         already_configured,
                     });
@@ -665,6 +636,233 @@ impl McpRegistry {
         }
         results
     }
+}
+
+struct DiscoverySource {
+    /// Unique per config file so the UI can key `source:id` without collisions.
+    source: String,
+    label: String,
+    servers: serde_json::Map<String, Value>,
+    /// Plugin-relative placeholders must be resolved at discovery time: once imported,
+    /// Clankers launches the server itself and the harness no longer injects them.
+    substitutions: Vec<(String, String)>,
+}
+
+fn read_json(path: &Path) -> Option<Value> {
+    serde_json::from_str(&fs::read_to_string(path).ok()?).ok()
+}
+
+fn servers_map(val: &Value) -> Option<serde_json::Map<String, Value>> {
+    val.get("mcpServers")
+        .or_else(|| val.get("mcp_servers"))
+        .and_then(Value::as_object)
+        .cloned()
+}
+
+fn substitute_placeholders(val: &mut Value, subs: &[(String, String)]) {
+    match val {
+        Value::String(s) => {
+            for (from, to) in subs {
+                if s.contains(from.as_str()) {
+                    *s = s.replace(from.as_str(), to);
+                }
+            }
+        }
+        Value::Array(arr) => arr
+            .iter_mut()
+            .for_each(|v| substitute_placeholders(v, subs)),
+        Value::Object(obj) => obj
+            .values_mut()
+            .for_each(|v| substitute_placeholders(v, subs)),
+        _ => {}
+    }
+}
+
+/// Plugin manifests either inline `mcpServers`, point at a JSON file relative to the
+/// plugin root, or omit it and ship a default file (`.mcp.json` / `mcp_config.json`).
+fn plugin_servers(root: &Path, default_file: &str) -> Option<serde_json::Map<String, Value>> {
+    let manifest = [
+        root.join(".claude-plugin/plugin.json"),
+        root.join("plugin.json"),
+    ]
+    .into_iter()
+    .find_map(|p| read_json(&p));
+    let file = match manifest.as_ref().and_then(|m| m.get("mcpServers")) {
+        Some(Value::Object(inline)) => return Some(inline.clone()),
+        Some(Value::String(rel)) => root.join(rel),
+        _ => root.join(default_file),
+    };
+    let val = read_json(&file)?;
+    servers_map(&val).or_else(|| val.as_object().cloned())
+}
+
+fn claude_sources(home: &Path, config_dir: Option<&Path>) -> Vec<DiscoverySource> {
+    let mut out = Vec::new();
+
+    if let Some(cfg) = read_json(&home.join(".claude.json")) {
+        if let Some(servers) = servers_map(&cfg) {
+            out.push(DiscoverySource {
+                source: "claude".into(),
+                label: "Claude Code (~/.claude.json)".into(),
+                servers,
+                substitutions: Vec::new(),
+            });
+        }
+        if let Some(projects) = cfg.get("projects").and_then(Value::as_object) {
+            let mut paths: Vec<&String> = projects.keys().collect();
+            paths.sort();
+            // ~/.claude.json keeps entries for folders that were moved or deleted.
+            for path in paths.into_iter().filter(|p| Path::new(p).is_dir()) {
+                let Some(servers) = servers_map(&projects[path]) else {
+                    continue;
+                };
+                let name = Path::new(path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.clone());
+                out.push(DiscoverySource {
+                    source: format!("claude-project:{path}"),
+                    label: format!("Claude Code project ({name})"),
+                    servers,
+                    substitutions: Vec::new(),
+                });
+            }
+        }
+    }
+
+    if let Some(dir) = config_dir {
+        if let Some(servers) =
+            read_json(&dir.join("Claude/claude_desktop_config.json")).and_then(|v| servers_map(&v))
+        {
+            out.push(DiscoverySource {
+                source: "claude-desktop".into(),
+                label: "Claude Desktop".into(),
+                servers,
+                substitutions: Vec::new(),
+            });
+        }
+    }
+
+    // Only plugins switched on in user settings: installed_plugins.json also lists disabled
+    // plugins and per-project installs, which aren't servers the user actually runs.
+    let enabled = read_json(&home.join(".claude/settings.json"));
+    let enabled = enabled
+        .as_ref()
+        .and_then(|v| v.get("enabledPlugins"))
+        .and_then(Value::as_object);
+    let installed = read_json(&home.join(".claude/plugins/installed_plugins.json"));
+    if let (Some(enabled), Some(plugins)) = (
+        enabled,
+        installed
+            .as_ref()
+            .and_then(|v| v.get("plugins"))
+            .and_then(Value::as_object),
+    ) {
+        let mut names: Vec<&String> = enabled
+            .iter()
+            .filter(|(_, on)| on.as_bool() == Some(true))
+            .map(|(name, _)| name)
+            .collect();
+        names.sort();
+        for name in names {
+            let Some(entries) = plugins.get(name).and_then(Value::as_array) else {
+                continue;
+            };
+            let entry = entries
+                .iter()
+                .find(|e| e.get("scope").and_then(Value::as_str) == Some("user"))
+                .or_else(|| {
+                    entries.iter().max_by_key(|e| {
+                        e.get("lastUpdated")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string()
+                    })
+                });
+            let Some(root) = entry
+                .and_then(|e| e.get("installPath"))
+                .and_then(Value::as_str)
+                .map(PathBuf::from)
+            else {
+                continue;
+            };
+            let Some(servers) = plugin_servers(&root, ".mcp.json") else {
+                continue;
+            };
+            let short = name.split('@').next().unwrap_or(name);
+            out.push(DiscoverySource {
+                source: format!("claude-plugin:{name}"),
+                label: format!("Claude plugin ({short})"),
+                servers,
+                substitutions: vec![(
+                    "${CLAUDE_PLUGIN_ROOT}".into(),
+                    root.to_string_lossy().into_owned(),
+                )],
+            });
+        }
+    }
+
+    out
+}
+
+fn antigravity_sources(home: &Path) -> Vec<DiscoverySource> {
+    let mut out = Vec::new();
+    let gemini = home.join(".gemini");
+
+    for (source, label, rel) in [
+        (
+            "antigravity",
+            "Antigravity (~/.gemini/config/mcp_config.json)",
+            "config/mcp_config.json",
+        ),
+        (
+            "antigravity-cli",
+            "Antigravity CLI (~/.gemini/antigravity-cli/mcp_config.json)",
+            "antigravity-cli/mcp_config.json",
+        ),
+    ] {
+        if let Some(servers) = read_json(&gemini.join(rel)).and_then(|v| servers_map(&v)) {
+            out.push(DiscoverySource {
+                source: source.into(),
+                label: label.into(),
+                servers,
+                substitutions: Vec::new(),
+            });
+        }
+    }
+
+    let Ok(dir) = fs::read_dir(gemini.join("config/plugins")) else {
+        return out;
+    };
+    let mut roots: Vec<PathBuf> = dir
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    roots.sort();
+    for root in roots {
+        let Some(servers) = plugin_servers(&root, "mcp_config.json") else {
+            continue;
+        };
+        let name = root
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let data_dir = gemini.join("antigravity/plugin_data").join(&name);
+        out.push(DiscoverySource {
+            source: format!("antigravity-plugin:{name}"),
+            label: format!("Antigravity plugin ({name})"),
+            servers,
+            substitutions: vec![
+                ("${PLUGIN_ROOT}".into(), root.to_string_lossy().into_owned()),
+                (
+                    "${PLUGIN_DATA}".into(),
+                    data_dir.to_string_lossy().into_owned(),
+                ),
+            ],
+        });
+    }
+    out
 }
 
 #[cfg(test)]
@@ -799,30 +997,114 @@ mod tests {
         assert_eq!(reg2.list().len(), 2);
         assert_eq!(reg2.get("linear").unwrap().transport, "http");
 
-        // Test discovery from a synthetic file
-        let fake_claude = dir.join("fake_claude.json");
-        fs::write(
-            &fake_claude,
-            serde_json::to_string(&json!({
+        // Discovery from a synthetic home covering every Claude and Antigravity source
+        let home = dir.join("home");
+        let write = |rel: &str, val: Value| {
+            let path = home.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, serde_json::to_string(&val).unwrap()).unwrap();
+        };
+        write(
+            ".claude.json",
+            json!({
                 "mcpServers": {
                     "playwright": { "command": "npx", "args": ["@playwright/mcp"] },
                     "github": { "url": "https://api.githubcopilot.com/mcp/" }
+                },
+                "projects": {
+                    home.join("epc").to_string_lossy(): { "mcpServers": { "atlassian": { "type": "sse", "url": "https://mcp.atlassian.com/v1/sse" } } },
+                    "/no/longer/exists": { "mcpServers": { "stale": { "url": "https://stale.example/mcp" } } }
                 }
-            }))
-            .unwrap(),
-        )
-        .unwrap();
+            }),
+        );
+        write(
+            "AppSupport/Claude/claude_desktop_config.json",
+            json!({ "mcpServers": { "fs": { "command": "npx", "args": ["fs-mcp"] } } }),
+        );
+        let lanes_root = home.join(".claude/plugins/cache/lanes/0.2.0");
+        let old_root = home.join(".claude/plugins/cache/lanes/0.1.0");
+        write(
+            ".claude/plugins/installed_plugins.json",
+            json!({ "version": 2, "plugins": {
+                "lanes@lanes": [
+                    { "scope": "project", "installPath": old_root, "lastUpdated": "2026-01-01" },
+                    { "scope": "user", "installPath": lanes_root, "lastUpdated": "2025-01-01" }
+                ],
+                "brain@workflow": [
+                    { "scope": "project", "installPath": home.join(".claude/plugins/cache/brain"), "lastUpdated": "2026-01-01" }
+                ],
+                "off@x": [
+                    { "scope": "user", "installPath": home.join(".claude/plugins/cache/off"), "lastUpdated": "2026-01-01" }
+                ]
+            }}),
+        );
+        write(
+            ".claude/settings.json",
+            json!({ "enabledPlugins": { "lanes@lanes": true, "brain@workflow": true, "off@x": false } }),
+        );
+        write(
+            ".claude/plugins/cache/off/.mcp.json",
+            json!({ "off": { "command": "node", "args": ["off.js"] } }),
+        );
+        fs::create_dir_all(home.join("epc")).unwrap();
+        write(
+            ".claude/plugins/cache/lanes/0.2.0/.mcp.json",
+            json!({ "lanes": { "command": "node", "args": ["${CLAUDE_PLUGIN_ROOT}/dist/server.mjs"] } }),
+        );
+        write(
+            ".claude/plugins/cache/brain/.claude-plugin/plugin.json",
+            json!({ "name": "brain", "mcpServers": { "brain": { "command": "bun", "args": ["${CLAUDE_PLUGIN_ROOT}/brain.ts"] } } }),
+        );
+        write(
+            ".gemini/config/plugins/linear/plugin.json",
+            json!({ "name": "linear", "mcpServers": "./mcp_config.json" }),
+        );
+        write(
+            ".gemini/config/plugins/linear/mcp_config.json",
+            json!({ "mcpServers": { "linear": { "serverUrl": "https://mcp.linear.app/mcp" } } }),
+        );
+        write(
+            ".gemini/config/plugins/picker/mcp_config.json",
+            json!({ "mcpServers": { "picker": {
+                "command": "node",
+                "args": ["${PLUGIN_ROOT}/server.mjs", "--data-dir", "${PLUGIN_DATA}"],
+                "env": { "LINEAR_API_KEY": "${LINEAR_API_KEY}" }
+            } } }),
+        );
+        fs::write(home.join(".gemini/config/mcp_config.json"), "").unwrap();
 
-        let discovered = reg2.discover_from_paths(&[("claude", "Claude", fake_claude)]);
-        assert_eq!(discovered.len(), 2);
-        let gh = discovered.iter().find(|d| d.config.id == "github").unwrap();
-        assert!(!gh.already_configured);
-        assert_eq!(gh.config.transport, "http");
-        let pw = discovered
+        let mut sources = claude_sources(&home, Some(&home.join("AppSupport")));
+        sources.extend(antigravity_sources(&home));
+        let discovered = reg2.discover_from_sources(sources);
+        let find = |id: &str| discovered.iter().find(|d| d.config.id == id).unwrap();
+
+        assert_eq!(discovered.len(), 8);
+        assert!(!find("github").already_configured);
+        assert_eq!(find("github").config.transport, "http");
+        assert!(find("playwright").already_configured);
+        assert_eq!(
+            find("atlassian").source,
+            format!("claude-project:{}", home.join("epc").display())
+        );
+        assert!(discovered
             .iter()
-            .find(|d| d.config.id == "playwright")
-            .unwrap();
-        assert!(pw.already_configured);
+            .all(|d| d.config.id != "stale" && d.config.id != "off"));
+        assert_eq!(find("atlassian").config.transport, "sse");
+        assert_eq!(find("fs").source, "claude-desktop");
+        assert_eq!(
+            find("lanes").config.args,
+            vec![format!("{}/dist/server.mjs", lanes_root.display())]
+        );
+        assert_eq!(find("brain").source_label, "Claude plugin (brain)");
+        assert_eq!(find("linear").source, "antigravity-plugin:linear");
+        assert_eq!(find("linear").config.url, "https://mcp.linear.app/mcp");
+        let picker = find("picker");
+        assert_eq!(
+            picker.config.args[2],
+            home.join(".gemini/antigravity/plugin_data/picker")
+                .to_string_lossy()
+        );
+        assert_eq!(picker.config.env["LINEAR_API_KEY"], "${LINEAR_API_KEY}");
 
         let _ = fs::remove_dir_all(&dir);
     }
