@@ -9,6 +9,7 @@ import type {
   Attachment,
   BrowserScreenshot,
   Chat,
+  ChatGitStatus,
   ChatMarkdownFilesResponse,
   ChatMessage,
   ContextWindowUsage,
@@ -266,6 +267,7 @@ export const api = {
   // Chats
   listActiveStreams: () => req<ActiveStreamSnapshot[]>('/api/streams'),
   listChats: () => req<Chat[]>('/api/chats'),
+  listChatsGitStatus: () => req<Record<string, ChatGitStatus>>('/api/chats/git-status'),
   createChat: (body: {
     title?: string;
     model?: string;

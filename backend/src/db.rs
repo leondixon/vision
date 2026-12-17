@@ -973,6 +973,37 @@ impl Database {
         .map_err(|e| e.to_string())
     }
 
+    /// Return assistant tool calls that mention a `git ... push` command for non-archived chats.
+    pub fn list_chat_git_push_tool_calls(
+        &self,
+    ) -> Result<std::collections::HashMap<String, Vec<ToolCallRecord>>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT m.chat_id, m.tool_calls_json
+                 FROM chat_messages m
+                 INNER JOIN chats c ON c.id = m.chat_id
+                 WHERE c.archived = 0
+                   AND m.role = 'assistant'
+                   AND m.tool_calls_json LIKE '%git %push%'",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| e.to_string())?;
+
+        let mut by_chat: std::collections::HashMap<String, Vec<ToolCallRecord>> =
+            std::collections::HashMap::new();
+        for row in rows {
+            let (chat_id, tools_json) = row.map_err(|e| e.to_string())?;
+            let calls: Vec<ToolCallRecord> = serde_json::from_str(&tools_json).unwrap_or_default();
+            if !calls.is_empty() {
+                by_chat.entry(chat_id).or_default().extend(calls);
+            }
+        }
+        Ok(by_chat)
+    }
+
     #[cfg(test)]
     pub fn create_message(
         &self,

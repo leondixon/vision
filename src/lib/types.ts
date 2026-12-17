@@ -129,6 +129,18 @@ export interface ProjectGitBranchesResponse {
   error: string | null;
 }
 
+export type ChatGitStatusKind = 'merged' | 'pr_open';
+
+export interface ChatGitStatus {
+  kind: ChatGitStatusKind;
+  branch?: string | null;
+  pr_number?: number | null;
+  pr_title?: string | null;
+  pr_url?: string | null;
+  pr_draft?: boolean;
+  detail?: string | null;
+}
+
 export interface AppSettings {
   user_name: string;
   theme: string;

@@ -145,6 +145,7 @@ import type {
   ApprovalScope,
   BrowserScreenshot,
   Chat,
+  ChatGitStatus,
   ChatMarkdownFile,
   ChatMessage,
   ContextWindowUsage,
@@ -319,6 +320,10 @@ class AppStore {
   pendingAttachmentsByChat = $state<Record<string, ComposerAttachment[]>>({});
   activeGitDiff = $state<GitDiffResponse | null>(null);
   loadingGitDiff = $state(false);
+  chatGitStatus = $state<Record<string, ChatGitStatus>>({});
+  private chatGitStatusPollTimer: ReturnType<typeof setInterval> | null = null;
+  private chatGitStatusLoading = false;
+  private chatGitStatusLastFetchedAt = 0;
 
   // Change Guide (Guide | Diff sub-views of the drawer's diff tab)
   activeChangeGuide = $state<ChangeGuideResponse | null>(null);
@@ -1017,6 +1022,7 @@ class AppStore {
 
     try {
       this.chats = await api.listChats();
+      void this.refreshChatGitStatuses();
     } catch (e: any) {
       errors.push(e?.message || 'Failed to refresh chats');
     }
@@ -1190,6 +1196,7 @@ class AppStore {
           void this.refreshActiveDiff();
           void this.refreshChatMarkdownFiles(chat_id);
         }
+        void this.refreshChatGitStatuses();
         if (message) {
           const existing = this.chats.find((c) => c.id === chat_id);
           if (existing) {
@@ -1390,6 +1397,8 @@ class AppStore {
         void this.refreshMcpServers();
         void this.refreshAgentUpdates(false);
         this.startAgentUpdatesPolling();
+        void this.refreshChatGitStatuses();
+        this.startChatGitStatusPolling();
         void this.refreshPermissions();
         void this.refreshApprovals();
         void this.refreshExternalStatus();
@@ -2111,6 +2120,18 @@ class AppStore {
       this.pendingContextItemsByChat,
       target,
       id
+    );
+  }
+
+  /** Replace an existing pending context item in place (no-op if the user already removed it). */
+  replaceContextItem(item: AttachedContextItem, chatId?: string | null) {
+    const target = chatId === undefined ? this.activeChatId : chatId;
+    const current = this.getPendingContextItems(target);
+    if (!current.some((c) => c.id === item.id)) return;
+    this.pendingContextItemsByChat = upsertChatContextItem(
+      this.pendingContextItemsByChat,
+      target,
+      item
     );
   }
 
@@ -3046,6 +3067,7 @@ class AppStore {
         void this.refreshActiveDiff();
         void this.refreshChatMarkdownFiles(chatId);
       }
+      void this.refreshChatGitStatuses();
       if (payload.agentId === 'agy') {
         void this.refreshAntigravityUsage(true);
       } else if (payload.agentId === 'claude' || payload.agentId === 'claude-cli') {
@@ -3189,6 +3211,7 @@ class AppStore {
         void this.refreshActiveDiff();
         void this.refreshChatMarkdownFiles(chatId);
       }
+      void this.refreshChatGitStatuses();
       if (agentId === 'agy') {
         void this.refreshAntigravityUsage(true);
       } else if (agentId === 'claude' || agentId === 'claude-cli') {
@@ -3262,6 +3285,32 @@ class AppStore {
         void this.refreshAgentUpdates(false);
       }
     }, 30 * 60 * 1000);
+  }
+
+  private startChatGitStatusPolling() {
+    if (typeof window === 'undefined' || this.chatGitStatusPollTimer !== null) return;
+    this.chatGitStatusPollTimer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      void this.refreshChatGitStatuses();
+    }, 60_000);
+    window.addEventListener('focus', () => {
+      if (Date.now() - this.chatGitStatusLastFetchedAt > 15_000) {
+        void this.refreshChatGitStatuses();
+      }
+    });
+  }
+
+  async refreshChatGitStatuses() {
+    if (this.chatGitStatusLoading) return;
+    this.chatGitStatusLoading = true;
+    try {
+      this.chatGitStatus = await api.listChatsGitStatus();
+      this.chatGitStatusLastFetchedAt = Date.now();
+    } catch {
+      // ignore background error
+    } finally {
+      this.chatGitStatusLoading = false;
+    }
   }
 
   async refreshAgentUpdates(refresh = false) {
@@ -4080,6 +4129,23 @@ class AppStore {
       if (seq === this.linearIssuesFetchSeq) {
         this.linearIssuesLoading = false;
       }
+    }
+  }
+
+  cacheLinearIssue(issue: LinearIssue) {
+    const code = (issue.identifier || issue.id || '').toLowerCase();
+    if (!code) return;
+    const idx = this.linearIssues.findIndex(
+      (existing) => (existing.identifier || existing.id || '').toLowerCase() === code
+    );
+    if (idx >= 0) {
+      this.linearIssues = [
+        ...this.linearIssues.slice(0, idx),
+        issue,
+        ...this.linearIssues.slice(idx + 1)
+      ];
+    } else {
+      this.linearIssues = [issue, ...this.linearIssues];
     }
   }
 

@@ -1,14 +1,24 @@
 <script lang="ts">
-  import { Archive, ArchiveRestore, Columns2, Pencil, Pin, Trash2 } from 'lucide-svelte';
+  import {
+    Archive,
+    ArchiveRestore,
+    Columns2,
+    GitMerge,
+    GitPullRequest,
+    Pencil,
+    Pin,
+    Trash2
+  } from 'lucide-svelte';
   import ChatStatusIcon from '../ChatStatusIcon.svelte';
   import { IconButton } from '../ui';
   import type { ChatSessionStatus } from '../../chatStatus';
-  import type { Chat } from '../../types';
+  import type { Chat, ChatGitStatus } from '../../types';
 
   interface Props {
     chat: Chat;
     archived: boolean;
     status: ChatSessionStatus;
+    gitStatus?: ChatGitStatus | null;
     active: boolean;
     unread: boolean;
     attention: number;
@@ -41,6 +51,7 @@
     chat,
     archived,
     status,
+    gitStatus = null,
     active,
     unread,
     attention,
@@ -71,6 +82,28 @@
   const attentionText = $derived(
     `${attention} clank ${attention === 1 ? 'member needs' : 'members need'} attention`
   );
+  const gitStatusTitle = $derived.by(() => {
+    if (!gitStatus) return '';
+    if (gitStatus.kind === 'pr_open') {
+      const prefix = gitStatus.pr_draft ? 'Draft PR' : 'Open PR';
+      const num = gitStatus.pr_number ? ` #${gitStatus.pr_number}` : '';
+      const titlePart = gitStatus.pr_title ? `: ${gitStatus.pr_title}` : '';
+      return `${prefix}${num}${titlePart}`;
+    }
+    if (gitStatus.pr_number) {
+      const titlePart = gitStatus.pr_title ? `: ${gitStatus.pr_title}` : '';
+      return `Merged PR #${gitStatus.pr_number}${titlePart}`;
+    }
+    return gitStatus.detail || 'Merged to main';
+  });
+  const gitStatusSrLabel = $derived.by(() => {
+    if (!gitStatus) return '';
+    if (gitStatus.kind === 'pr_open') {
+      const prefix = gitStatus.pr_draft ? 'draft pull request' : 'open pull request';
+      return gitStatus.pr_number ? `${prefix} #${gitStatus.pr_number}` : prefix;
+    }
+    return gitStatus.pr_number ? `merged pull request #${gitStatus.pr_number}` : 'merged to main';
+  });
 
   function focusAndSelect(node: HTMLInputElement) {
     requestAnimationFrame(() => {
@@ -133,6 +166,20 @@
         <ChatStatusIcon {status} seed={chat.id} size={15} />
       {/if}
       <span class="chat-title" class:unread={showUnread} title={chat.title}>{chat.title}</span>
+      {#if !archived && gitStatus}
+        <span
+          class="git-status-badge {gitStatus.kind}"
+          title={gitStatusTitle}
+          data-git-status={gitStatus.kind}
+        >
+          {#if gitStatus.kind === 'pr_open'}
+            <GitPullRequest size={12} aria-hidden="true" />
+          {:else}
+            <GitMerge size={12} aria-hidden="true" />
+          {/if}
+          <span class="sr-only">, {gitStatusSrLabel}</span>
+        </span>
+      {/if}
       {#if beside}
         <span class="beside-badge" title="Open in split view">
           <Columns2 size={11} aria-hidden="true" />
@@ -296,6 +343,24 @@
     font-size: 11px;
     color: var(--text-muted);
     font-variant-numeric: tabular-nums;
+  }
+
+  .git-status-badge {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 16px;
+    height: 16px;
+    border-radius: 4px;
+  }
+
+  .git-status-badge.merged {
+    color: var(--merged);
+  }
+
+  .git-status-badge.pr_open {
+    color: var(--success);
   }
 
   .beside-badge {

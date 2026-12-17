@@ -736,6 +736,7 @@
                 {archived}
                 {active}
                 status={getChatStatus(chat.id)}
+                gitStatus={store.chatGitStatus[chat.id] ?? null}
                 unread={!active && store.isChatUnread(chat.id)}
                 attention={swarmStore.attentionCountForChat(chat.id)}
                 beside={store.splitChatId === chat.id}

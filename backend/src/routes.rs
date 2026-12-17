@@ -174,6 +174,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/approvals/{id}/respond", post(respond_approval))
         // Chats, Messages, Diff & Handoff
         .route("/api/chats", get(list_chats).post(create_chat))
+        .route("/api/chats/git-status", get(get_chats_git_status))
         .route(
             "/api/chats/{id}",
             get(get_chat).patch(update_chat).delete(delete_chat),
@@ -702,6 +703,23 @@ async fn list_chats(State(state): State<AppState>) -> Response {
         Ok(chats) => Json(chats).into_response(),
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
+}
+
+async fn get_chats_git_status(State(state): State<AppState>) -> Response {
+    let chats = match state.db.list_chats() {
+        Ok(c) => c,
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let projects = match state.db.list_projects() {
+        Ok(p) => p,
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let push_tool_calls = state
+        .db
+        .list_chat_git_push_tool_calls()
+        .unwrap_or_default();
+    let statuses = git_diff::compute_chats_git_status(&chats, &projects, &push_tool_calls).await;
+    Json(statuses).into_response()
 }
 
 async fn create_chat(

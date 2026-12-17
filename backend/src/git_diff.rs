@@ -1,10 +1,16 @@
-use crate::models::{GitDiffFile, GitDiffResponse, ProjectGitBranch, ProjectGitBranchesResponse};
+use crate::models::{
+    Chat, ChatGitStatus, ChatGitStatusKind, GitDiffFile, GitDiffResponse, Project,
+    ProjectGitBranch, ProjectGitBranchesResponse, ToolCallRecord,
+};
 use ring::digest::{Context, SHA256};
+use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 use tokio::process::Command;
+use tokio::sync::Mutex;
 use uuid::Uuid;
 
 const MAX_DIFF_BYTES: usize = 200_000;
@@ -1310,6 +1316,691 @@ pub async fn capture_scoped_git_diff(workspace_dir: &Path, requested_scope_raw: 
     }
 }
 
+// ============================================================================
+// Chat Git Merge / Open PR Status
+// ============================================================================
+
+const GH_PR_CACHE_TTL: Duration = Duration::from_secs(45);
+const GH_CMD_TIMEOUT_SECS: u64 = 6;
+
+#[derive(Debug, Clone, Deserialize)]
+struct GhPrEntry {
+    #[serde(rename = "headRefName")]
+    head_ref_name: String,
+    state: String,
+    number: u64,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    url: String,
+    #[serde(rename = "isDraft", default)]
+    is_draft: bool,
+}
+
+struct CachedRepoPrs {
+    fetched_at: Instant,
+    prs: HashMap<String, GhPrEntry>,
+}
+
+fn gh_pr_cache() -> &'static Mutex<HashMap<PathBuf, CachedRepoPrs>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedRepoPrs>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn parse_gh_pr_list(raw: &str) -> HashMap<String, GhPrEntry> {
+    let entries: Vec<GhPrEntry> = match serde_json::from_str(raw) {
+        Ok(v) => v,
+        Err(_) => return HashMap::new(),
+    };
+    let mut by_branch: HashMap<String, GhPrEntry> = HashMap::new();
+    for mut entry in entries {
+        let state = entry.state.trim().to_ascii_uppercase();
+        if state != "OPEN" && state != "MERGED" {
+            continue;
+        }
+        let branch = entry.head_ref_name.trim().to_string();
+        if branch.is_empty() {
+            continue;
+        }
+        entry.state = state;
+        entry.head_ref_name = branch.clone();
+
+        let replace = match by_branch.get(&branch) {
+            None => true,
+            Some(existing) => {
+                // Prefer OPEN over MERGED; otherwise prefer higher PR number.
+                match (existing.state.as_str(), entry.state.as_str()) {
+                    ("OPEN", "MERGED") => false,
+                    ("MERGED", "OPEN") => true,
+                    _ => entry.number > existing.number,
+                }
+            }
+        };
+        if replace {
+            by_branch.insert(branch, entry);
+        }
+    }
+    by_branch
+}
+
+async fn fetch_repo_prs(repo_root: &Path) -> HashMap<String, GhPrEntry> {
+    let cache_key = std::fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+    {
+        let guard = gh_pr_cache().lock().await;
+        if let Some(cached) = guard.get(&cache_key) {
+            if cached.fetched_at.elapsed() < GH_PR_CACHE_TTL {
+                return cached.prs.clone();
+            }
+        }
+    }
+
+    let mut cmd = Command::new("gh");
+    cmd.args([
+        "pr",
+        "list",
+        "--state",
+        "all",
+        "--limit",
+        "100",
+        "--json",
+        "headRefName,state,number,title,url,isDraft",
+    ])
+    .current_dir(repo_root)
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .kill_on_drop(true);
+
+    let prs = match tokio::time::timeout(Duration::from_secs(GH_CMD_TIMEOUT_SECS), cmd.output()).await
+    {
+        Ok(Ok(out)) if out.status.success() => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            parse_gh_pr_list(&stdout)
+        }
+        _ => HashMap::new(),
+    };
+
+    let mut guard = gh_pr_cache().lock().await;
+    guard.insert(
+        cache_key,
+        CachedRepoPrs {
+            fetched_at: Instant::now(),
+            prs: prs.clone(),
+        },
+    );
+    prs
+}
+
+async fn resolve_git_common_root(dir: &Path) -> Option<PathBuf> {
+    if !dir.is_dir() {
+        return None;
+    }
+    if let Ok(common_dir) = run_git(dir, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).await {
+        let trimmed = common_dir.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.file_name().and_then(|n| n.to_str()) == Some(".git") {
+                if let Some(parent) = p.parent() {
+                    if parent.is_dir() {
+                        return Some(std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf()));
+                    }
+                }
+            }
+        }
+    }
+    let top = run_git(dir, &["rev-parse", "--show-toplevel"]).await.ok()?;
+    let trimmed = top.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(trimmed);
+    Some(std::fs::canonicalize(&p).unwrap_or(p))
+}
+
+async fn detect_repo_base_ref(repo_root: &Path) -> Option<(String, String)> {
+    if let Ok(sym) = run_git(
+        repo_root,
+        &["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"],
+    )
+    .await
+    {
+        let trimmed = sym.trim();
+        if !trimmed.is_empty() {
+            let verify = format!("{trimmed}^{{commit}}");
+            if run_git(repo_root, &["rev-parse", "--verify", "--quiet", &verify])
+                .await
+                .is_ok()
+            {
+                let base_name = trimmed
+                    .strip_prefix("origin/")
+                    .unwrap_or(trimmed)
+                    .to_string();
+                return Some((trimmed.to_string(), base_name));
+            }
+        }
+    }
+
+    const CANDIDATES: [(&str, &str); 4] = [
+        ("origin/main", "main"),
+        ("origin/master", "master"),
+        ("main", "main"),
+        ("master", "master"),
+    ];
+    for (cand, base_name) in CANDIDATES {
+        let verify = format!("{cand}^{{commit}}");
+        if run_git(repo_root, &["rev-parse", "--verify", "--quiet", &verify])
+            .await
+            .is_ok()
+        {
+            return Some((cand.to_string(), base_name.to_string()));
+        }
+    }
+    None
+}
+
+async fn is_branch_merged_into_base(repo_root: &Path, branch: &str, base_ref: &str) -> bool {
+    let verify_spec = format!("refs/heads/{branch}^{{commit}}");
+    let branch_sha = match run_git(repo_root, &["rev-parse", "--verify", "--quiet", &verify_spec]).await {
+        Ok(s) => s.trim().to_string(),
+        Err(_) => return false,
+    };
+    if branch_sha.is_empty() {
+        return false;
+    }
+
+    // 1. Check `git cherry <base_ref> <branch>`: if all commits on the branch already have
+    // equivalent patches in base_ref (at least one `-` line and zero `+` lines), it was
+    // cherry-picked / rebased / merged into base_ref.
+    if let Ok(cherry) = run_git(repo_root, &["cherry", base_ref, branch]).await {
+        let mut has_minus = false;
+        let mut has_plus = false;
+        for line in cherry.lines() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("- ") {
+                has_minus = true;
+            } else if trimmed.starts_with("+ ") {
+                has_plus = true;
+            }
+        }
+        if has_minus && !has_plus {
+            return true;
+        }
+    }
+
+    // 2. If branch is an ancestor of base_ref, confirm it was actually merged via a merge commit
+    // (i.e. branch_sha appears as a 2nd+ parent of a merge commit in base_ref) so we never
+    // falsely flag a freshly created worktree/branch that has 0 commits.
+    if run_git(repo_root, &["merge-base", "--is-ancestor", &branch_sha, base_ref])
+        .await
+        .is_ok()
+    {
+        if let Ok(merges) = run_git(
+            repo_root,
+            &["rev-list", "--merges", "--parents", "-n", "200", base_ref],
+        )
+        .await
+        {
+            for line in merges.lines() {
+                let mut parts = line.split_whitespace();
+                // Skip commit sha and first parent; check merged parent(s).
+                let _commit = parts.next();
+                let _first_parent = parts.next();
+                if parts.any(|parent| parent == branch_sha) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    false
+}
+
+fn split_shell_subcommands(cmd: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let bytes = cmd.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && !in_single && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if b == b'\'' && !in_double {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if b == b'"' && !in_single {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double {
+            if (b == b'&' && i + 1 < bytes.len() && bytes[i + 1] == b'&')
+                || (b == b'|' && i + 1 < bytes.len() && bytes[i + 1] == b'|')
+            {
+                parts.push(&cmd[start..i]);
+                i += 2;
+                start = i;
+                continue;
+            }
+            if b == b';' || b == b'\n' {
+                parts.push(&cmd[start..i]);
+                i += 1;
+                start = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if start < cmd.len() {
+        parts.push(&cmd[start..]);
+    }
+    parts
+}
+
+fn is_base_branch_name(name: &str, base_branch: &str) -> bool {
+    let clean = name.trim().trim_matches(|c| c == '\'' || c == '"');
+    clean == base_branch || clean == "main" || clean == "master"
+}
+
+fn parse_git_subcommand<'a>(tokens: &'a [&'a str]) -> Option<(&'a str, &'a [&'a str])> {
+    let git_pos = tokens
+        .iter()
+        .position(|t| *t == "git" || t.ends_with("/git"))?;
+    let mut i = git_pos + 1;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        if tok.starts_with('-') {
+            // Flags before the git subcommand that take a separate argument.
+            if matches!(tok, "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace") {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        return Some((tok, &tokens[i + 1..]));
+    }
+    None
+}
+
+fn command_pushes_to_base(cmd: &str, base_branch: &str, chat_is_on_base: bool) -> bool {
+    let mut switched_to_base = false;
+    for sub in split_shell_subcommands(cmd) {
+        let tokens: Vec<&str> = sub.split_whitespace().collect();
+        let Some((subcmd, rest)) = parse_git_subcommand(&tokens) else {
+            continue;
+        };
+        if subcmd == "checkout" || subcmd == "switch" {
+            let mut target: Option<&str> = None;
+            let mut skip_next = false;
+            for tok in rest {
+                if skip_next {
+                    skip_next = false;
+                    continue;
+                }
+                if *tok == "-b" || *tok == "-B" || *tok == "-c" || *tok == "-C" {
+                    skip_next = true;
+                    continue;
+                }
+                if tok.starts_with('-') {
+                    continue;
+                }
+                target = Some(tok);
+                break;
+            }
+            if let Some(branch) = target {
+                switched_to_base = is_base_branch_name(branch, base_branch);
+            }
+            continue;
+        }
+        if subcmd != "push" {
+            continue;
+        }
+
+        let mut positional: Vec<&str> = Vec::new();
+        let mut is_dry_run_or_delete = false;
+        let mut skip_next = false;
+        for tok in rest {
+            if skip_next {
+                skip_next = false;
+                continue;
+            }
+            if matches!(*tok, "-n" | "--dry-run" | "-d" | "--delete" | "--tags") {
+                is_dry_run_or_delete = true;
+                break;
+            }
+            if matches!(
+                *tok,
+                "--repo" | "-o" | "--push-option" | "--receive-pack" | "--exec"
+            ) {
+                skip_next = true;
+                continue;
+            }
+            if tok.starts_with('-') {
+                continue;
+            }
+            positional.push(tok);
+        }
+        if is_dry_run_or_delete {
+            continue;
+        }
+
+        if positional.len() <= 1 {
+            // `git push` or `git push origin`
+            if switched_to_base || chat_is_on_base {
+                return true;
+            }
+        } else {
+            // `git push origin <refspec>...`
+            for refspec in &positional[1..] {
+                let clean = refspec.trim_matches(|c| c == '\'' || c == '"');
+                if clean.starts_with(':') {
+                    // Remote branch deletion
+                    continue;
+                }
+                let clean = clean.strip_prefix('+').unwrap_or(clean);
+                let dest = match clean.rsplit_once(':') {
+                    Some((_, dst)) => dst,
+                    None => clean,
+                };
+                let dest = dest.strip_prefix("refs/heads/").unwrap_or(dest);
+                if is_base_branch_name(dest, base_branch) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn tool_call_output_failed(output: &Option<serde_json::Value>) -> bool {
+    let Some(val) = output else {
+        return false;
+    };
+    let text = match val {
+        serde_json::Value::String(s) => s.to_lowercase(),
+        other => other.to_string().to_lowercase(),
+    };
+    text.contains("error: failed to push")
+        || text.contains("[rejected]")
+        || text.contains("fatal:")
+        || text.contains("everything up-to-date") && false
+}
+
+fn extract_tool_call_command(tc: &ToolCallRecord) -> Option<String> {
+    if let Some(input) = &tc.input {
+        if let Some(s) = input.as_str() {
+            return Some(s.to_string());
+        }
+        if let Some(obj) = input.as_object() {
+            for key in ["command", "CommandLine", "cmd", "script"] {
+                if let Some(s) = obj.get(key).and_then(|v| v.as_str()) {
+                    return Some(s.to_string());
+                }
+            }
+        }
+    }
+    if tc.title.contains("git") && tc.title.contains("push") {
+        return Some(tc.title.clone());
+    }
+    None
+}
+
+pub(crate) fn tool_calls_pushed_to_base(
+    tool_calls: &[ToolCallRecord],
+    base_branch: &str,
+    chat_is_on_base: bool,
+) -> bool {
+    for tc in tool_calls {
+        let status = tc.status.trim().to_ascii_lowercase();
+        if matches!(
+            status.as_str(),
+            "failed" | "error" | "cancelled" | "canceled" | "rejected" | "pending" | "in_progress" | "running"
+        ) {
+            continue;
+        }
+        if tool_call_output_failed(&tc.output) {
+            continue;
+        }
+        if let Some(cmd) = extract_tool_call_command(tc) {
+            if command_pushes_to_base(&cmd, base_branch, chat_is_on_base) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+struct RepoGitContext {
+    base_ref: String,
+    base_branch: String,
+    current_branch: Option<String>,
+    prs: HashMap<String, GhPrEntry>,
+}
+
+pub async fn compute_chats_git_status(
+    chats: &[Chat],
+    projects: &[Project],
+    push_tool_calls: &HashMap<String, Vec<ToolCallRecord>>,
+) -> HashMap<String, ChatGitStatus> {
+    let project_paths: HashMap<&str, PathBuf> = projects
+        .iter()
+        .filter(|p| !p.path.trim().is_empty())
+        .map(|p| (p.id.as_str(), PathBuf::from(p.path.trim())))
+        .collect();
+
+    let mut dir_to_root: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
+    let mut repo_contexts: HashMap<PathBuf, Option<RepoGitContext>> = HashMap::new();
+    let mut branch_merge_cache: HashMap<(PathBuf, String), bool> = HashMap::new();
+    let mut results: HashMap<String, ChatGitStatus> = HashMap::new();
+
+    for chat in chats {
+        if chat.archived {
+            continue;
+        }
+
+        let worktree_dir = chat
+            .worktree_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir());
+
+        let project_dir = chat
+            .project_id
+            .as_deref()
+            .and_then(|pid| project_paths.get(pid))
+            .filter(|p| p.is_dir())
+            .cloned();
+
+        let probe_dir = worktree_dir.clone().or(project_dir);
+
+        let repo_root = match probe_dir {
+            Some(ref dir) => {
+                if let Some(cached) = dir_to_root.get(dir) {
+                    cached.clone()
+                } else {
+                    let resolved = resolve_git_common_root(dir).await;
+                    dir_to_root.insert(dir.clone(), resolved.clone());
+                    resolved
+                }
+            }
+            None => None,
+        };
+
+        let Some(repo_root) = repo_root else {
+            // Even if the repo path is gone, still honour an explicit push-to-main tool call.
+            if let Some(calls) = push_tool_calls.get(&chat.id) {
+                let is_base = chat
+                    .branch
+                    .as_deref()
+                    .map(|b| is_base_branch_name(b, "main"))
+                    .unwrap_or(true);
+                if tool_calls_pushed_to_base(calls, "main", is_base) {
+                    results.insert(
+                        chat.id.clone(),
+                        ChatGitStatus {
+                            kind: ChatGitStatusKind::Merged,
+                            branch: chat.branch.clone(),
+                            pr_number: None,
+                            pr_title: None,
+                            pr_url: None,
+                            pr_draft: false,
+                            detail: Some("Pushed to main".to_string()),
+                        },
+                    );
+                }
+            }
+            continue;
+        };
+
+        if !repo_contexts.contains_key(&repo_root) {
+            let ctx = if let Some((base_ref, base_branch)) = detect_repo_base_ref(&repo_root).await {
+                let (current_branch, prs) =
+                    tokio::join!(current_git_branch(&repo_root), fetch_repo_prs(&repo_root));
+                Some(RepoGitContext {
+                    base_ref,
+                    base_branch,
+                    current_branch,
+                    prs,
+                })
+            } else {
+                None
+            };
+            repo_contexts.insert(repo_root.clone(), ctx);
+        }
+
+        let Some(Some(ctx)) = repo_contexts.get(&repo_root) else {
+            continue;
+        };
+
+        let effective_branch = if let Some(ref wt) = worktree_dir {
+            current_git_branch(wt)
+                .await
+                .or_else(|| chat.branch.clone().filter(|b| !b.trim().is_empty()))
+        } else {
+            chat.branch
+                .clone()
+                .filter(|b| !b.trim().is_empty())
+                .or_else(|| ctx.current_branch.clone())
+        };
+
+        let is_base = effective_branch
+            .as_deref()
+            .map(|b| is_base_branch_name(b, &ctx.base_branch))
+            .unwrap_or(true);
+
+        // 1. Check GitHub PR state for feature branches (OPEN takes priority, then MERGED).
+        if !is_base {
+            if let Some(ref branch) = effective_branch {
+                if let Some(pr) = ctx.prs.get(branch) {
+                    if pr.state == "OPEN" {
+                        let label = if pr.is_draft { "Draft PR" } else { "Open PR" };
+                        results.insert(
+                            chat.id.clone(),
+                            ChatGitStatus {
+                                kind: ChatGitStatusKind::PrOpen,
+                                branch: Some(branch.clone()),
+                                pr_number: Some(pr.number),
+                                pr_title: if pr.title.is_empty() {
+                                    None
+                                } else {
+                                    Some(pr.title.clone())
+                                },
+                                pr_url: if pr.url.is_empty() {
+                                    None
+                                } else {
+                                    Some(pr.url.clone())
+                                },
+                                pr_draft: pr.is_draft,
+                                detail: Some(format!("{label} #{}", pr.number)),
+                            },
+                        );
+                        continue;
+                    }
+                    if pr.state == "MERGED" {
+                        results.insert(
+                            chat.id.clone(),
+                            ChatGitStatus {
+                                kind: ChatGitStatusKind::Merged,
+                                branch: Some(branch.clone()),
+                                pr_number: Some(pr.number),
+                                pr_title: if pr.title.is_empty() {
+                                    None
+                                } else {
+                                    Some(pr.title.clone())
+                                },
+                                pr_url: if pr.url.is_empty() {
+                                    None
+                                } else {
+                                    Some(pr.url.clone())
+                                },
+                                pr_draft: false,
+                                detail: Some(format!("Merged via PR #{}", pr.number)),
+                            },
+                        );
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // 2. Check if this chat ran a successful `git push` to the base branch (e.g. via `/main` skill).
+        if let Some(calls) = push_tool_calls.get(&chat.id) {
+            if tool_calls_pushed_to_base(calls, &ctx.base_branch, is_base) {
+                results.insert(
+                    chat.id.clone(),
+                    ChatGitStatus {
+                        kind: ChatGitStatusKind::Merged,
+                        branch: effective_branch,
+                        pr_number: None,
+                        pr_title: None,
+                        pr_url: None,
+                        pr_draft: false,
+                        detail: Some(format!("Pushed to {}", ctx.base_ref)),
+                    },
+                );
+                continue;
+            }
+        }
+
+        // 3. For feature branches, check if the branch was merged/cherry-picked into base_ref in git.
+        if !is_base {
+            if let Some(ref branch) = effective_branch {
+                let cache_key = (repo_root.clone(), branch.clone());
+                let merged = if let Some(&cached) = branch_merge_cache.get(&cache_key) {
+                    cached
+                } else {
+                    let m = is_branch_merged_into_base(&repo_root, branch, &ctx.base_ref).await;
+                    branch_merge_cache.insert(cache_key, m);
+                    m
+                };
+                if merged {
+                    results.insert(
+                        chat.id.clone(),
+                        ChatGitStatus {
+                            kind: ChatGitStatusKind::Merged,
+                            branch: Some(branch.clone()),
+                            pr_number: None,
+                            pr_title: None,
+                            pr_url: None,
+                            pr_draft: false,
+                            detail: Some(format!("Merged into {}", ctx.base_ref)),
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    results
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1717,6 +2408,163 @@ mod tests {
         assert!(!f_small.truncated, "01_small.txt should not be truncated");
         assert!(f_huge.truncated, "02_huge.txt should be marked truncated");
         assert!(f_after.truncated, "03_after.txt should be marked truncated");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_parse_gh_pr_list_precedence_and_filtering() {
+        let raw = r#"[
+            {"headRefName":"feat/a","state":"CLOSED","number":10,"title":"Closed PR","url":"https://github.com/o/r/pull/10","isDraft":false},
+            {"headRefName":"feat/b","state":"MERGED","number":11,"title":"Merged old","url":"https://github.com/o/r/pull/11","isDraft":false},
+            {"headRefName":"feat/b","state":"OPEN","number":12,"title":"Reopened PR","url":"https://github.com/o/r/pull/12","isDraft":true},
+            {"headRefName":"feat/c","state":"MERGED","number":5,"title":"Merged 5","url":"https://github.com/o/r/pull/5","isDraft":false},
+            {"headRefName":"feat/c","state":"MERGED","number":9,"title":"Merged 9","url":"https://github.com/o/r/pull/9","isDraft":false}
+        ]"#;
+        let map = parse_gh_pr_list(raw);
+        assert!(!map.contains_key("feat/a"), "CLOSED PRs should be ignored");
+        let b = map.get("feat/b").unwrap();
+        assert_eq!(b.state, "OPEN");
+        assert_eq!(b.number, 12);
+        assert!(b.is_draft);
+        let c = map.get("feat/c").unwrap();
+        assert_eq!(c.state, "MERGED");
+        assert_eq!(c.number, 9);
+    }
+
+    #[test]
+    fn test_tool_calls_pushed_to_base() {
+        let make_tc = |cmd: &str, status: &str, out: Option<&str>| ToolCallRecord {
+            id: "tc-1".into(),
+            title: "Bash".into(),
+            kind: "execute".into(),
+            status: status.into(),
+            input: Some(serde_json::json!({ "command": cmd })),
+            output: out.map(|s| serde_json::Value::String(s.into())),
+            diff: None,
+        };
+
+        assert!(tool_calls_pushed_to_base(
+            &[make_tc("git push origin main", "completed", None)],
+            "main",
+            false
+        ));
+        assert!(tool_calls_pushed_to_base(
+            &[make_tc("git push origin HEAD:main", "completed", None)],
+            "main",
+            false
+        ));
+        assert!(tool_calls_pushed_to_base(
+            &[make_tc("git checkout main && git merge wt/foo && git push", "completed", None)],
+            "main",
+            false
+        ));
+        assert!(tool_calls_pushed_to_base(
+            &[make_tc("git -C /repo push origin main", "completed", None)],
+            "main",
+            false
+        ));
+        assert!(tool_calls_pushed_to_base(
+            &[make_tc("git push", "completed", None)],
+            "main",
+            true
+        ));
+        // Feature branch push must NOT count as pushed to main.
+        assert!(!tool_calls_pushed_to_base(
+            &[make_tc("git push", "completed", None)],
+            "main",
+            false
+        ));
+        assert!(!tool_calls_pushed_to_base(
+            &[make_tc("git push -u origin wt/my-feature", "completed", None)],
+            "main",
+            false
+        ));
+        assert!(!tool_calls_pushed_to_base(
+            &[make_tc("git push --dry-run origin main", "completed", None)],
+            "main",
+            true
+        ));
+        assert!(!tool_calls_pushed_to_base(
+            &[make_tc("git push origin :main", "completed", None)],
+            "main",
+            true
+        ));
+        assert!(!tool_calls_pushed_to_base(
+            &[make_tc("git push origin main", "failed", None)],
+            "main",
+            true
+        ));
+        assert!(!tool_calls_pushed_to_base(
+            &[make_tc("git push origin main", "completed", Some("! [rejected] main -> main"))],
+            "main",
+            true
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_is_branch_merged_into_base() {
+        let dir = std::env::temp_dir().join(format!("clankers-git-merged-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        run_git(&dir, &["init", "-b", "main"]).await.unwrap();
+        run_git(&dir, &["config", "user.email", "test@clankers.local"]).await.unwrap();
+        run_git(&dir, &["config", "user.name", "Clankers Test"]).await.unwrap();
+
+        fs::write(dir.join("base.txt"), "v1\n").unwrap();
+        run_git(&dir, &["add", "."]).await.unwrap();
+        run_git(&dir, &["commit", "-m", "initial"]).await.unwrap();
+
+        // 1. Fresh branch with 0 commits: must NOT be treated as merged, even after main advances.
+        run_git(&dir, &["branch", "wt/fresh"]).await.unwrap();
+        fs::write(dir.join("base.txt"), "v2\n").unwrap();
+        run_git(&dir, &["add", "."]).await.unwrap();
+        run_git(&dir, &["commit", "-m", "advance main"]).await.unwrap();
+        assert!(
+            !is_branch_merged_into_base(&dir, "wt/fresh", "main").await,
+            "fresh branch with 0 commits should not be marked merged"
+        );
+
+        // 2. Branch with unmerged work: must NOT be treated as merged.
+        run_git(&dir, &["checkout", "-b", "wt/wip"]).await.unwrap();
+        fs::write(dir.join("wip.txt"), "wip\n").unwrap();
+        run_git(&dir, &["add", "."]).await.unwrap();
+        run_git(&dir, &["commit", "-m", "wip commit"]).await.unwrap();
+        assert!(
+            !is_branch_merged_into_base(&dir, "wt/wip", "main").await,
+            "branch with unmerged commit should not be marked merged"
+        );
+
+        // 3. Branch merged via merge commit: MUST be marked merged.
+        run_git(&dir, &["checkout", "main"]).await.unwrap();
+        run_git(&dir, &["checkout", "-b", "wt/merged-branch"]).await.unwrap();
+        fs::write(dir.join("merged.txt"), "hello\n").unwrap();
+        run_git(&dir, &["add", "."]).await.unwrap();
+        run_git(&dir, &["commit", "-m", "feature commit"]).await.unwrap();
+        run_git(&dir, &["checkout", "main"]).await.unwrap();
+        run_git(&dir, &["merge", "--no-ff", "-m", "Merge wt/merged-branch", "wt/merged-branch"])
+            .await
+            .unwrap();
+        assert!(
+            is_branch_merged_into_base(&dir, "wt/merged-branch", "main").await,
+            "branch merged via merge commit should be marked merged"
+        );
+
+        // 4. Branch cherry-picked onto an advanced main: MUST be marked merged.
+        run_git(&dir, &["checkout", "-b", "wt/cherry"]).await.unwrap();
+        fs::write(dir.join("cherry.txt"), "cherry\n").unwrap();
+        run_git(&dir, &["add", "."]).await.unwrap();
+        run_git(&dir, &["commit", "-m", "cherry commit"]).await.unwrap();
+        let cherry_sha = run_git(&dir, &["rev-parse", "HEAD"]).await.unwrap();
+        run_git(&dir, &["checkout", "main"]).await.unwrap();
+        fs::write(dir.join("other.txt"), "other\n").unwrap();
+        run_git(&dir, &["add", "."]).await.unwrap();
+        run_git(&dir, &["commit", "-m", "advance main before cherry-pick"]).await.unwrap();
+        run_git(&dir, &["cherry-pick", cherry_sha.trim()]).await.unwrap();
+        assert!(
+            is_branch_merged_into_base(&dir, "wt/cherry", "main").await,
+            "branch cherry-picked onto main should be marked merged"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
