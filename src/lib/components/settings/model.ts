@@ -168,6 +168,14 @@ export const BASE_ENTRIES: SettingEntry[] = [
     keywords: 'mcp discover import claude desktop plugin antigravity local config scan'
   },
   {
+    id: 'mcp-trust',
+    section: 'mcp',
+    label: 'Trusted workspaces',
+    description:
+      'Workspaces whose own MCP servers (.mcp.json, .agents/plugins) agents may run. Forget one to be asked again next time you open it.',
+    keywords: 'mcp trust trusted workspace project repo mcp.json agents plugins security forget'
+  },
+  {
     id: 'provider-antigravity',
     section: 'providers',
     label: 'Antigravity',

@@ -11,7 +11,7 @@ use crate::swarm::types::BackendKind;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -529,7 +529,7 @@ pub async fn run_acp_turn_with_command(
     let mcp_caps = AcpMcpCapabilities::from_initialize_response(&init_resp);
     let mcp_servers = mcp
         .as_ref()
-        .map(|reg| reg.to_acp_mcp_servers(&mcp_caps))
+        .map(|reg| reg.acp_mcp_servers_for(&mcp_caps, &agent_id, Path::new(&cwd_str)))
         .unwrap_or_default();
 
     let caps = init_resp.pointer("/result/agentCapabilities");

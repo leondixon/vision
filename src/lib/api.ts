@@ -46,7 +46,8 @@ import type {
   ToolCallRecord,
   UpdateAgentsResponse,
   UpdateDocCommentInput,
-  UpsertAgentRequest
+  UpsertAgentRequest,
+  WorkspaceTrust
 } from './types';
 
 let baseUrl = 'http://127.0.0.1:47821';
@@ -462,6 +463,19 @@ export const api = {
       body: JSON.stringify(payload)
     }),
   discoverMcpServers: () => req<DiscoveredMcpServer[]>('/api/mcp/discover'),
+  checkWorkspaceTrust: (target: { chatId: string | null; projectId: string | null }) => {
+    const params = new URLSearchParams();
+    if (target.chatId) params.set('chat_id', target.chatId);
+    if (target.projectId) params.set('project_id', target.projectId);
+    return req<WorkspaceTrust>(`/api/workspace-trust/check?${params}`);
+  },
+  listWorkspaceTrust: () => req<WorkspaceTrust[]>('/api/workspace-trust'),
+  /** `trusted: null` forgets the decision so the user is asked again. */
+  setWorkspaceTrust: (root: string, trusted: boolean | null) =>
+    req<WorkspaceTrust[]>('/api/workspace-trust', {
+      method: 'PUT',
+      body: JSON.stringify({ root, trusted })
+    }),
 
   // Permissions (ACP request_permission)
   listPermissions: () => req<PermissionRequestEvent[]>('/api/permissions'),

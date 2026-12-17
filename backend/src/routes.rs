@@ -159,6 +159,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/mcp/import", post(import_mcp_servers))
         .route("/api/mcp/discover", get(discover_mcp_servers))
         .route(
+            "/api/workspace-trust",
+            get(list_workspace_trust).put(set_workspace_trust),
+        )
+        .route("/api/workspace-trust/check", get(check_workspace_trust))
+        .route(
             "/api/mcp/{id}",
             patch(update_mcp_server).delete(delete_mcp_server),
         )
@@ -329,7 +334,15 @@ fn resolve_chat_workspace(state: &AppState, chat: &Chat, settings: &AppSettings)
             return wt_path.to_path_buf();
         }
     }
-    if let Some(pid) = chat.project_id.as_deref() {
+    resolve_project_workspace(state, chat.project_id.as_deref(), settings)
+}
+
+fn resolve_project_workspace(
+    state: &AppState,
+    project_id: Option<&str>,
+    settings: &AppSettings,
+) -> PathBuf {
+    if let Some(pid) = project_id {
         if let Ok(Some(proj)) = state.db.get_project(pid) {
             let p = proj.path.trim();
             if !p.is_empty() && std::path::Path::new(p).is_dir() {
@@ -544,6 +557,62 @@ async fn delete_mcp_server(State(state): State<AppState>, Path(id): Path<String>
         Ok(true) => Json(json!({ "deleted": true })).into_response(),
         Ok(false) => err_resp(StatusCode::NOT_FOUND, "MCP server not found".into()),
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn list_workspace_trust(State(state): State<AppState>) -> Response {
+    Json(state.mcp.list_workspace_trust()).into_response()
+}
+
+#[derive(Deserialize)]
+struct SetWorkspaceTrustReq {
+    root: String,
+    /// `null` forgets the decision so the user is prompted again.
+    trusted: Option<bool>,
+}
+
+async fn set_workspace_trust(
+    State(state): State<AppState>,
+    Json(req): Json<SetWorkspaceTrustReq>,
+) -> Response {
+    match state.mcp.set_workspace_trust(&req.root, req.trusted) {
+        Ok(()) => Json(state.mcp.list_workspace_trust()).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+#[derive(Deserialize)]
+struct WorkspaceTrustQuery {
+    chat_id: Option<String>,
+    project_id: Option<String>,
+}
+
+/// Resolves the folder a chat (or a new chat in `project_id`) runs in, the same way turns do.
+async fn check_workspace_trust(
+    State(state): State<AppState>,
+    Query(q): Query<WorkspaceTrustQuery>,
+) -> Response {
+    let settings = state.db.get_settings().unwrap_or_default();
+    let chat = match q.chat_id.as_deref().filter(|id| !id.is_empty()) {
+        Some(id) => match state.db.get_chat(id) {
+            Ok(Some(chat)) => Some(chat),
+            Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Chat not found".into()),
+            Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        },
+        None => None,
+    };
+    let workspace = match chat {
+        Some(chat) => resolve_chat_workspace(&state, &chat, &settings),
+        None => resolve_project_workspace(
+            &state,
+            q.project_id.as_deref().filter(|id| !id.is_empty()),
+            &settings,
+        ),
+    };
+    let mcp = state.mcp.clone();
+    match tokio::task::spawn_blocking(move || mcp.workspace_trust(&workspace)).await {
+        Ok(trust) => Json(trust).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
 

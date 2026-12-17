@@ -2,7 +2,8 @@
   import { onMount, tick } from 'svelte';
   import { Download, Pencil, Plus, RefreshCw, Server, Trash2, Upload } from 'lucide-svelte';
   import { store } from '../../stores/app.svelte';
-  import type { McpServerConfig, McpTransport } from '../../types';
+  import { api } from '../../api';
+  import type { McpServerConfig, McpTransport, WorkspaceTrust } from '../../types';
   import Badge from '../ui/Badge.svelte';
   import Banner from '../ui/Banner.svelte';
   import Button from '../ui/Button.svelte';
@@ -36,6 +37,31 @@
   const listEntry = $derived(search.entry('mcp-list'));
   const addEntry = $derived(search.entry('mcp-add'));
   const discoverEntry = $derived(search.entry('mcp-discover'));
+  const trustEntry = $derived(search.entry('mcp-trust'));
+
+  let trustedWorkspaces = $state<WorkspaceTrust[]>([]);
+  let forgettingRoot = $state<string | null>(null);
+  let trustError = $state('');
+
+  async function loadTrustedWorkspaces() {
+    try {
+      trustedWorkspaces = await api.listWorkspaceTrust();
+    } catch (e) {
+      trustError = e instanceof Error ? e.message : String(e);
+    }
+  }
+
+  async function forgetWorkspace(root: string) {
+    forgettingRoot = root;
+    trustError = '';
+    try {
+      trustedWorkspaces = await api.setWorkspaceTrust(root, null);
+    } catch (e) {
+      trustError = e instanceof Error ? e.message : String(e);
+    } finally {
+      forgettingRoot = null;
+    }
+  }
 
   const modeOptions: { value: 'form' | 'json'; label: string }[] = [
     { value: 'form', label: 'Form' },
@@ -51,6 +77,7 @@
   onMount(() => {
     void store.refreshMcpServers();
     void store.discoverMcpServers();
+    void loadTrustedWorkspaces();
   });
 
   async function toggleEnabled(server: McpServerConfig) {
@@ -416,6 +443,48 @@
               {/snippet}
               <div class="mcp-cmd-line">
                 <code class="selectable">{serverEndpointSummary(item.config)}</code>
+              </div>
+            </SettingsCard>
+          {/each}
+        </ul>
+      {/if}
+    </div>
+  {/if}
+
+  {#if search.show('mcp-trust')}
+    <div class="setting-block">
+      <SettingText
+        labelId="mcp-trust-label"
+        label={trustEntry.label}
+        description={trustEntry.description}
+        {search}
+      />
+      {#if trustError}
+        <Banner tone="error" compact>{trustError}</Banner>
+      {/if}
+      {#if trustedWorkspaces.length === 0}
+        <p class="card-meta">No decisions yet. You'll be asked when you open a workspace that declares MCP servers.</p>
+      {:else}
+        <ul class="mcp-list" role="list" aria-labelledby="mcp-trust-label">
+          {#each trustedWorkspaces as ws (ws.root)}
+            <SettingsCard as="li">
+              {#snippet icon()}<Server size={14} aria-hidden="true" />{/snippet}
+              {#snippet heading()}
+                <strong>{ws.root.split('/').filter(Boolean).pop()}</strong>
+                <StatusBadge tone={ws.trusted ? 'ok' : 'warn'} label={ws.trusted ? 'Trusted' : 'Not trusted'} />
+              {/snippet}
+              {#snippet actions()}
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  loading={forgettingRoot === ws.root}
+                  onclick={() => void forgetWorkspace(ws.root)}
+                >
+                  Forget
+                </Button>
+              {/snippet}
+              <div class="mcp-cmd-line">
+                <code class="selectable">{ws.root}</code>
               </div>
             </SettingsCard>
           {/each}

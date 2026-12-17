@@ -316,6 +316,15 @@ export interface DiscoveredMcpServer {
   already_configured: boolean;
 }
 
+export interface WorkspaceTrust {
+  /** Main checkout of the repo; worktrees and local clones share its decision. */
+  root: string;
+  /** `null` until the user has been asked. */
+  trusted: boolean | null;
+  /** MCP servers the workspace declares; empty in the trusted-workspaces list. */
+  servers: string[];
+}
+
 export interface ImportMcpServersResponse {
   count: number;
   imported: McpServerConfig[];

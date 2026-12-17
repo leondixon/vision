@@ -1666,7 +1666,7 @@ impl AcpSessionManager {
         // 2. Try to resume or load a persisted ACP session so backend restarts/refreshes
         //    preserve conversation state and LLM prompt cache.
         let mcp_caps = AcpMcpCapabilities::from_initialize_response(&init_resp);
-        let mcp_servers = self.mcp.to_acp_mcp_servers(&mcp_caps);
+        let mcp_servers = self.mcp.acp_mcp_servers_for(&mcp_caps, &agent_cfg.id, cwd);
         let caps = init_resp.pointer("/result/agentCapabilities");
         let supports_resume = caps
             .and_then(|c| {

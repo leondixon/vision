@@ -33,6 +33,7 @@
   import SelectionToolbar from './SelectionToolbar.svelte';
   import StreamingStatusRow from './StreamingStatusRow.svelte';
   import TaskPlanCard from './TaskPlanCard.svelte';
+  import WorkspaceTrustBanner from './WorkspaceTrustBanner.svelte';
   import { resolveAttachmentUrl } from '../api';
   import { deriveLiveStatusLabel } from '../chatStreams';
   import { ms } from '../motion';
@@ -829,6 +830,7 @@
           {/if}
           <h1 class="empty-title">What would you like to work on?</h1>
           {@render failureRow()}
+          <WorkspaceTrustBanner chatId={null} projectId={store.pendingProjectId} />
           <ChatComposer bind:this={composerRef} placeholder="Ask anything…" autofocus />
         </div>
       </div>
@@ -1131,6 +1133,7 @@
               />
               </div>
             {/if}
+            <WorkspaceTrustBanner chatId={targetChatId} projectId={chat?.project_id ?? null} />
             <ChatComposer
               bind:this={composerRef}
               chatId={isSplitPane ? (targetChatId ?? undefined) : undefined}
