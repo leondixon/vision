@@ -19,6 +19,11 @@ export interface SectionMeta {
 export const SECTIONS: SectionMeta[] = [
   { id: 'general', label: 'General', description: 'Appearance, input, and how much detail chats show.' },
   {
+    id: 'shortcuts',
+    label: 'Shortcuts',
+    description: 'Map models and app actions to keyboard shortcuts.'
+  },
+  {
     id: 'approvals',
     label: 'Approvals',
     description: 'Rules that let agents run trusted tools without asking each time.'
@@ -98,6 +103,20 @@ export const BASE_ENTRIES: SettingEntry[] = [
     label: 'Quick-entry window',
     description: 'A floating prompt you can summon from any app with a global shortcut.',
     keywords: 'global shortcut hotkey floating spotlight popup open now keyboard'
+  },
+  {
+    id: 'shortcuts-custom',
+    section: 'shortcuts',
+    label: 'Custom shortcuts',
+    description: 'Switch models in chat or trigger app actions from the keyboard.',
+    keywords: 'keyboard shortcuts hotkeys keybindings model neon opus fable carbon cmd 1 2 3 4'
+  },
+  {
+    id: 'shortcuts-builtin',
+    section: 'shortcuts',
+    label: 'Built-in shortcuts',
+    description: 'Standard navigation and shell shortcuts.',
+    keywords: 'keyboard shortcuts built-in default cmd+n cmd+k cmd+b sidebar panel settings'
   },
   {
     id: 'saved-approvals',

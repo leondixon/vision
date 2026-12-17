@@ -12,8 +12,10 @@
   import TitlebarBreadcrumb from './lib/components/shell/TitlebarBreadcrumb.svelte';
   import ToastStack from './lib/components/shell/ToastStack.svelte';
   import WorkspaceHeaderBar from './lib/components/shell/WorkspaceHeaderBar.svelte';
-  import { TRANSCRIPT_MODE_LABELS, isElectron } from './lib/components/shell/platform';
+  import { TRANSCRIPT_MODE_LABELS, isElectron, isMac } from './lib/components/shell/platform';
   import { hasEscapeLayers } from './lib/escapeStack';
+  import { buildUnifiedModelFamilies, resolveModelForEffort } from './lib/models';
+  import { describeShortcutAction, resolveModelFamilyForShortcut } from './lib/shortcuts';
   import type { MenuCommand } from './lib/types';
   import {
     DRAWER_MIN_WIDTH,
@@ -23,6 +25,7 @@
     SIDEBAR_MIN_WIDTH
   } from './lib/panelResize';
   import { store } from './lib/stores/app.svelte';
+  import { shortcutsStore } from './lib/stores/shortcuts.svelte';
   import { swarmStore, type SwarmAlert } from './lib/stores/swarm.svelte';
   import { teamStore } from './lib/stores/team.svelte';
   import { terminalStore } from './lib/stores/terminal.svelte';
@@ -580,7 +583,40 @@
     { match: (e) => isPrimaryMod(e) && e.key === ';', command: 'side-chat', viaMenu: false }
   ];
 
+  function selectModelByShortcut(target: string) {
+    if (store.isActiveChatStreaming) {
+      store.showToast('Wait for the response to finish before switching models');
+      return;
+    }
+    const families = buildUnifiedModelFamilies(store.providerModels, store.agents, store.integrations);
+    const fam = resolveModelFamilyForShortcut(target, families);
+    if (!fam) {
+      const label = describeShortcutAction({ type: 'select-model', model: target }, families);
+      store.showToast(`${label} isn’t available right now`);
+      return;
+    }
+    const resolved = resolveModelForEffort(fam, store.effort);
+    void store.setModel(resolved, fam.agentId);
+    store.showToast(`Switched to ${fam.label}`);
+  }
+
   function handleGlobalKeydown(e: KeyboardEvent) {
+    if (!e.defaultPrevented && !anyModalOpen()) {
+      const userBinding = shortcutsStore.findMatch(e, {
+        isMac,
+        inChat: !teamView && !clankView
+      });
+      if (userBinding) {
+        e.preventDefault();
+        if (userBinding.action.type === 'select-model') {
+          selectModelByShortcut(userBinding.action.model);
+        } else {
+          runCommand(userBinding.action.command, 'keyboard');
+        }
+        return;
+      }
+    }
+
     const binding = KEY_COMMANDS.find((b) => b.match(e));
     if (binding) {
       if (binding.viaMenu && isElectron) return;

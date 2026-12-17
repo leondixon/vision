@@ -14,6 +14,7 @@
   import McpSettingsSection from './settings/McpSettingsSection.svelte';
   import type { SectionId } from './settings/model';
   import ProvidersSettingsSection from './settings/ProvidersSettingsSection.svelte';
+  import ShortcutsSettingsSection from './settings/ShortcutsSettingsSection.svelte';
   import { SettingsSearch } from './settings/search.svelte';
   import SettingsNav from './settings/SettingsNav.svelte';
   import { AgentFormState, BrainState, CredentialsState, McpFormState } from './settings/state.svelte';
@@ -106,6 +107,8 @@
         {@const onOpen = (id: SectionId) => void jumpToSection(id)}
         {#if section.id === 'general'}
           <GeneralSettingsSection {search} {onOpen} />
+        {:else if section.id === 'shortcuts'}
+          <ShortcutsSettingsSection {search} {onOpen} />
         {:else if section.id === 'approvals'}
           <ApprovalsSettingsSection {search} {onOpen} />
         {:else if section.id === 'agents'}

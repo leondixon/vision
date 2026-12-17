@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Bot, Cloud, Cpu, Plug, Server, ShieldCheck, SlidersHorizontal } from 'lucide-svelte';
+  import { Bot, Cloud, Cpu, Keyboard, Plug, Server, ShieldCheck, SlidersHorizontal } from 'lucide-svelte';
   import { store } from '../../stores/app.svelte';
   import Badge from '../ui/Badge.svelte';
   import { SECTIONS, type SectionId } from './model';
@@ -47,6 +47,7 @@
     >
       <span class="nav-icon" aria-hidden="true">
         {#if section.id === 'general'}<SlidersHorizontal size={14} />
+        {:else if section.id === 'shortcuts'}<Keyboard size={14} />
         {:else if section.id === 'approvals'}<ShieldCheck size={14} />
         {:else if section.id === 'agents'}<Bot size={14} />
         {:else if section.id === 'mcp'}<Server size={14} />

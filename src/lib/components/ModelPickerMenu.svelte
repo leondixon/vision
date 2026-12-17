@@ -2,6 +2,9 @@
   import { untrack } from 'svelte';
   import { ChevronDown, ChevronRight, Check, Shield, Zap } from 'lucide-svelte';
   import { store } from '../stores/app.svelte';
+  import { shortcutsStore } from '../stores/shortcuts.svelte';
+  import { findShortcutForModelFamily, formatAccelerator } from '../shortcuts';
+  import { isMac } from './shell/platform';
   import {
     buildUnifiedModelFamilies,
     findFamilyForModel,
@@ -430,6 +433,9 @@
               {#each group.items as { fam, idx } (famKey(fam))}
                 {@const isSelected =
                   activeFamily?.key === fam.key && activeFamily?.agentId === fam.agentId}
+                {@const chatShortcut = !onChange
+                  ? findShortcutForModelFamily(fam, families, shortcutsStore.bindings)
+                  : null}
                 <!-- Options are not tab stops: focus stays on the combobox/listbox and
                      aria-activedescendant points here, per the WAI-ARIA pattern. -->
                 <!-- svelte-ignore a11y_click_events_have_key_events -->
@@ -442,7 +448,11 @@
                   role="option"
                   aria-selected={isSelected}
                   aria-disabled={streamLocked || undefined}
-                  aria-keyshortcuts={showShortcuts && idx < SHORTCUT_COUNT ? String(idx + 1) : undefined}
+                  aria-keyshortcuts={chatShortcut
+                    ? formatAccelerator(chatShortcut.keys, isMac)
+                    : showShortcuts && idx < SHORTCUT_COUNT
+                      ? String(idx + 1)
+                      : undefined}
                   tabindex="-1"
                   title={streamLocked ? STREAMING_NOTICE : undefined}
                   onmouseenter={() => (highlightedIndex = idx)}
@@ -460,7 +470,9 @@
                       <span class="mpm-default-tag">Default</span>
                     {/if}
                   </span>
-                  {#if showShortcuts && idx < SHORTCUT_COUNT}
+                  {#if chatShortcut}
+                    <Kbd aria-hidden="true">{formatAccelerator(chatShortcut.keys, isMac)}</Kbd>
+                  {:else if onChange && showShortcuts && idx < SHORTCUT_COUNT}
                     <Kbd aria-hidden="true">{idx + 1}</Kbd>
                   {/if}
                 </div>

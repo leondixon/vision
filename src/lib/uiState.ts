@@ -31,7 +31,7 @@ export type ContextDrawerTab =
   | 'docs'
   | 'terminal'
   | 'browser';
-export type SettingsTab = 'general' | 'approvals' | 'agents' | 'mcp' | 'providers' | 'integrations' | 'brain';
+export type SettingsTab = 'general' | 'shortcuts' | 'approvals' | 'agents' | 'mcp' | 'providers' | 'integrations' | 'brain';
 export type WorkspaceView = 'chat' | 'team';
 export type SidebarTab = 'chats' | 'team';
 
@@ -83,6 +83,7 @@ function isContextDrawerTab(value: unknown): value is ContextDrawerTab {
 function isSettingsTab(value: unknown): value is SettingsTab {
   return (
     value === 'general' ||
+    value === 'shortcuts' ||
     value === 'approvals' ||
     value === 'agents' ||
     value === 'mcp' ||

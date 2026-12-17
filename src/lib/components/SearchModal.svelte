@@ -161,6 +161,13 @@
         run: shell('settings')
       },
       {
+        id: 'shortcuts',
+        title: 'Keyboard shortcuts',
+        description: 'Map models and actions to keyboard shortcuts',
+        keywords: 'settings keys hotkeys keybindings model neon opus fable carbon',
+        run: () => store.openSettings('shortcuts')
+      },
+      {
         id: 'integrations',
         title: 'Manage integrations',
         description: 'Connect Linear, Slack and other tools',
