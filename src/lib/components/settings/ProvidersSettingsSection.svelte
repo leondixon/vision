@@ -1,9 +1,18 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
   import { Cpu, RefreshCw, Sparkles } from 'lucide-svelte';
+  import {
+    buildModelFamiliesForAgent,
+    findFamilyForModel,
+    resolveEffortForModel,
+    resolveModelForEffort,
+    type EffortLevel,
+    type EffortVariant,
+    type ModelFamily
+  } from '../../models';
   import { getPermissionModesForAgent } from '../../permissions';
   import { store } from '../../stores/app.svelte';
-  import type { IntegrationCheck, ProviderModelOption } from '../../types';
+  import type { IntegrationCheck } from '../../types';
   import Button from '../ui/Button.svelte';
   import HighlightText from './HighlightText.svelte';
   import type { SectionId, StatusTone } from './model';
@@ -22,9 +31,11 @@
 
   let { search, onOpen }: Props = $props();
 
-  type AutoSaveKey = 'antigravity_cli_path' | 'antigravity_model' | 'claude_cli_path' | 'claude_model';
+  type AutoSaveKey = 'antigravity_cli_path' | 'claude_cli_path';
+  type ModelKey = 'antigravity_model' | 'claude_model';
+  type EffortFeedbackKey = 'antigravity_effort' | 'claude_effort';
   type PermissionKey = 'antigravity_permission_mode' | 'claude_permission_mode';
-  type SavedFeedbackKey = AutoSaveKey | PermissionKey;
+  type SavedFeedbackKey = AutoSaveKey | ModelKey | EffortFeedbackKey | PermissionKey;
   type IntegrationId = 'antigravity' | 'claude_code';
 
   interface ProviderStatus {
@@ -35,16 +46,22 @@
   interface ProviderSpec {
     entryId: string;
     integrationId: IntegrationId;
+    agentId: 'agy' | 'claude';
     title: string;
     idPrefix: string;
     status: ProviderStatus;
     check: IntegrationCheck | undefined;
     cliKey: AutoSaveKey;
-    modelKey: AutoSaveKey;
+    modelKey: ModelKey;
+    effortFeedbackKey: EffortFeedbackKey;
     permKey: PermissionKey;
     cliPlaceholder: string;
-    modelPlaceholder: string;
-    modelOptions: ProviderModelOption[];
+    families: ModelFamily[];
+    activeFamily: ModelFamily | null;
+    modelOptions: MenuOption[];
+    selectedModelValue: string;
+    activeEffort: EffortVariant | null;
+    effortOptions: MenuOption[];
     modes: MenuOption[];
   }
 
@@ -59,9 +76,7 @@
   // Local drafts so an in-flight save can't overwrite what the user is still typing.
   let fieldDrafts = $state<Record<AutoSaveKey, string>>({
     antigravity_cli_path: store.settings.antigravity_cli_path ?? '',
-    antigravity_model: store.settings.antigravity_model ?? '',
-    claude_cli_path: store.settings.claude_cli_path ?? '',
-    claude_model: store.settings.claude_model ?? ''
+    claude_cli_path: store.settings.claude_cli_path ?? ''
   });
   let savedField = $state<SavedFeedbackKey | null>(null);
   const saveTimers = new Map<AutoSaveKey, ReturnType<typeof setTimeout>>();
@@ -77,13 +92,35 @@
     return { tone: 'error', label: 'Error · See details' };
   }
 
-  function uniqueModels(models: ProviderModelOption[] | undefined): ProviderModelOption[] {
-    const seen = new Set<string>();
-    return (models ?? []).filter((m) => {
-      if (!m.id || seen.has(m.id)) return false;
-      seen.add(m.id);
-      return true;
-    });
+  function buildProviderModelState(agentId: 'agy' | 'claude', modelKey: ModelKey) {
+    const families = buildModelFamiliesForAgent(agentId, store.providerModels, store.agents);
+    const storedModel = (store.settings[modelKey] ?? '').trim();
+    const activeFamily = findFamilyForModel(storedModel, families, agentId);
+    const modelOptions: MenuOption[] = families.map((fam) => ({
+      id: fam.key,
+      name: fam.label
+    }));
+    if (!activeFamily && storedModel) {
+      modelOptions.unshift({
+        id: storedModel,
+        name: storedModel,
+        description: 'Custom model ID'
+      });
+    }
+    const supportedEfforts = activeFamily?.supportedEfforts ?? [];
+    const activeEffort = resolveEffortForModel(storedModel, activeFamily, store.effort);
+    const effortOptions: MenuOption[] =
+      supportedEfforts.length >= 2
+        ? supportedEfforts.map((v) => ({ id: v.id, name: v.label }))
+        : [];
+    return {
+      families,
+      activeFamily,
+      modelOptions,
+      selectedModelValue: activeFamily?.key ?? storedModel,
+      activeEffort,
+      effortOptions
+    };
   }
 
   function permissionModes(agent: 'agy' | 'claude'): MenuOption[] {
@@ -98,32 +135,33 @@
     {
       entryId: 'provider-antigravity',
       integrationId: 'antigravity',
+      agentId: 'agy',
       title: 'Antigravity',
       idPrefix: 'agy',
       status: providerStatus(store.integrations?.antigravity, 'agy', 'agy acp --login'),
       check: store.integrations?.antigravity,
       cliKey: 'antigravity_cli_path',
       modelKey: 'antigravity_model',
+      effortFeedbackKey: 'antigravity_effort',
       permKey: 'antigravity_permission_mode',
       cliPlaceholder: 'agy',
-      modelPlaceholder: 'neon',
-      // Datalist suggestions keep custom model ids possible while surfacing discovered ones.
-      modelOptions: uniqueModels(store.providerModels?.antigravity?.models),
+      ...buildProviderModelState('agy', 'antigravity_model'),
       modes: permissionModes('agy')
     },
     {
       entryId: 'provider-claude',
       integrationId: 'claude_code',
+      agentId: 'claude',
       title: 'Claude Code',
       idPrefix: 'claude',
       status: providerStatus(store.integrations?.claude_code, 'claude', 'claude auth login'),
       check: store.integrations?.claude_code,
       cliKey: 'claude_cli_path',
       modelKey: 'claude_model',
+      effortFeedbackKey: 'claude_effort',
       permKey: 'claude_permission_mode',
       cliPlaceholder: 'claude',
-      modelPlaceholder: 'sonnet',
-      modelOptions: uniqueModels(store.providerModels?.claude_code?.models),
+      ...buildProviderModelState('claude', 'claude_model'),
       modes: permissionModes('claude')
     }
   ]);
@@ -166,6 +204,26 @@
     savedHintTimer = setTimeout(() => {
       if (savedField === key) savedField = null;
     }, SAVED_HINT_MS);
+  }
+
+  async function saveModelFamily(spec: ProviderSpec, familyKey: string) {
+    const family = spec.families.find((f) => f.key === familyKey);
+    if (!family) return;
+    const desiredEffort: EffortLevel = spec.activeEffort?.id ?? store.effort;
+    const nextModelId = resolveModelForEffort(family, desiredEffort);
+    if (nextModelId === store.settings[spec.modelKey]) return;
+    await store.patchSettings({ [spec.modelKey]: nextModelId });
+    if (destroyed || store.settings[spec.modelKey] !== nextModelId) return;
+    flashSaved(spec.modelKey);
+  }
+
+  async function saveEffort(spec: ProviderSpec, effortId: string) {
+    if (!spec.activeFamily) return;
+    const nextModelId = resolveModelForEffort(spec.activeFamily, effortId as EffortLevel);
+    if (nextModelId === store.settings[spec.modelKey]) return;
+    await store.patchSettings({ [spec.modelKey]: nextModelId });
+    if (destroyed || store.settings[spec.modelKey] !== nextModelId) return;
+    flashSaved(spec.effortFeedbackKey);
   }
 
   async function savePermissionMode(key: PermissionKey, value: string) {
@@ -273,27 +331,35 @@
 
           <SettingRow
             labelId={`${spec.idPrefix}-model-label`}
-            forId={`${spec.idPrefix}-model`}
             label="Default model"
-            description="Used for new chats. Pick a discovered model or type any id."
+            description="Used for new chats."
           >
             {@render savedHint(spec.modelKey)}
-            <TextInput
+            <SettingsSelectMenu
               id={`${spec.idPrefix}-model`}
-              placeholder={spec.modelPlaceholder}
-              list={`settings-${spec.idPrefix}-models`}
-              autocomplete="off"
-              aria-describedby={`${spec.idPrefix}-model-label-desc`}
-              value={fieldDrafts[spec.modelKey]}
-              oninput={(e) => updateDraft(spec.modelKey, e.currentTarget.value)}
-              onblur={() => void flushSave(spec.modelKey)}
+              labelId={`${spec.idPrefix}-model-label`}
+              options={spec.modelOptions}
+              value={spec.selectedModelValue}
+              onSelect={(v) => void saveModelFamily(spec, v)}
             />
-            <datalist id={`settings-${spec.idPrefix}-models`}>
-              {#each spec.modelOptions as m (m.id)}
-                <option value={m.id}>{m.name}</option>
-              {/each}
-            </datalist>
           </SettingRow>
+
+          {#if spec.effortOptions.length >= 2}
+            <SettingRow
+              labelId={`${spec.idPrefix}-effort-label`}
+              label="Default effort"
+              description="Reasoning effort for new chats with this model."
+            >
+              {@render savedHint(spec.effortFeedbackKey)}
+              <SettingsSelectMenu
+                id={`${spec.idPrefix}-effort`}
+                labelId={`${spec.idPrefix}-effort-label`}
+                options={spec.effortOptions}
+                value={spec.activeEffort?.id ?? store.effort}
+                onSelect={(v) => void saveEffort(spec, v)}
+              />
+            </SettingRow>
+          {/if}
 
           <SettingRow
             labelId={`${spec.idPrefix}-perm-label`}

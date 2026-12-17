@@ -187,15 +187,15 @@ export const BASE_ENTRIES: SettingEntry[] = [
     id: 'provider-antigravity',
     section: 'providers',
     label: 'Antigravity',
-    description: 'CLI path, default model, and permission mode for agy.',
-    keywords: 'agy gemini acp cli path default model permission mode turbo quota usage install'
+    description: 'CLI path, default model, effort, and permission mode for agy.',
+    keywords: 'agy gemini acp cli path default model effort reasoning permission mode turbo quota usage install'
   },
   {
     id: 'provider-claude',
     section: 'providers',
     label: 'Claude Code',
-    description: 'CLI path, default model, and permission mode for claude.',
-    keywords: 'claude cli path default model permission mode bypass sonnet opus install login'
+    description: 'CLI path, default model, effort, and permission mode for claude.',
+    keywords: 'claude cli path default model effort reasoning permission mode bypass sonnet opus install login'
   },
   {
     id: 'linear-key',
