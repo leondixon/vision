@@ -481,7 +481,13 @@ async fn test_external_integrations_and_session_token_least_privilege() {
     assert_eq!(att_get.status(), 200);
 
     // Allowed (200) for AgentSession under the expanded agent API allowlist:
-    for path in ["/api/chats", "/api/agents", "/api/projects", "/api/team/state"] {
+    for path in [
+        "/api/chats",
+        "/api/agents",
+        "/api/projects",
+        "/api/team/state",
+        "/api/ui/state",
+    ] {
         let resp = client
             .get(format!("{base}{path}"))
             .bearer_auth(&session_tok.token)
@@ -499,6 +505,8 @@ async fn test_external_integrations_and_session_token_least_privilege() {
     for (method, path) in [
         ("GET", "/api/settings"),
         ("PATCH", "/api/settings"),
+        ("POST", "/api/ui/state"),
+        ("POST", "/api/ui/command"),
         ("GET", "/api/approvals"),
         ("POST", "/api/approvals/appr-1/respond"),
         ("GET", "/api/permissions"),
@@ -506,7 +514,7 @@ async fn test_external_integrations_and_session_token_least_privilege() {
         ("POST", "/api/agents"),
         ("POST", "/api/projects"),
         ("DELETE", "/api/chats/some-chat"),
-        ("PATCH", "/api/chats/some-chat"),
+        ("PATCH", "/api/chats/some-chat/extra"),
         ("POST", "/api/chats/some-chat/messages/stream"),
         ("GET", "/api/chats/some-chat/markdown-files"),
         ("GET", "/api/chats/some-chat/markdown-files/read"),
@@ -2571,6 +2579,7 @@ async fn test_acp_keeps_session_on_noop_patch_branch_switch_and_transient_error(
             parent_chat_id: None,
             quoted_text: None,
             created_by: None,
+            ..Default::default()
         })
         .unwrap();
 
@@ -4180,6 +4189,444 @@ async fn test_mcp_crud_and_acp_passthrough_reloads_on_change_e2e() {
         .await
         .unwrap();
     assert_eq!(del_resp.status(), 200);
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn test_bot_inbox_chat_lifecycle_and_ws_e2e() {
+    let (addr, state, server_handle) = spawn_test_server("ui-secret").await;
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+    let mut events_rx = state.events.subscribe();
+
+    // 1. Invalid inbox_state on POST /api/chats -> 400 Bad Request
+    let bad_create = client
+        .post(format!("{base}/api/chats"))
+        .bearer_auth("ui-secret")
+        .json(&json!({
+            "title": "Bad Inbox",
+            "inbox_state": "invalid_state"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_create.status(), 400);
+
+    // 2. Create a regular chat, a pending inbox chat, and an archived pending inbox chat
+    let regular_resp = client
+        .post(format!("{base}/api/chats"))
+        .bearer_auth("ui-secret")
+        .json(&json!({ "title": "Regular Chat" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(regular_resp.status(), 201);
+    let regular_chat: Value = regular_resp.json().await.unwrap();
+    let regular_id = regular_chat["id"].as_str().unwrap().to_string();
+    assert!(regular_chat["inbox_state"].is_null());
+
+    let inbox_resp = client
+        .post(format!("{base}/api/chats"))
+        .bearer_auth("ui-secret")
+        .json(&json!({
+            "title": "ENG-99 Spec Prep",
+            "inbox_state": "pending",
+            "inbox_badge": "Prepping",
+            "inbox_summary": "Drafting spec from PM GrokBot"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(inbox_resp.status(), 201);
+    let inbox_chat: Value = inbox_resp.json().await.unwrap();
+    let inbox_id = inbox_chat["id"].as_str().unwrap().to_string();
+    assert_eq!(inbox_chat["inbox_state"], "pending");
+    assert_eq!(inbox_chat["inbox_badge"], "Prepping");
+    assert_eq!(inbox_chat["inbox_summary"], "Drafting spec from PM GrokBot");
+
+    // Verify ServerEvent::ChatUpdated broadcast on POST /api/chats includes inbox fields
+    let mut saw_create_ws = false;
+    while let Ok(ev) = events_rx.try_recv() {
+        if let ServerEvent::ChatUpdated(c) = ev {
+            if c.id == inbox_id
+                && c.inbox_state.as_deref() == Some("pending")
+                && c.inbox_badge.as_deref() == Some("Prepping")
+            {
+                saw_create_ws = true;
+            }
+        }
+    }
+    assert!(saw_create_ws, "POST /api/chats must broadcast ChatUpdated with inbox fields");
+
+    let archived_inbox_resp = client
+        .post(format!("{base}/api/chats"))
+        .bearer_auth("ui-secret")
+        .json(&json!({
+            "title": "Archived Pending",
+            "inbox_state": "pending",
+            "inbox_badge": "Suggested"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(archived_inbox_resp.status(), 201);
+    let archived_inbox_id = archived_inbox_resp.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let archive_patch = client
+        .patch(format!("{base}/api/chats/{archived_inbox_id}"))
+        .bearer_auth("ui-secret")
+        .json(&json!({ "archived": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(archive_patch.status(), 200);
+
+    // 3. GET /api/chats?inbox=true returns ONLY non-archived pending inbox chats
+    let inbox_list: Vec<Value> = client
+        .get(format!("{base}/api/chats?inbox=true"))
+        .bearer_auth("ui-secret")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(inbox_list.len(), 1);
+    assert_eq!(inbox_list[0]["id"], inbox_id);
+
+    let all_list: Vec<Value> = client
+        .get(format!("{base}/api/chats"))
+        .bearer_auth("ui-secret")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(all_list.len(), 3);
+
+    // 4. PATCH /api/chats/{id} updates badge & summary while preserving inbox_state and broadcasting WS
+    while events_rx.try_recv().is_ok() {}
+    let patch_badge = client
+        .patch(format!("{base}/api/chats/{inbox_id}"))
+        .bearer_auth("ui-secret")
+        .json(&json!({
+            "inbox_badge": "Spec ready",
+            "inbox_summary": "Spec drafted and verified"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(patch_badge.status(), 200);
+    let patched: Value = patch_badge.json().await.unwrap();
+    assert_eq!(patched["inbox_state"], "pending");
+    assert_eq!(patched["inbox_badge"], "Spec ready");
+    assert_eq!(patched["inbox_summary"], "Spec drafted and verified");
+
+    let mut saw_patch_ws = false;
+    while let Ok(ev) = events_rx.try_recv() {
+        if let ServerEvent::ChatUpdated(c) = ev {
+            if c.id == inbox_id
+                && c.inbox_state.as_deref() == Some("pending")
+                && c.inbox_badge.as_deref() == Some("Spec ready")
+                && c.inbox_summary.as_deref() == Some("Spec drafted and verified")
+            {
+                saw_patch_ws = true;
+            }
+        }
+    }
+    assert!(
+        saw_patch_ws,
+        "PATCH /api/chats/{{id}} must broadcast ChatUpdated with updated inbox fields"
+    );
+
+    // 5. Invalid inbox_state on PATCH -> 400 Bad Request
+    let bad_patch = client
+        .patch(format!("{base}/api/chats/{inbox_id}"))
+        .bearer_auth("ui-secret")
+        .json(&json!({ "inbox_state": "nope" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_patch.status(), 400);
+
+    // 6. Accept and clear badge/summary via null and empty string
+    let accept_resp = client
+        .patch(format!("{base}/api/chats/{inbox_id}"))
+        .bearer_auth("ui-secret")
+        .json(&json!({
+            "inbox_state": "accepted",
+            "inbox_badge": null,
+            "inbox_summary": ""
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(accept_resp.status(), 200);
+    let accepted: Value = accept_resp.json().await.unwrap();
+    assert_eq!(accepted["inbox_state"], "accepted");
+    assert!(accepted["inbox_badge"].is_null());
+    assert!(accepted["inbox_summary"].is_null());
+
+    // Now GET /api/chats?inbox=true is empty
+    let empty_inbox: Vec<Value> = client
+        .get(format!("{base}/api/chats?inbox=true"))
+        .bearer_auth("ui-secret")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(empty_inbox.is_empty());
+
+    // Clear inbox_state with explicit null
+    let clear_resp = client
+        .patch(format!("{base}/api/chats/{inbox_id}"))
+        .bearer_auth("ui-secret")
+        .json(&json!({ "inbox_state": null }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(clear_resp.status(), 200);
+    let cleared: Value = clear_resp.json().await.unwrap();
+    assert!(cleared["inbox_state"].is_null());
+
+    // 7. AgentSession ownership & field restrictions on PATCH /api/chats/{id}
+    let agent_a = state.session_tokens.mint("team:pm", "claude", "/tmp");
+    let agent_b = state.session_tokens.mint("team:eng", "claude", "/tmp");
+
+    let bot_create = client
+        .post(format!("{base}/api/chats"))
+        .bearer_auth(&agent_a.token)
+        .json(&json!({
+            "title": "Bot Prep Thread",
+            "inbox_state": "pending",
+            "inbox_badge": "Prepping",
+            "inbox_summary": "Checking PM GrokBot"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bot_create.status(), 201);
+    let bot_chat_id = bot_create.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Agent A CAN update inbox badge/summary on its own chat
+    let bot_update = client
+        .patch(format!("{base}/api/chats/{bot_chat_id}"))
+        .bearer_auth(&agent_a.token)
+        .json(&json!({
+            "inbox_badge": "Spec ready",
+            "inbox_summary": "Ready for pickup"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bot_update.status(), 200);
+    let bot_updated: Value = bot_update.json().await.unwrap();
+    assert_eq!(bot_updated["inbox_badge"], "Spec ready");
+
+    // Agent A CANNOT mutate workspace/project/branch settings via PATCH
+    let bot_wt_attempt = client
+        .patch(format!("{base}/api/chats/{bot_chat_id}"))
+        .bearer_auth(&agent_a.token)
+        .json(&json!({ "worktree_path": "/etc" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bot_wt_attempt.status(), 403);
+
+    // Agent B CANNOT PATCH Agent A's chat or UI's chat
+    for cid in [&bot_chat_id, &regular_id] {
+        let other_patch = client
+            .patch(format!("{base}/api/chats/{cid}"))
+            .bearer_auth(&agent_b.token)
+            .json(&json!({ "inbox_badge": "Hijacked" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(other_patch.status(), 403);
+    }
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn test_ui_state_and_command_bridge_e2e() {
+    let (addr, state, server_handle) = spawn_test_server("ui-secret").await;
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+    let mut events_rx = state.events.subscribe();
+
+    // 1. Initial GET /api/ui/state returns empty default snapshot
+    let initial: Value = client
+        .get(format!("{base}/api/ui/state"))
+        .bearer_auth("ui-secret")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(initial["workspace_view"].is_null());
+    assert!(initial["active_chat_id"].is_null());
+    assert!(initial["updated_at"].is_null());
+
+    // 2. POST /api/ui/state updates snapshot and auto-fills RFC3339 updated_at when omitted
+    let post_resp = client
+        .post(format!("{base}/api/ui/state"))
+        .bearer_auth("ui-secret")
+        .json(&json!({
+            "workspace_view": "chat",
+            "sidebar_tab": "chats",
+            "active_chat_id": "chat-42",
+            "split_chat_id": null,
+            "active_drawer": "diff",
+            "active_clank_id": null
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(post_resp.status(), 200);
+    let posted: Value = post_resp.json().await.unwrap();
+    assert_eq!(posted["workspace_view"], "chat");
+    assert_eq!(posted["sidebar_tab"], "chats");
+    assert_eq!(posted["active_chat_id"], "chat-42");
+    assert_eq!(posted["active_drawer"], "diff");
+    let ts = posted["updated_at"].as_str().expect("updated_at must be set");
+    assert!(
+        chrono::DateTime::parse_from_rfc3339(ts).is_ok(),
+        "updated_at must be valid RFC3339, got: {ts}"
+    );
+
+    // 3. GET /api/ui/state returns the persisted snapshot for both UI and AgentSession
+    let agent = state.session_tokens.mint("team:pm", "claude", "/tmp");
+    let got_agent: Value = client
+        .get(format!("{base}/api/ui/state"))
+        .bearer_auth(&agent.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(got_agent["active_chat_id"], "chat-42");
+    assert_eq!(got_agent["updated_at"], ts);
+
+    // AgentSession CANNOT POST /api/ui/state
+    let agent_post_state = client
+        .post(format!("{base}/api/ui/state"))
+        .bearer_auth(&agent.token)
+        .json(&json!({ "workspace_view": "team" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(agent_post_state.status(), 403);
+
+    // 4. Non-team coding chat agent CANNOT POST /api/ui/command (403)
+    let coding_agent = state.session_tokens.mint("chat-999", "claude", "/tmp");
+    let coding_cmd = client
+        .post(format!("{base}/api/ui/command"))
+        .bearer_auth(&coding_agent.token)
+        .json(&json!({
+            "action": "toast",
+            "message": "Injected phishing toast",
+            "tone": "error"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(coding_cmd.status(), 403);
+
+    // 5. POST /api/ui/command validates action, target, drawer, tone, and message length (400)
+    let too_long_msg = "x".repeat(501);
+    for bad_payload in [
+        json!({ "action": "   " }),
+        json!({ "action": "focus_sidebar" }),
+        json!({ "action": "exec" }),
+        json!({ "action": "open" }),
+        json!({ "action": "open", "target": "settings" }),
+        json!({ "action": "open", "target": "chat", "drawer": "evil" }),
+        json!({ "action": "toast" }),
+        json!({ "action": "toast", "message": "   " }),
+        json!({ "action": "toast", "message": "ok", "tone": "critical" }),
+        json!({ "action": "toast", "message": too_long_msg, "tone": "info" }),
+    ] {
+        let bad_cmd = client
+            .post(format!("{base}/api/ui/command"))
+            .bearer_auth("ui-secret")
+            .json(&bad_payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            bad_cmd.status(),
+            400,
+            "expected 400 for invalid ui command payload: {bad_payload}"
+        );
+    }
+
+    // 6. POST /api/ui/command (via team:<pid> persona session) broadcasts exact ui_command WS frame
+    let cmd_resp = client
+        .post(format!("{base}/api/ui/command"))
+        .bearer_auth(&agent.token)
+        .json(&json!({
+            "action": "open",
+            "target": "chat",
+            "id": "chat-42",
+            "drawer": "diff"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cmd_resp.status(), 200);
+    let cmd_body: Value = cmd_resp.json().await.unwrap();
+    assert_eq!(cmd_body["ok"], true);
+    assert_eq!(cmd_body["command"]["action"], "open");
+    assert_eq!(cmd_body["command"]["target"], "chat");
+    assert_eq!(cmd_body["command"]["id"], "chat-42");
+    assert_eq!(cmd_body["command"]["drawer"], "diff");
+
+    let mut saw_ui_cmd_ws = false;
+    while let Ok(ev) = events_rx.try_recv() {
+        if let ServerEvent::UiCommand(ref cmd) = ev {
+            if cmd.action == "open" && cmd.id.as_deref() == Some("chat-42") {
+                let wire: Value = serde_json::from_str(&ev.to_ws_json().unwrap()).unwrap();
+                assert_eq!(wire["type"], "ui_command");
+                assert_eq!(wire["command"]["action"], "open");
+                assert_eq!(wire["command"]["target"], "chat");
+                assert_eq!(wire["command"]["id"], "chat-42");
+                assert_eq!(wire["command"]["drawer"], "diff");
+                saw_ui_cmd_ws = true;
+            }
+        }
+    }
+    assert!(saw_ui_cmd_ws, "POST /api/ui/command must broadcast ServerEvent::UiCommand");
+
+    // 6. POST /api/ui/command for toast
+    let toast_resp = client
+        .post(format!("{base}/api/ui/command"))
+        .bearer_auth(&agent.token)
+        .json(&json!({
+            "action": "toast",
+            "message": "Spec ready in Bot Inbox",
+            "tone": "success"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(toast_resp.status(), 200);
+    let toast_body: Value = toast_resp.json().await.unwrap();
+    assert_eq!(toast_body["ok"], true);
+    assert_eq!(toast_body["command"]["action"], "toast");
+    assert_eq!(toast_body["command"]["message"], "Spec ready in Bot Inbox");
+    assert_eq!(toast_body["command"]["tone"], "success");
 
     server_handle.abort();
 }

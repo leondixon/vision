@@ -40,7 +40,7 @@ use std::convert::Infallible;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
 use tokio_stream::wrappers::ReceiverStream;
 use uuid::Uuid;
 
@@ -76,6 +76,7 @@ pub struct AppState {
     pub grok_bot: GrokBotManager,
     pub terminals: TerminalManager,
     pub chat_title: ChatTitleCoordinator,
+    pub ui_state: Arc<RwLock<UiStateSnapshot>>,
     pub port: u16,
 }
 
@@ -138,6 +139,7 @@ impl AppState {
             grok_bot,
             terminals,
             chat_title,
+            ui_state: Arc::new(RwLock::new(UiStateSnapshot::default())),
             port,
         }
     }
@@ -297,6 +299,9 @@ pub fn build_router(state: AppState) -> Router {
             "/api/integrations/browser/screenshots",
             get(list_browser_screenshots),
         )
+        // UI State & Command Bridge
+        .route("/api/ui/state", get(get_ui_state).post(post_ui_state))
+        .route("/api/ui/command", post(post_ui_command))
         // Interactive PTY Terminals
         .route("/api/terminals", get(list_terminals).post(create_terminal))
         .route("/api/terminals/{id}", axum::routing::delete(delete_terminal))
@@ -706,9 +711,23 @@ async fn respond_approval(
 // Chats, Diff & Handoff
 // ============================================================================
 
-async fn list_chats(State(state): State<AppState>) -> Response {
+#[derive(Debug, Deserialize, Default)]
+struct ListChatsQuery {
+    #[serde(default)]
+    inbox: bool,
+}
+
+async fn list_chats(
+    State(state): State<AppState>,
+    Query(q): Query<ListChatsQuery>,
+) -> Response {
     match state.db.list_chats() {
-        Ok(chats) => Json(chats).into_response(),
+        Ok(mut chats) => {
+            if q.inbox {
+                chats.retain(|c| !c.archived && c.inbox_state.as_deref() == Some("pending"));
+            }
+            Json(chats).into_response()
+        }
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
@@ -740,6 +759,12 @@ async fn create_chat(
         Some(Extension(AuthContext::AgentSession(info))) => Some(info.chat_id),
         _ => None,
     };
+    match normalize_and_validate_inbox_state(req.inbox_state.as_deref()) {
+        Ok(normalized) => req.inbox_state = normalized,
+        Err(msg) => return err_resp(StatusCode::BAD_REQUEST, msg),
+    }
+    req.inbox_badge = normalize_inbox_badge(req.inbox_badge.as_deref());
+    req.inbox_summary = normalize_inbox_summary(req.inbox_summary.as_deref());
     if is_agent {
         // Prevent agent sessions from pointing chats at arbitrary directories or
         // forging parent/handoff metadata, and never allow switching a repo's
@@ -896,6 +921,7 @@ async fn has_other_active_stream_on_repo(
 
 async fn update_chat(
     State(state): State<AppState>,
+    auth_ext: Option<Extension<AuthContext>>,
     Path(id): Path<String>,
     Json(mut req): Json<UpdateChatReq>,
 ) -> Response {
@@ -904,6 +930,30 @@ async fn update_chat(
         Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Chat not found".into()),
         Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
+
+    if let Err(resp) = enforce_agent_chat_ownership(auth_ext.as_ref(), &existing_chat) {
+        return resp;
+    }
+    if matches!(auth_ext, Some(Extension(AuthContext::AgentSession(_)))) {
+        if req.project_id.is_some()
+            || req.branch.is_some()
+            || req.worktree_path.is_some()
+            || req.use_worktree
+            || req.leave_worktree
+        {
+            return err_resp(
+                StatusCode::FORBIDDEN,
+                "Agent sessions cannot modify chat workspace, project, or branch settings".into(),
+            );
+        }
+    }
+
+    if let Some(ref next_state) = req.inbox_state {
+        match normalize_and_validate_inbox_state(next_state.as_deref()) {
+            Ok(normalized) => req.inbox_state = Some(normalized),
+            Err(msg) => return err_resp(StatusCode::BAD_REQUEST, msg),
+        }
+    }
 
     let wants_worktree = req.use_worktree;
     let requested_branch = req
@@ -1808,6 +1858,7 @@ async fn execute_handoff(
         parent_chat_id: None,
         quoted_text: None,
         created_by: None,
+        ..Default::default()
     }) {
         Ok(c) => c,
         Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
@@ -3756,6 +3807,49 @@ async fn delete_terminal(
     } else {
         err_resp(StatusCode::NOT_FOUND, "Terminal session not found".into())
     }
+}
+
+// ============================================================================
+// UI State & Command Bridge
+// ============================================================================
+
+async fn get_ui_state(State(state): State<AppState>) -> Response {
+    let snapshot = state.ui_state.read().await.clone();
+    Json(snapshot).into_response()
+}
+
+async fn post_ui_state(
+    State(state): State<AppState>,
+    Json(mut snapshot): Json<UiStateSnapshot>,
+) -> Response {
+    if snapshot
+        .updated_at
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none()
+    {
+        snapshot.updated_at = Some(Utc::now().to_rfc3339());
+    }
+    {
+        let mut guard = state.ui_state.write().await;
+        *guard = snapshot.clone();
+    }
+    Json(snapshot).into_response()
+}
+
+async fn post_ui_command(
+    State(state): State<AppState>,
+    Json(req): Json<UiCommandReq>,
+) -> Response {
+    let validated = match normalize_and_validate_ui_command(req) {
+        Ok(cmd) => cmd,
+        Err(msg) => return err_resp(StatusCode::BAD_REQUEST, msg),
+    };
+    state
+        .events
+        .publish(ServerEvent::UiCommand(validated.clone()));
+    Json(json!({ "ok": true, "command": validated })).into_response()
 }
 
 const CLANK_STATUS_THROTTLE: Duration = Duration::from_millis(250);

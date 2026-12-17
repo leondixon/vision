@@ -162,6 +162,7 @@ fn is_agent_session_allowed_route(info: &SessionTokenInfo, method: &Method, path
                 | "/api/streams"
                 | "/api/search"
                 | "/api/team/state"
+                | "/api/ui/state"
                 | "/api/integrations/grok-bot/bots"
                 | "/api/integrations/grok-bot/requests"
         ) {
@@ -201,6 +202,12 @@ fn is_agent_session_allowed_route(info: &SessionTokenInfo, method: &Method, path
         if path == "/api/chats" || path == "/api/team/run" {
             return true;
         }
+        if path == "/api/ui/command" {
+            return info
+                .chat_id
+                .strip_prefix("team:")
+                .is_some_and(is_single_path_segment);
+        }
         if let Some(rest) = path.strip_prefix("/api/chats/") {
             if let Some(id) = rest
                 .strip_suffix("/messages")
@@ -228,6 +235,12 @@ fn is_agent_session_allowed_route(info: &SessionTokenInfo, method: &Method, path
             if let Some(id) = rest.strip_suffix("/ask") {
                 return is_single_path_segment(id);
             }
+        }
+    }
+
+    if *method == Method::PATCH {
+        if let Some(id) = path.strip_prefix("/api/chats/") {
+            return is_single_path_segment(id);
         }
     }
 
@@ -535,6 +548,7 @@ mod auth_tests {
             "/api/search",
             "/api/team/state",
             "/api/team/personas/pm/triggers",
+            "/api/ui/state",
             "/api/swarms",
             "/api/swarms/sw-1/board",
         ] {
@@ -544,7 +558,7 @@ mod auth_tests {
             );
         }
 
-        // Allowed agent-scope POST routes
+        // Allowed agent-scope POST routes (coding chat session)
         for path in [
             "/api/integrations/slack/messages",
             "/api/integrations/browser/capture",
@@ -565,11 +579,36 @@ mod auth_tests {
             );
         }
 
+        // POST /api/ui/command is ONLY allowed for personal bot (team:<pid>) sessions
+        let team_persona = sample_token("team:pm", "claude");
+        assert!(
+            is_agent_session_allowed_route(&team_persona, &Method::POST, "/api/ui/command"),
+            "expected team:<pid> persona session POST /api/ui/command allowed"
+        );
+        let bad_team = sample_token("team:", "claude");
+        assert!(
+            !is_agent_session_allowed_route(&bad_team, &Method::POST, "/api/ui/command"),
+            "expected malformed team: session POST /api/ui/command DENIED"
+        );
+        let swarm_worker = sample_token("swarm:sw1:worker", "claude");
+        assert!(
+            !is_agent_session_allowed_route(&swarm_worker, &Method::POST, "/api/ui/command"),
+            "expected swarm worker POST /api/ui/command DENIED"
+        );
+
+        // Allowed agent-scope PATCH routes (ownership enforced in route handler)
+        assert!(
+            is_agent_session_allowed_route(&agent, &Method::PATCH, "/api/chats/c1"),
+            "expected agent PATCH /api/chats/c1 allowed for ownership-checked updates"
+        );
+
         // Denied agent-scope routes
         for (method, path) in [
             (Method::GET, "/api/settings"),
             (Method::PATCH, "/api/settings"),
             (Method::GET, "/api/ws"),
+            (Method::POST, "/api/ui/state"),
+            (Method::POST, "/api/ui/command"),
             (Method::GET, "/api/permissions"),
             (Method::POST, "/api/permissions/p1/respond"),
             (Method::GET, "/api/approvals"),
@@ -581,7 +620,7 @@ mod auth_tests {
             (Method::POST, "/api/projects"),
             (Method::PATCH, "/api/projects/p1"),
             (Method::DELETE, "/api/projects/p1"),
-            (Method::PATCH, "/api/chats/c1"),
+            (Method::PATCH, "/api/chats/c1/extra"),
             (Method::DELETE, "/api/chats/c1"),
             (Method::DELETE, "/api/chats/c1/messages"),
             (Method::POST, "/api/chats/c1/messages/stream"),
@@ -653,6 +692,10 @@ mod auth_tests {
             (Method::POST, "/api/team/run"),
             (Method::GET, "/api/chats"),
             (Method::POST, "/api/chats"),
+            (Method::PATCH, "/api/chats/c1"),
+            (Method::GET, "/api/ui/state"),
+            (Method::POST, "/api/ui/state"),
+            (Method::POST, "/api/ui/command"),
             (Method::GET, "/api/integrations/linear/issues"),
             (Method::POST, "/api/integrations/slack/messages"),
             (Method::GET, "/api/swarms"),

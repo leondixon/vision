@@ -169,6 +169,9 @@ impl Database {
                 archived INTEGER NOT NULL DEFAULT 0,
                 context_usage_json TEXT,
                 created_by TEXT,
+                inbox_state TEXT,
+                inbox_badge TEXT,
+                inbox_summary TEXT,
                 last_message_preview TEXT NOT NULL DEFAULT '',
                 last_message_at TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL,
@@ -291,6 +294,9 @@ impl Database {
         Self::ensure_column(&conn, "chats", "archived", "INTEGER NOT NULL DEFAULT 0")?;
         Self::ensure_column(&conn, "chats", "context_usage_json", "TEXT")?;
         Self::ensure_column(&conn, "chats", "created_by", "TEXT")?;
+        Self::ensure_column(&conn, "chats", "inbox_state", "TEXT")?;
+        Self::ensure_column(&conn, "chats", "inbox_badge", "TEXT")?;
+        Self::ensure_column(&conn, "chats", "inbox_summary", "TEXT")?;
         Self::ensure_column(
             &conn,
             "chat_messages",
@@ -359,7 +365,7 @@ impl Database {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, title, title_locked, topic_divergence_json, model, agent_id, project_id, branch, worktree_path, handoff_from_chat_id, parent_chat_id, quoted_text, pinned, archived, context_usage_json, created_by, last_message_preview, last_message_at, created_at, updated_at
+                "SELECT id, title, title_locked, topic_divergence_json, model, agent_id, project_id, branch, worktree_path, handoff_from_chat_id, parent_chat_id, quoted_text, pinned, archived, context_usage_json, created_by, inbox_state, inbox_badge, inbox_summary, last_message_preview, last_message_at, created_at, updated_at
                  FROM chats
                  ORDER BY pinned DESC, COALESCE(NULLIF(last_message_at, ''), updated_at) DESC",
             )
@@ -391,10 +397,13 @@ impl Database {
                     archived: r.get::<_, i64>(13).unwrap_or(0) != 0,
                     context_usage,
                     created_by: r.get(15)?,
-                    last_message_preview: r.get(16)?,
-                    last_message_at: r.get(17)?,
-                    created_at: r.get(18)?,
-                    updated_at: r.get(19)?,
+                    inbox_state: r.get(16)?,
+                    inbox_badge: r.get(17)?,
+                    inbox_summary: r.get(18)?,
+                    last_message_preview: r.get(19)?,
+                    last_message_at: r.get(20)?,
+                    created_at: r.get(21)?,
+                    updated_at: r.get(22)?,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -408,7 +417,7 @@ impl Database {
     pub fn get_chat(&self, id: &str) -> Result<Option<Chat>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.query_row(
-            "SELECT id, title, title_locked, topic_divergence_json, model, agent_id, project_id, branch, worktree_path, handoff_from_chat_id, parent_chat_id, quoted_text, pinned, archived, context_usage_json, created_by, last_message_preview, last_message_at, created_at, updated_at
+            "SELECT id, title, title_locked, topic_divergence_json, model, agent_id, project_id, branch, worktree_path, handoff_from_chat_id, parent_chat_id, quoted_text, pinned, archived, context_usage_json, created_by, inbox_state, inbox_badge, inbox_summary, last_message_preview, last_message_at, created_at, updated_at
              FROM chats WHERE id = ?1",
             params![id],
             |r| {
@@ -437,10 +446,13 @@ impl Database {
                     archived: r.get::<_, i64>(13).unwrap_or(0) != 0,
                     context_usage,
                     created_by: r.get(15)?,
-                    last_message_preview: r.get(16)?,
-                    last_message_at: r.get(17)?,
-                    created_at: r.get(18)?,
-                    updated_at: r.get(19)?,
+                    inbox_state: r.get(16)?,
+                    inbox_badge: r.get(17)?,
+                    inbox_summary: r.get(18)?,
+                    last_message_preview: r.get(19)?,
+                    last_message_at: r.get(20)?,
+                    created_at: r.get(21)?,
+                    updated_at: r.get(22)?,
                 })
             },
         )
@@ -514,12 +526,31 @@ impl Database {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let inbox_state = normalize_and_validate_inbox_state(req.inbox_state.as_deref())?;
+        let inbox_badge = normalize_inbox_badge(req.inbox_badge.as_deref());
+        let inbox_summary = normalize_inbox_summary(req.inbox_summary.as_deref());
 
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.execute(
-            "INSERT INTO chats (id, title, model, agent_id, project_id, branch, worktree_path, handoff_from_chat_id, parent_chat_id, quoted_text, created_by, pinned, archived, last_message_preview, last_message_at, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, 0, '', '', ?12, ?12)",
-            params![id, title, model, agent_id, project_id, branch, worktree_path, handoff_from_chat_id, parent_chat_id, quoted_text, created_by, now],
+            "INSERT INTO chats (id, title, model, agent_id, project_id, branch, worktree_path, handoff_from_chat_id, parent_chat_id, quoted_text, created_by, inbox_state, inbox_badge, inbox_summary, pinned, archived, last_message_preview, last_message_at, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 0, 0, '', '', ?15, ?15)",
+            params![
+                id,
+                title,
+                model,
+                agent_id,
+                project_id,
+                branch,
+                worktree_path,
+                handoff_from_chat_id,
+                parent_chat_id,
+                quoted_text,
+                created_by,
+                inbox_state,
+                inbox_badge,
+                inbox_summary,
+                now
+            ],
         )
         .map_err(|e| e.to_string())?;
 
@@ -540,6 +571,9 @@ impl Database {
             archived: false,
             context_usage: None,
             created_by,
+            inbox_state,
+            inbox_badge,
+            inbox_summary,
             last_message_preview: String::new(),
             last_message_at: String::new(),
             created_at: now.clone(),
@@ -560,7 +594,10 @@ impl Database {
             && req.branch.is_none()
             && req.worktree_path.is_none()
             && req.pinned.is_none()
-            && req.archived.is_none();
+            && req.archived.is_none()
+            && req.inbox_state.is_none()
+            && req.inbox_badge.is_none()
+            && req.inbox_summary.is_none();
         if let Some(title) = req.title {
             let t = title.trim();
             if !t.is_empty() {
@@ -632,6 +669,15 @@ impl Database {
                 chat.pinned = false;
             }
         }
+        if let Some(next_inbox_state) = req.inbox_state {
+            chat.inbox_state = normalize_and_validate_inbox_state(next_inbox_state.as_deref())?;
+        }
+        if let Some(next_inbox_badge) = req.inbox_badge {
+            chat.inbox_badge = normalize_inbox_badge(next_inbox_badge.as_deref());
+        }
+        if let Some(next_inbox_summary) = req.inbox_summary {
+            chat.inbox_summary = normalize_inbox_summary(next_inbox_summary.as_deref());
+        }
         if !only_dismiss {
             chat.updated_at = Utc::now().to_rfc3339();
         } else {
@@ -646,7 +692,7 @@ impl Database {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         if let Some(ref dismissed_id) = dismissed_msg_id {
             conn.execute(
-                "UPDATE chats SET title = ?1, title_locked = ?2, topic_divergence_json = ?3, dismissed_divergence_message_id = ?4, model = ?5, agent_id = ?6, project_id = ?7, branch = ?8, worktree_path = ?9, pinned = ?10, archived = ?11, updated_at = ?12 WHERE id = ?13",
+                "UPDATE chats SET title = ?1, title_locked = ?2, topic_divergence_json = ?3, dismissed_divergence_message_id = ?4, model = ?5, agent_id = ?6, project_id = ?7, branch = ?8, worktree_path = ?9, pinned = ?10, archived = ?11, inbox_state = ?12, inbox_badge = ?13, inbox_summary = ?14, updated_at = ?15 WHERE id = ?16",
                 params![
                     chat.title,
                     if chat.title_locked { 1 } else { 0 },
@@ -659,6 +705,9 @@ impl Database {
                     chat.worktree_path,
                     if chat.pinned { 1 } else { 0 },
                     if chat.archived { 1 } else { 0 },
+                    chat.inbox_state,
+                    chat.inbox_badge,
+                    chat.inbox_summary,
                     chat.updated_at,
                     chat.id
                 ],
@@ -667,7 +716,7 @@ impl Database {
         } else {
             let _ = only_dismiss;
             conn.execute(
-                "UPDATE chats SET title = ?1, title_locked = ?2, topic_divergence_json = ?3, model = ?4, agent_id = ?5, project_id = ?6, branch = ?7, worktree_path = ?8, pinned = ?9, archived = ?10, updated_at = ?11 WHERE id = ?12",
+                "UPDATE chats SET title = ?1, title_locked = ?2, topic_divergence_json = ?3, model = ?4, agent_id = ?5, project_id = ?6, branch = ?7, worktree_path = ?8, pinned = ?9, archived = ?10, inbox_state = ?11, inbox_badge = ?12, inbox_summary = ?13, updated_at = ?14 WHERE id = ?15",
                 params![
                     chat.title,
                     if chat.title_locked { 1 } else { 0 },
@@ -679,6 +728,9 @@ impl Database {
                     chat.worktree_path,
                     if chat.pinned { 1 } else { 0 },
                     if chat.archived { 1 } else { 0 },
+                    chat.inbox_state,
+                    chat.inbox_badge,
+                    chat.inbox_summary,
                     chat.updated_at,
                     chat.id
                 ],
@@ -2519,5 +2571,165 @@ mod tests {
         assert_eq!(fresh_div.topic_divergence.as_ref(), Some(&div_m5));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_chat_inbox_fields_persist_update_and_clear() {
+        let db = Database::open_in_memory().unwrap();
+
+        // Reject invalid inbox_state on create
+        let bad_create = db.create_chat(CreateChatReq {
+            title: Some("Invalid inbox".into()),
+            inbox_state: Some("archived".into()),
+            ..Default::default()
+        });
+        assert!(bad_create.is_err());
+
+        // Create chat with inbox fields
+        let created = db
+            .create_chat(CreateChatReq {
+                title: Some("ENG-42 Bot Prep".into()),
+                created_by: Some("team:pm".into()),
+                inbox_state: Some("pending".into()),
+                inbox_badge: Some("Prepping".into()),
+                inbox_summary: Some("Drafting spec from PM GrokBot".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(created.inbox_state.as_deref(), Some("pending"));
+        assert_eq!(created.inbox_badge.as_deref(), Some("Prepping"));
+        assert_eq!(
+            created.inbox_summary.as_deref(),
+            Some("Drafting spec from PM GrokBot")
+        );
+
+        // Reload via get_chat and list_chats
+        let fetched = db.get_chat(&created.id).unwrap().unwrap();
+        assert_eq!(fetched.inbox_state.as_deref(), Some("pending"));
+        assert_eq!(fetched.inbox_badge.as_deref(), Some("Prepping"));
+        assert_eq!(
+            fetched.inbox_summary.as_deref(),
+            Some("Drafting spec from PM GrokBot")
+        );
+
+        let listed = db.list_chats().unwrap();
+        let listed_chat = listed.iter().find(|c| c.id == created.id).unwrap();
+        assert_eq!(listed_chat.inbox_state.as_deref(), Some("pending"));
+        assert_eq!(listed_chat.inbox_badge.as_deref(), Some("Prepping"));
+        assert_eq!(
+            listed_chat.inbox_summary.as_deref(),
+            Some("Drafting spec from PM GrokBot")
+        );
+
+        // Omitting inbox fields leaves them unchanged
+        let unchanged = db
+            .update_chat(
+                &created.id,
+                UpdateChatReq {
+                    title: Some("ENG-42 Bot Prep v2".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(unchanged.title, "ENG-42 Bot Prep v2");
+        assert_eq!(unchanged.inbox_state.as_deref(), Some("pending"));
+        assert_eq!(unchanged.inbox_badge.as_deref(), Some("Prepping"));
+        assert_eq!(
+            unchanged.inbox_summary.as_deref(),
+            Some("Drafting spec from PM GrokBot")
+        );
+
+        // Updating badge & summary leaves inbox_state intact
+        let prepped = db
+            .update_chat(
+                &created.id,
+                UpdateChatReq {
+                    inbox_badge: Some(Some("Spec ready".into())),
+                    inbox_summary: Some(Some("Ready for human review".into())),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(prepped.inbox_state.as_deref(), Some("pending"));
+        assert_eq!(prepped.inbox_badge.as_deref(), Some("Spec ready"));
+        assert_eq!(
+            prepped.inbox_summary.as_deref(),
+            Some("Ready for human review")
+        );
+
+        // Invalid inbox_state on update returns Err
+        let bad_update = db.update_chat(
+            &created.id,
+            UpdateChatReq {
+                inbox_state: Some(Some("bogus".into())),
+                ..Default::default()
+            },
+        );
+        assert!(bad_update.is_err());
+
+        // Accept and clear badge with explicit None, summary with empty string
+        let accepted = db
+            .update_chat(
+                &created.id,
+                UpdateChatReq {
+                    inbox_state: Some(Some("accepted".into())),
+                    inbox_badge: Some(None),
+                    inbox_summary: Some(Some("   ".into())),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(accepted.inbox_state.as_deref(), Some("accepted"));
+        assert_eq!(accepted.inbox_badge, None);
+        assert_eq!(accepted.inbox_summary, None);
+
+        // Clear inbox_state with explicit None
+        let cleared = db
+            .update_chat(
+                &created.id,
+                UpdateChatReq {
+                    inbox_state: Some(None),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(cleared.inbox_state, None);
+
+        // Verify double-option JSON deserialization semantics on UpdateChatReq
+        let omit_req: UpdateChatReq = serde_json::from_str(r#"{"title":"Keep"}"#).unwrap();
+        assert_eq!(omit_req.inbox_state, None);
+        assert_eq!(omit_req.inbox_badge, None);
+        assert_eq!(omit_req.inbox_summary, None);
+
+        let null_req: UpdateChatReq =
+            serde_json::from_str(r#"{"inbox_state":null,"inbox_badge":""}"#).unwrap();
+        assert_eq!(null_req.inbox_state, Some(None));
+        assert_eq!(null_req.inbox_badge, Some(Some(String::new())));
+        assert_eq!(null_req.inbox_summary, None);
+
+        // Verify length caps on inbox_badge (40) and inbox_summary (500)
+        let long_badge = "B".repeat(80);
+        let long_summary = "S".repeat(700);
+        let capped = db
+            .create_chat(CreateChatReq {
+                title: Some("Length cap test".into()),
+                inbox_state: Some("pending".into()),
+                inbox_badge: Some(long_badge),
+                inbox_summary: Some(long_summary),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            capped.inbox_badge.as_deref().unwrap().chars().count(),
+            MAX_INBOX_BADGE_CHARS
+        );
+        assert_eq!(
+            capped.inbox_summary.as_deref().unwrap().chars().count(),
+            MAX_INBOX_SUMMARY_CHARS
+        );
     }
 }

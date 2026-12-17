@@ -2,21 +2,28 @@
   import {
     Archive,
     ArchiveRestore,
+    Bot,
+    Check,
     Columns2,
     GitMerge,
     GitPullRequest,
     Pencil,
     Pin,
-    Trash2
+    Trash2,
+    X
   } from 'lucide-svelte';
   import ChatStatusIcon from '../ChatStatusIcon.svelte';
-  import { IconButton } from '../ui';
+  import { Badge, IconButton } from '../ui';
+  import type { InboxBot } from '../../botInbox';
   import type { ChatSessionStatus } from '../../chatStatus';
   import type { Chat, ChatGitStatus } from '../../types';
 
   interface Props {
     chat: Chat;
     archived: boolean;
+    /** Rendered in the Bot Inbox section: bot attribution, badge, summary and pick-up actions. */
+    inbox?: boolean;
+    inboxBot?: InboxBot | null;
     status: ChatSessionStatus;
     gitStatus?: ChatGitStatus | null;
     active: boolean;
@@ -45,11 +52,15 @@
     onArchive: () => void;
     onRestore: () => void;
     onPermanentDelete: () => void;
+    onAcceptInbox?: () => void;
+    onDismissInbox?: () => void;
   }
 
   let {
     chat,
     archived,
+    inbox = false,
+    inboxBot = null,
     status,
     gitStatus = null,
     active,
@@ -75,8 +86,15 @@
     onTogglePin,
     onArchive,
     onRestore,
-    onPermanentDelete
+    onPermanentDelete,
+    onAcceptInbox,
+    onDismissInbox
   }: Props = $props();
+
+  const inboxSummary = $derived(
+    (chat.inbox_summary?.trim() || chat.last_message_preview?.trim() || '').replace(/\s+/g, ' ')
+  );
+  const inboxBadge = $derived(chat.inbox_badge?.trim() || '');
 
   const showUnread = $derived(unread && !hideStatusIndicators);
   const attentionText = $derived(
@@ -125,6 +143,7 @@
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <li
   class="sb-item"
+  class:inbox
   class:active
   class:confirming={confirmingDelete}
   class:moving
@@ -165,7 +184,30 @@
       {#if !hideStatusIndicators && (status === 'running' || status === 'needs_input')}
         <ChatStatusIcon {status} seed={chat.id} size={15} />
       {/if}
-      <span class="chat-title" class:unread={showUnread} title={chat.title}>{chat.title}</span>
+      {#if inbox}
+        <span class="inbox-body">
+          <span class="chat-title" class:unread={showUnread} title={chat.title}>{chat.title}</span>
+          <span class="inbox-meta">
+            <Badge tone="muted" size="xs" pill title={inboxBot ? `Prepared by ${inboxBot.name}` : undefined}>
+              <Bot size={10} aria-hidden="true" />
+              <span class="sr-only">, prepared by </span>
+              {inboxBot?.name ?? 'Bot'}
+            </Badge>
+            {#if inboxBadge}
+              <Badge tone="accent" size="xs" pill title={inboxBadge}>
+                <span class="sr-only">, </span>{inboxBadge}
+              </Badge>
+            {/if}
+          </span>
+          {#if inboxSummary}
+            <span class="inbox-summary" title={inboxSummary}>
+              <span class="sr-only">, </span>{inboxSummary}
+            </span>
+          {/if}
+        </span>
+      {:else}
+        <span class="chat-title" class:unread={showUnread} title={chat.title}>{chat.title}</span>
+      {/if}
       {#if !archived && gitStatus}
         <span
           class="git-status-badge {gitStatus.kind}"
@@ -201,7 +243,28 @@
       {/if}
     </button>
     <div class="row-actions">
-      {#if archived}
+      {#if inbox}
+        <IconButton
+          class="sb-mini-btn"
+          size="xs"
+          tabindex={-1}
+          title="Pick up"
+          ariaLabel={`Pick up ${chat.title}`}
+          onclick={action(() => onAcceptInbox?.())}
+        >
+          <Check size={12} aria-hidden="true" />
+        </IconButton>
+        <IconButton
+          class="sb-mini-btn"
+          size="xs"
+          tabindex={-1}
+          title="Dismiss"
+          ariaLabel={`Dismiss ${chat.title} from Bot Inbox`}
+          onclick={action(() => onDismissInbox?.())}
+        >
+          <X size={12} aria-hidden="true" />
+        </IconButton>
+      {:else if archived}
         <IconButton
           class="sb-mini-btn"
           size="xs"
@@ -323,6 +386,53 @@
   .sb-chat-btn:focus-visible {
     outline: 2px solid var(--focus-ring);
     outline-offset: -2px;
+  }
+
+  .sb-item.inbox .sb-chat-btn {
+    align-items: flex-start;
+    padding-top: 6px;
+    padding-bottom: 6px;
+  }
+
+  .sb-item.inbox .row-actions {
+    align-items: flex-start;
+    padding-top: 4px;
+  }
+
+  .inbox-body {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .inbox-body .chat-title {
+    flex: none;
+  }
+
+  .inbox-meta {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+    overflow: hidden;
+  }
+
+  .inbox-meta :global(.ui-badge) {
+    flex-shrink: 1;
+    min-width: 0;
+  }
+
+  .inbox-summary {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    overflow: hidden;
+    color: var(--text-secondary);
+    font-size: var(--text-xs, 11.5px);
+    line-height: 1.35;
   }
 
   .chat-title {

@@ -192,7 +192,9 @@ The `clankers` CLI is on your `PATH` and pre-authenticated with your scoped sess
   ```sh
   clankers trigger <other-persona-id> --event "..." --source "{id}"
   ```
-- External integrations (if configured): `clankers linear ...`, `clankers slack ...`, `clankers browser ...`.
+- External integrations (if configured): `clankers linear ...`, `clankers slack ...`, `clankers browser ...`, `clankers grok-bot ...`.
+
+{bot_inbox_guidance}
 
 ## Workspace Rules
 
@@ -210,6 +212,7 @@ The `clankers` CLI is on your `PATH` and pre-authenticated with your scoped sess
         id = persona.id,
         runtime = persona.runtime,
         prompt = prompt,
+        bot_inbox_guidance = crate::team::runner::PERSONAL_BOT_CLI_GUIDANCE,
     )
 }
 

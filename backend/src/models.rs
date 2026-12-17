@@ -199,6 +199,47 @@ pub struct TopicDivergenceSuggestion {
     pub detected_at: String,
 }
 
+pub const MAX_INBOX_BADGE_CHARS: usize = 40;
+pub const MAX_INBOX_SUMMARY_CHARS: usize = 500;
+pub const MAX_UI_COMMAND_MESSAGE_CHARS: usize = 500;
+
+pub fn normalize_optional_text(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn normalize_capped_text(raw: Option<&str>, max_chars: usize) -> Option<String> {
+    let trimmed = raw.map(str::trim).filter(|s| !s.is_empty())?;
+    let capped: String = trimmed.chars().take(max_chars).collect();
+    let final_trimmed = capped.trim();
+    if final_trimmed.is_empty() {
+        None
+    } else {
+        Some(final_trimmed.to_string())
+    }
+}
+
+pub fn normalize_inbox_badge(raw: Option<&str>) -> Option<String> {
+    normalize_capped_text(raw, MAX_INBOX_BADGE_CHARS)
+}
+
+pub fn normalize_inbox_summary(raw: Option<&str>) -> Option<String> {
+    normalize_capped_text(raw, MAX_INBOX_SUMMARY_CHARS)
+}
+
+pub fn normalize_and_validate_inbox_state(raw: Option<&str>) -> Result<Option<String>, String> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(None),
+        Some("pending") => Ok(Some("pending".to_string())),
+        Some("accepted") => Ok(Some("accepted".to_string())),
+        Some("dismissed") => Ok(Some("dismissed".to_string())),
+        Some(other) => Err(format!(
+            "Invalid inbox_state '{other}': must be one of 'pending', 'accepted', or 'dismissed'"
+        )),
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Chat {
     pub id: String,
@@ -228,6 +269,12 @@ pub struct Chat {
     pub context_usage: Option<ContextWindowUsage>,
     #[serde(default)]
     pub created_by: Option<String>,
+    #[serde(default)]
+    pub inbox_state: Option<String>,
+    #[serde(default)]
+    pub inbox_badge: Option<String>,
+    #[serde(default)]
+    pub inbox_summary: Option<String>,
     pub last_message_preview: String,
     pub last_message_at: String,
     pub created_at: String,
@@ -250,6 +297,12 @@ pub struct CreateChatReq {
     pub quoted_text: Option<String>,
     #[serde(skip_deserializing)]
     pub created_by: Option<String>,
+    #[serde(default)]
+    pub inbox_state: Option<String>,
+    #[serde(default)]
+    pub inbox_badge: Option<String>,
+    #[serde(default)]
+    pub inbox_summary: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -278,6 +331,15 @@ pub struct UpdateChatReq {
     pub worktree_hint: Option<String>,
     pub pinned: Option<bool>,
     pub archived: Option<bool>,
+    /// Omit to leave unchanged; pass `null` or `""` to clear to `None`.
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub inbox_state: Option<Option<String>>,
+    /// Omit to leave unchanged; pass `null` or `""` to clear to `None`.
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub inbox_badge: Option<Option<String>>,
+    /// Omit to leave unchanged; pass `null` or `""` to clear to `None`.
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub inbox_summary: Option<Option<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1025,4 +1087,104 @@ pub struct MarkDocCommentsSentReq {
     pub comment_ids: Vec<String>,
     #[serde(default)]
     pub sent_message_id: Option<String>,
+}
+
+// ============================================================================
+// UI State & Command Bridge
+// ============================================================================
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UiStateSnapshot {
+    #[serde(default)]
+    pub workspace_view: Option<String>,
+    #[serde(default)]
+    pub sidebar_tab: Option<String>,
+    #[serde(default)]
+    pub active_chat_id: Option<String>,
+    #[serde(default)]
+    pub split_chat_id: Option<String>,
+    #[serde(default)]
+    pub active_drawer: Option<String>,
+    #[serde(default)]
+    pub active_clank_id: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UiCommandReq {
+    pub action: String, // "open" | "toast"
+    #[serde(default)]
+    pub target: Option<String>,
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub drawer: Option<String>,
+    #[serde(default)]
+    pub split_chat_id: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub tone: Option<String>,
+}
+
+pub fn normalize_and_validate_ui_command(mut req: UiCommandReq) -> Result<UiCommandReq, String> {
+    req.action = req.action.trim().to_string();
+    match req.action.as_str() {
+        "open" | "toast" => {}
+        "" => return Err("action must not be empty".to_string()),
+        other => {
+            return Err(format!(
+                "Invalid action '{other}': must be one of 'open' or 'toast'"
+            ));
+        }
+    }
+
+    req.target = normalize_optional_text(req.target.as_deref());
+    req.id = normalize_optional_text(req.id.as_deref());
+    req.drawer = normalize_optional_text(req.drawer.as_deref());
+    req.split_chat_id = normalize_optional_text(req.split_chat_id.as_deref());
+    req.message = normalize_optional_text(req.message.as_deref());
+    req.tone = normalize_optional_text(req.tone.as_deref());
+
+    if let Some(ref target) = req.target {
+        if !matches!(target.as_str(), "chat" | "team" | "clank") {
+            return Err(format!(
+                "Invalid target '{target}': must be one of 'chat', 'team', or 'clank'"
+            ));
+        }
+    } else if req.action == "open" {
+        return Err("target is required for action 'open' (one of 'chat', 'team', 'clank')".to_string());
+    }
+
+    if let Some(ref drawer) = req.drawer {
+        if !matches!(
+            drawer.as_str(),
+            "diff" | "files" | "docs" | "linear" | "clank" | "none"
+        ) {
+            return Err(format!(
+                "Invalid drawer '{drawer}': must be one of 'diff', 'files', 'docs', 'linear', 'clank', or 'none'"
+            ));
+        }
+    }
+
+    if let Some(ref tone) = req.tone {
+        if !matches!(tone.as_str(), "info" | "success" | "warning" | "error") {
+            return Err(format!(
+                "Invalid tone '{tone}': must be one of 'info', 'success', 'warning', or 'error'"
+            ));
+        }
+    }
+
+    if let Some(ref msg) = req.message {
+        if msg.chars().count() > MAX_UI_COMMAND_MESSAGE_CHARS {
+            return Err(format!(
+                "message exceeds maximum length of {MAX_UI_COMMAND_MESSAGE_CHARS} characters"
+            ));
+        }
+    } else if req.action == "toast" {
+        return Err("message is required for action 'toast'".to_string());
+    }
+
+    Ok(req)
 }

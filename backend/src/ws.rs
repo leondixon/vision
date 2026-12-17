@@ -1,7 +1,7 @@
 use crate::models::{
     ActiveStreamSnapshot, AntigravityUsageResponse, ApprovalDecisionReq, ApprovalRequestRecord,
     BrowserScreenshot, Chat, ChatMessage, ContextWindowUsage, GitDiffResponse,
-    PermissionDecisionReq, PermissionRequestEvent, PlanEntry, ToolCallRecord,
+    PermissionDecisionReq, PermissionRequestEvent, PlanEntry, ToolCallRecord, UiCommandReq,
 };
 use crate::routes::AppState;
 use crate::skills::SkillInfo;
@@ -96,15 +96,22 @@ pub enum ServerEvent {
     },
     #[serde(rename = "grok_bot:request")]
     GrokBotRequest(crate::grok_bot::GrokBotRequestRecord),
+    #[serde(rename = "ui_command")]
+    UiCommand(UiCommandReq),
 }
 
 impl ServerEvent {
     /// Serializes the event to WebSocket JSON.
-    /// Team events serialize as flat top-level `{ "type": "team_*", ... }` frames
-    /// to match the Team wire contract, while existing events keep `{ "type", "payload" }`.
+    /// Team events serialize as flat top-level `{ "type": "team_*", ... }` frames,
+    /// UI commands serialize as `{ "type": "ui_command", "command": ... }`,
+    /// while existing events keep `{ "type", "payload" }`.
     pub fn to_ws_json(&self) -> Result<String, serde_json::Error> {
         match self {
             ServerEvent::Team(ev) => serde_json::to_string(ev),
+            ServerEvent::UiCommand(command) => serde_json::to_string(&json!({
+                "type": "ui_command",
+                "command": command,
+            })),
             other => serde_json::to_string(other),
         }
     }
@@ -264,4 +271,30 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
     }
 
     send_task.abort();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_ui_command_serializes_flat_wire_frame() {
+        let cmd = UiCommandReq {
+            action: "open".into(),
+            target: Some("chat".into()),
+            id: Some("chat-123".into()),
+            drawer: Some("diff".into()),
+            split_chat_id: None,
+            message: None,
+            tone: None,
+        };
+        let raw = ServerEvent::UiCommand(cmd).to_ws_json().unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["type"], "ui_command");
+        assert_eq!(parsed["command"]["action"], "open");
+        assert_eq!(parsed["command"]["target"], "chat");
+        assert_eq!(parsed["command"]["id"], "chat-123");
+        assert_eq!(parsed["command"]["drawer"], "diff");
+        assert!(parsed.get("payload").is_none());
+    }
 }

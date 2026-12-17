@@ -13,6 +13,7 @@ import type {
   ChatMarkdownFilesResponse,
   ChatMessage,
   ContextWindowUsage,
+  CreateChatInput,
   CreateDocCommentInput,
   DiscoveredMcpServer,
   ImportMcpServersResponse,
@@ -46,7 +47,9 @@ import type {
   TerminalBufferResponse,
   TerminalSessionInfo,
   ToolCallRecord,
+  UiStateSnapshot,
   UpdateAgentsResponse,
+  UpdateChatInput,
   UpdateDocCommentInput,
   UpsertAgentRequest,
   WorkspaceTrust
@@ -269,36 +272,10 @@ export const api = {
   listActiveStreams: () => req<ActiveStreamSnapshot[]>('/api/streams'),
   listChats: () => req<Chat[]>('/api/chats'),
   listChatsGitStatus: () => req<Record<string, ChatGitStatus>>('/api/chats/git-status'),
-  createChat: (body: {
-    title?: string;
-    model?: string;
-    agent_id?: string;
-    project_id?: string | null;
-    branch?: string | null;
-    worktree_path?: string | null;
-    use_worktree?: boolean;
-    worktree_hint?: string | null;
-    handoff_from_chat_id?: string | null;
-    parent_chat_id?: string | null;
-    quoted_text?: string | null;
-  }) => req<Chat>('/api/chats', { method: 'POST', body: JSON.stringify(body) }),
-  updateChat: (
-    id: string,
-    body: {
-      title?: string;
-      title_locked?: boolean;
-      dismiss_topic_divergence?: boolean;
-      model?: string;
-      agent_id?: string;
-      project_id?: string;
-      branch?: string | null;
-      worktree_path?: string | null;
-      use_worktree?: boolean;
-      worktree_hint?: string | null;
-      pinned?: boolean;
-      archived?: boolean;
-    }
-  ) => req<Chat>(`/api/chats/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  createChat: (body: CreateChatInput) =>
+    req<Chat>('/api/chats', { method: 'POST', body: JSON.stringify(body) }),
+  updateChat: (id: string, body: UpdateChatInput) =>
+    req<Chat>(`/api/chats/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
   deleteChat: (id: string) => req<{ deleted: boolean }>(`/api/chats/${id}`, { method: 'DELETE' }),
 
   // Markdown docs, universal file viewer & inline comments
@@ -641,5 +618,9 @@ export const api = {
   deleteTerminal: (id: string) =>
     req<{ ok: boolean }>(`/api/terminals/${encodeURIComponent(id)}`, {
       method: 'DELETE'
-    })
+    }),
+
+  // `clankers ui` bridge: lets the CLI see what the user is looking at.
+  reportUiState: (snapshot: UiStateSnapshot) =>
+    req<UiStateSnapshot>('/api/ui/state', { method: 'POST', body: JSON.stringify(snapshot) })
 };

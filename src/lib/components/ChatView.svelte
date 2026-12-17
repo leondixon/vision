@@ -16,6 +16,9 @@
     CircleAlert,
     ArrowLeftRight,
     MessageSquarePlus,
+    Bot,
+    Check,
+    Inbox,
     X
   } from 'lucide-svelte';
   import { tick, untrack } from 'svelte';
@@ -41,6 +44,9 @@
   import { DRAWER_DEFAULT_WIDTH, DRAWER_MIN_WIDTH } from '../panelResize';
   import { store } from '../stores/app.svelte';
   import { swarmStore } from '../stores/swarm.svelte';
+  import { teamStore } from '../stores/team.svelte';
+  import { resolveInboxBot } from '../botInbox';
+  import { Badge, Button } from './ui';
   import { sortChatClanksForFeed } from '../clankCard';
   import { deriveChatSessionStatus } from '../chatStatus';
   import {
@@ -108,6 +114,10 @@
     chat?.project_id ? (store.projects.find((p) => p.id === chat.project_id) ?? null) : null
   );
   const messages = $derived(store.getChatMessages(targetChatId));
+  const inboxPending = $derived(chat?.inbox_state === 'pending' && !chat?.archived);
+  const inboxBot = $derived(
+    inboxPending ? resolveInboxBot(chat?.created_by, teamStore.personas) : null
+  );
   const stream = $derived(store.getChatStream(targetChatId));
   const isStreaming = $derived(Boolean(stream));
   const chatPermissions = $derived(store.getChatPermissions(targetChatId));
@@ -880,6 +890,42 @@
           {/if}
         </header>
 
+        {#if inboxPending}
+          {@const inboxChatId = chat.id}
+          <section class="inbox-banner-wrap" aria-label="Bot Inbox" transition:slide={{ duration: ms(160) }}>
+            <div class="inbox-banner">
+              <span class="inbox-banner-icon" aria-hidden="true">
+                <Inbox size={14} />
+              </span>
+              <div class="inbox-banner-copy">
+                <div class="inbox-banner-heading">
+                  <span class="inbox-banner-kicker">Bot Inbox</span>
+                  <Badge tone="muted" size="xs" pill>
+                    <Bot size={10} aria-hidden="true" />
+                    <span class="sr-only">Prepared by</span>
+                    {inboxBot?.name ?? 'Bot'}
+                  </Badge>
+                  {#if chat.inbox_badge?.trim()}
+                    <Badge tone="accent" size="xs" pill>{chat.inbox_badge.trim()}</Badge>
+                  {/if}
+                </div>
+                {#if chat.inbox_summary?.trim()}
+                  <p class="inbox-banner-summary">{chat.inbox_summary.trim()}</p>
+                {/if}
+              </div>
+              <div class="inbox-banner-actions">
+                <Button size="sm" variant="primary" onclick={() => void store.acceptInboxChat(inboxChatId)}>
+                  <Check size={13} aria-hidden="true" />
+                  <span>Pick up</span>
+                </Button>
+                <Button size="sm" variant="ghost" onclick={() => void store.dismissInboxChat(inboxChatId)}>
+                  Dismiss
+                </Button>
+              </div>
+            </div>
+          </section>
+        {/if}
+
         <div class="messages-body">
           <!-- svelte-ignore a11y_no_static_element_interactions -->
           <div class="messages-inner" bind:this={messagesInnerEl} onwheel={containNestedWheel}>
@@ -1450,6 +1496,66 @@
     overscroll-behavior-x: none;
     display: flex;
     flex-direction: column;
+  }
+
+  .inbox-banner-wrap {
+    padding: 10px 20px 0;
+  }
+
+  .inbox-banner {
+    max-width: 760px;
+    margin: 0 auto;
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 10px 12px;
+    border: 1px solid var(--accent-border);
+    border-radius: var(--radius-md, 10px);
+    background: var(--accent-soft);
+    color: var(--text-primary);
+    font-size: var(--text-sm, 12.5px);
+  }
+
+  .inbox-banner-icon {
+    flex: none;
+    display: inline-flex;
+    padding-top: 3px;
+    color: var(--accent-text);
+  }
+
+  .inbox-banner-copy {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .inbox-banner-heading {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .inbox-banner-kicker {
+    font-weight: 600;
+    color: var(--accent-text);
+  }
+
+  .inbox-banner-summary {
+    margin: 0;
+    color: var(--text-secondary);
+    line-height: 1.4;
+    overflow-wrap: anywhere;
+  }
+
+  .inbox-banner-actions {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 6px;
   }
 
   .messages-body {

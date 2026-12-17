@@ -1,6 +1,6 @@
 <script lang="ts">
   import { tick } from 'svelte';
-  import { ArrowUpCircle, ChevronDown, Loader2, PanelLeftClose, Plus, Search, Settings } from 'lucide-svelte';
+  import { ArrowUpCircle, ChevronDown, Inbox, Loader2, PanelLeftClose, Plus, Search, Settings } from 'lucide-svelte';
   import BrandLogo from './BrandLogo.svelte';
   import SidebarChatContextMenu, {
     type ChatContextAction
@@ -9,9 +9,10 @@
   import SidebarRail from './sidebar/SidebarRail.svelte';
   import SidebarRunningSection from './sidebar/SidebarRunningSection.svelte';
   import SidebarTeamTab from './sidebar/SidebarTeamTab.svelte';
-  import { Button, EmptyState, IconButton, SegmentedControl, Tabs, tabId, tabPanelId } from './ui';
+  import { Badge, Button, EmptyState, IconButton, SegmentedControl, Tabs, tabId, tabPanelId } from './ui';
   import type { SegmentedOption, TabItem } from './ui';
   import { deriveAgentUpdateDisplay } from '../agentUpdates';
+  import { resolveInboxBot } from '../botInbox';
   import { teamStore } from '../stores/team.svelte';
   import type { SidebarTab } from '../uiState';
   import {
@@ -41,6 +42,7 @@
 
   const GROUP_BY_KEY = 'clankers.sidebarGroupBy';
   const PINNED_COLLAPSED_KEY = 'clankers.sidebarPinnedCollapsed';
+  const INBOX_COLLAPSED_KEY = 'clankers.sidebarBotInboxCollapsed';
   const TABS_ID_PREFIX = 'sidebar';
 
   function readStorage(key: string): string | null {
@@ -91,6 +93,7 @@
   let now = $state(Date.now());
   let groupBy = $state<SidebarGroupBy>(readGroupBy());
   let pinnedCollapsed = $state(readStorage(PINNED_COLLAPSED_KEY) === '1');
+  let inboxCollapsed = $state(readStorage(INBOX_COLLAPSED_KEY) === '1');
 
   interface ChatContextMenu {
     /** Bumped per open so the menu remounts (re-clamps and refocuses) even for the same chat. */
@@ -107,6 +110,15 @@
   function togglePinnedCollapsed() {
     pinnedCollapsed = !pinnedCollapsed;
     writeStorage(PINNED_COLLAPSED_KEY, pinnedCollapsed ? '1' : '0');
+  }
+
+  function toggleInboxCollapsed() {
+    inboxCollapsed = !inboxCollapsed;
+    writeStorage(INBOX_COLLAPSED_KEY, inboxCollapsed ? '1' : '0');
+  }
+
+  function isCollapsedGroup(key: string): boolean {
+    return (key === 'pinned' && pinnedCollapsed) || (key === 'inbox' && inboxCollapsed);
   }
 
   function setGroupBy(mode: SidebarGroupBy) {
@@ -283,8 +295,15 @@
 
   const mainChats = $derived(store.chats.filter((c) => !c.parent_chat_id));
   const activeChats = $derived(mainChats.filter((c) => !c.archived));
-  const pinnedChats = $derived(activeChats.filter((c) => c.pinned));
-  const recentChats = $derived(activeChats.filter((c) => !c.pinned));
+  const inboxChats = $derived(
+    activeChats
+      .filter((c) => c.inbox_state === 'pending')
+      .sort((a, b) => chatTime(b) - chatTime(a))
+  );
+  // Bot Inbox chats live only in their own section until picked up.
+  const listedChats = $derived(activeChats.filter((c) => c.inbox_state !== 'pending'));
+  const pinnedChats = $derived(listedChats.filter((c) => c.pinned));
+  const recentChats = $derived(listedChats.filter((c) => !c.pinned));
   const archivedChats = $derived(mainChats.filter((c) => Boolean(c.archived)));
   const ctxChat = $derived(
     ctxMenu ? (mainChats.find((c) => c.id === ctxMenu?.chatId) ?? null) : null
@@ -294,8 +313,16 @@
     if (showArchived) {
       return [{ key: 'archived', label: `Archived (${archivedChats.length})`, chats: archivedChats }];
     }
+    const inboxGroup: ChatGroup[] =
+      inboxChats.length > 0
+        ? [{ key: 'inbox', label: 'Bot Inbox', chats: inboxChats, count: inboxChats.length }]
+        : [];
+    return [...inboxGroup, ...regularGroups()];
+  });
+
+  function regularGroups(): ChatGroup[] {
     if (groupBy === 'status') {
-      return groupChatsByStatus(activeChats, {
+      return groupChatsByStatus(listedChats, {
         getStatus: (chat) => getChatStatus(chat.id),
         isUnread: (chat) => store.activeChatId !== chat.id && store.isChatUnread(chat.id),
         getTime: chatTime
@@ -350,10 +377,10 @@
       { key: 'yesterday', label: 'Yesterday', chats: yesterday },
       { key: 'earlier', label: 'Earlier', chats: earlier }
     ].filter((g) => g.chats.length > 0);
-  });
+  }
 
   const orderedChatIds = $derived(
-    groups.flatMap((g) => (g.key === 'pinned' && pinnedCollapsed ? [] : g.chats.map((c) => c.id)))
+    groups.flatMap((g) => (isCollapsedGroup(g.key) ? [] : g.chats.map((c) => c.id)))
   );
 
   /** The one row that is reachable with Tab (roving tabindex). */
@@ -688,7 +715,29 @@
           aria-labelledby={`sb-group-${group.key}`}
         >
           <div class="sb-section-hdr">
-            {#if group.key === 'pinned'}
+            {#if group.key === 'inbox'}
+              <h2 class="sb-section-label sb-inbox-label" id="sb-group-inbox">
+                <button
+                  type="button"
+                  class="sb-section-toggle"
+                  aria-expanded={!inboxCollapsed}
+                  aria-controls="sb-inbox-list"
+                  onclick={toggleInboxCollapsed}
+                >
+                  <ChevronDown
+                    size={12}
+                    aria-hidden="true"
+                    class={inboxCollapsed ? 'sb-chevron collapsed' : 'sb-chevron'}
+                  />
+                  <Inbox size={12} aria-hidden="true" />
+                  <span>Bot Inbox</span>
+                </button>
+                <Badge tone="accent" size="xs" pill>
+                  {group.chats.length}
+                  <span class="sr-only">{group.chats.length === 1 ? 'chat' : 'chats'} waiting</span>
+                </Badge>
+              </h2>
+            {:else if group.key === 'pinned'}
               <h2 class="sb-section-label" id="sb-group-pinned">
                 <button
                   type="button"
@@ -725,22 +774,29 @@
           <ul
             class="sb-list"
             role="list"
-            id={group.key === 'pinned' ? 'sb-pinned-list' : undefined}
-            hidden={group.key === 'pinned' && pinnedCollapsed}
+            id={group.key === 'pinned'
+              ? 'sb-pinned-list'
+              : group.key === 'inbox'
+                ? 'sb-inbox-list'
+                : undefined}
+            hidden={isCollapsedGroup(group.key)}
           >
             {#each group.chats as chat (chat.id)}
               {@const active = store.activeChatId === chat.id}
               {@const confirming = confirmingDeleteId === chat.id}
+              {@const inbox = group.key === 'inbox'}
               <SidebarChatRow
                 {chat}
                 {archived}
                 {active}
+                inboxBot={inbox ? resolveInboxBot(chat.created_by, teamStore.personas) : null}
+                {inbox}
                 status={getChatStatus(chat.id)}
                 gitStatus={store.chatGitStatus[chat.id] ?? null}
                 unread={!active && store.isChatUnread(chat.id)}
                 attention={swarmStore.attentionCountForChat(chat.id)}
                 beside={store.splitChatId === chat.id}
-                hideStatusIndicators={!archived && groupBy === 'status'}
+                hideStatusIndicators={!archived && !inbox && groupBy === 'status'}
                 time={relativeTime(chat)}
                 tabStop={tabStopId === chat.id}
                 moving={movingChatId === chat.id}
@@ -761,6 +817,8 @@
                 onTogglePin={() => void store.togglePinChat(chat.id)}
                 onArchive={() => void store.archiveChat(chat.id)}
                 onRestore={() => void store.unarchiveChat(chat.id)}
+                onAcceptInbox={() => void store.acceptInboxChat(chat.id)}
+                onDismissInbox={() => void store.dismissInboxChat(chat.id)}
                 onPermanentDelete={() => void handlePermanentDelete(chat.id)}
               />
             {/each}
@@ -949,6 +1007,13 @@
     color: var(--text-muted);
     text-transform: uppercase;
     letter-spacing: 0.04em;
+  }
+
+  .sb-inbox-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--accent-text);
   }
 
   .sb-section-count {

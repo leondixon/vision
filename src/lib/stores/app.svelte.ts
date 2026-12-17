@@ -124,6 +124,12 @@ import {
 } from '../sideChat';
 import { wsClient } from '../ws';
 import {
+  extractUiCommand,
+  parseDrawerRequest,
+  toastVariantForTone,
+  uiSnapshotKey
+} from '../botInbox';
+import {
   loadDisplayOptions,
   saveDisplayOptions,
   toggleReviewedPath,
@@ -183,7 +189,10 @@ import type {
   ToolCallRecord,
   TranscriptDetailMode,
   UpdateDocCommentInput,
-  UpsertAgentRequest
+  UpsertAgentRequest,
+  UiCommand,
+  UiStateSnapshot,
+  UpdateChatInput
 } from '../types';
 
 export type ToastVariant = 'info' | 'success' | 'error';
@@ -546,6 +555,8 @@ class AppStore {
   private sseStreamingChatIds = new Set<string>();
   private initPromise: Promise<void> | null = null;
   private wsListenersBound = false;
+  private uiStateReportTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastReportedUiStateKey: string | null = null;
   private hasConnectedWsOnce = false;
   private nextQueueSeq = 0;
 
@@ -1002,10 +1013,18 @@ class AppStore {
           void this.resyncAfterWsReconnect();
         }
         this.hasConnectedWsOnce = true;
+        this.lastReportedUiStateKey = null;
+        this.scheduleUiStateReport();
       }
     });
     wsClient.onEvent((event) => {
       this.handleWsEvent(event);
+    });
+    $effect.root(() => {
+      $effect(() => {
+        void uiSnapshotKey(this.uiStateSnapshot);
+        this.scheduleUiStateReport();
+      });
     });
     wsClient.onSwarmEvent((payload) => {
       swarmStore.handleWsEvent(payload);
@@ -1112,6 +1131,19 @@ class AppStore {
       }
       case 'chat:updated': {
         this.upsertChat(event.payload);
+        break;
+      }
+      case 'chat_updated': {
+        const chat = event.chat ?? event.payload;
+        if (chat?.id) this.upsertChat(chat);
+        break;
+      }
+      case 'ui_command': {
+        const command = extractUiCommand(event);
+        if (!command) break;
+        this.runUiCommand(command).catch((e: any) => {
+          this.showErrorToast(e?.message || 'Failed to run UI command');
+        });
         break;
       }
       case 'chat:stream_snapshot': {
@@ -1913,7 +1945,10 @@ class AppStore {
     }
   }
 
-  async archiveChat(chatId: string) {
+  async archiveChat(
+    chatId: string,
+    opts: { patch?: UpdateChatInput; toast?: string; undoPatch?: UpdateChatInput } = {}
+  ) {
     try {
       if (this.isChatStreaming(chatId)) {
         await this.stopGeneration(chatId);
@@ -1923,7 +1958,7 @@ class AppStore {
       const targetChat = this.chats.find((c) => c.id === chatId) ?? null;
       const targetGitDiffBranch =
         this.activeChatId === chatId ? (this.activeGitDiff?.branch ?? null) : null;
-      const updated = await api.updateChat(chatId, { archived: true });
+      const updated = await api.updateChat(chatId, { ...opts.patch, archived: true });
       this.upsertChat(updated);
       this.clearSendFailure(chatId);
       if (this.splitChatId === chatId) this.closeSplitView();
@@ -1958,11 +1993,11 @@ class AppStore {
           void this.refreshProjectBranches(this.pendingProjectId);
         }
       }
-      this.showToast('Chat archived', {
+      this.showToast(opts.toast ?? 'Chat archived', {
         variant: 'info',
         actionLabel: 'Undo',
         onAction: () => {
-          void this.unarchiveChat(chatId);
+          void this.unarchiveChat(chatId, opts.undoPatch);
         }
       });
     } catch (e: any) {
@@ -1970,14 +2005,141 @@ class AppStore {
     }
   }
 
-  async unarchiveChat(chatId: string) {
+  async unarchiveChat(chatId: string, extra: UpdateChatInput = {}) {
     try {
-      const updated = await api.updateChat(chatId, { archived: false });
+      const updated = await api.updateChat(chatId, { ...extra, archived: false });
       this.upsertChat(updated);
       this.showToast('Chat restored', { variant: 'success' });
     } catch (e: any) {
       this.showErrorToast(e?.message || 'Failed to restore chat');
     }
+  }
+
+  get inboxChats(): Chat[] {
+    return this.chats.filter(
+      (c) => c.inbox_state === 'pending' && !c.archived && !c.parent_chat_id
+    );
+  }
+
+  /** Moves a bot-prepared chat out of Bot Inbox into the regular chat list. */
+  async acceptInboxChat(chatId: string, opts: { quiet?: boolean } = {}) {
+    const existing = this.chats.find((c) => c.id === chatId);
+    if (!existing || existing.inbox_state !== 'pending') return;
+    this.upsertChat({ ...existing, inbox_state: 'accepted' });
+    try {
+      const updated = await api.updateChat(chatId, { inbox_state: 'accepted' });
+      this.upsertChat(updated);
+      if (!opts.quiet) this.showToast('Picked up from Bot Inbox', { variant: 'success' });
+    } catch (e: any) {
+      const current = this.chats.find((c) => c.id === chatId);
+      if (current) this.upsertChat({ ...current, inbox_state: existing.inbox_state });
+      this.showErrorToast(e?.message || 'Failed to pick up chat');
+    }
+  }
+
+  async dismissInboxChat(chatId: string) {
+    await this.archiveChat(chatId, {
+      patch: { inbox_state: 'dismissed' },
+      toast: 'Dismissed from Bot Inbox',
+      undoPatch: { inbox_state: 'pending' }
+    });
+  }
+
+  /** Replying to a Bot Inbox chat is an implicit pick-up. */
+  private promoteInboxChatOnReply(chatId: string | null) {
+    if (!chatId) return;
+    const chat = this.chats.find((c) => c.id === chatId);
+    if (chat?.inbox_state === 'pending') void this.acceptInboxChat(chatId, { quiet: true });
+  }
+
+  private get uiStateSnapshot(): UiStateSnapshot {
+    return {
+      workspace_view: this.workspaceView,
+      sidebar_tab: this.sidebarTab,
+      active_chat_id: this.activeChatId,
+      split_chat_id: this.splitChatId,
+      active_drawer: this.contextDrawerOpen ? this.contextDrawerTab : null,
+      active_clank_id: swarmStore.selectedSwarmId
+    };
+  }
+
+  private scheduleUiStateReport() {
+    if (this.uiStateReportTimer) clearTimeout(this.uiStateReportTimer);
+    this.uiStateReportTimer = setTimeout(() => {
+      this.uiStateReportTimer = null;
+      const snapshot = this.uiStateSnapshot;
+      const key = uiSnapshotKey(snapshot);
+      if (key === this.lastReportedUiStateKey) return;
+      this.lastReportedUiStateKey = key;
+      // Best-effort telemetry for `clankers ui`; an older backend without /api/ui/state must not
+      // surface errors to the user, and the next change or reconnect retries.
+      api.reportUiState(snapshot).catch(() => {
+        if (this.lastReportedUiStateKey === key) this.lastReportedUiStateKey = null;
+      });
+    }, 250);
+  }
+
+  /** Executes a `clankers ui ...` command broadcast by the backend. */
+  private async runUiCommand(command: UiCommand) {
+    const action = command.action.trim().toLowerCase();
+    if (action === 'toast') {
+      const message = command.message?.trim();
+      if (message) this.showToast(message, { variant: toastVariantForTone(command.tone) });
+      return;
+    }
+    if (action === 'focus_sidebar') {
+      if (command.target === 'team') this.showTeamWorkspace();
+      else this.showChatWorkspace();
+      return;
+    }
+    if (action !== 'open') return;
+    const target = command.target?.trim().toLowerCase() || 'chat';
+    if (target === 'team') {
+      this.showTeamWorkspace();
+      return;
+    }
+    if (target === 'clank') {
+      if (command.id) await swarmStore.selectAnySwarm(command.id);
+      this.openContextDrawerTab('swarm');
+      return;
+    }
+    if (target !== 'chat') {
+      this.showErrorToast(`Unknown UI target "${command.target}"`);
+      return;
+    }
+    if (command.id) {
+      if (!(await this.ensureChatKnown(command.id))) {
+        this.showErrorToast(`Chat ${command.id} not found`);
+        return;
+      }
+      await this.selectChat(command.id);
+    } else {
+      this.showChatWorkspace();
+    }
+    if (command.split_chat_id && (await this.ensureChatKnown(command.split_chat_id))) {
+      await this.openChatBeside(command.split_chat_id);
+    }
+    const drawer = parseDrawerRequest(command.drawer);
+    if (drawer?.kind === 'close') {
+      this.contextDrawerOpen = false;
+      this.persistUiState();
+    } else if (drawer?.kind === 'open') {
+      this.openContextDrawerTab(drawer.tab);
+    }
+  }
+
+  /** A CLI-created chat can arrive before its chat:updated event; refetch once if unknown. */
+  private async ensureChatKnown(chatId: string): Promise<boolean> {
+    if (this.chats.some((c) => c.id === chatId)) return true;
+    this.chats = await api.listChats();
+    return this.chats.some((c) => c.id === chatId);
+  }
+
+  private openContextDrawerTab(tab: ContextDrawerTab) {
+    if (this.workspaceView === 'chat' && this.contextDrawerOpen && this.contextDrawerTab === tab) {
+      return;
+    }
+    this.toggleContextDrawer(tab);
   }
 
   async deleteChat(chatId: string) {
@@ -2828,6 +2990,7 @@ class AppStore {
 
     let chatId = submitChatId;
     if (!chatId && this.creatingChat) return null;
+    this.promoteInboxChatOnReply(chatId);
 
     const model = this.activeModel;
     const agentId = this.activeAgentId;
@@ -4633,6 +4796,7 @@ class AppStore {
     if (!chat) return null;
     const items = contextItems ?? [...this.getPendingContextItems(chatId)];
     if (!content.trim() && attachments.length === 0 && items.length === 0) return null;
+    this.promoteInboxChatOnReply(chatId);
     const sentContextIds = !contextItems ? new Set(items.map((c) => c.id)) : null;
     const model = chat.model || this.activeModel;
     const agentId = chat.agent_id || this.activeAgentId;

@@ -81,10 +81,75 @@ export interface Chat {
   context_usage?: ContextWindowUsage | null;
   /** Session chat_id of the agent/persona that created this chat (e.g. "team:pm"); null for the user. */
   created_by?: string | null;
+  /** Bot Inbox lifecycle for chats a bot prepared for the user; null/absent for normal chats. */
+  inbox_state?: InboxState | null;
+  /** Short status pill such as "Prepping" or "Spec ready". */
+  inbox_badge?: string | null;
+  inbox_summary?: string | null;
   last_message_preview: string;
   last_message_at: string;
   created_at: string;
   updated_at: string;
+}
+
+export type InboxState = 'pending' | 'accepted' | 'dismissed';
+
+export interface CreateChatInput {
+  title?: string;
+  model?: string;
+  agent_id?: string;
+  project_id?: string | null;
+  branch?: string | null;
+  worktree_path?: string | null;
+  use_worktree?: boolean;
+  worktree_hint?: string | null;
+  handoff_from_chat_id?: string | null;
+  parent_chat_id?: string | null;
+  quoted_text?: string | null;
+  inbox_state?: InboxState | null;
+  inbox_badge?: string | null;
+  inbox_summary?: string | null;
+}
+
+/** Omitted fields are left unchanged; `null` clears the inbox fields. */
+export interface UpdateChatInput {
+  title?: string;
+  title_locked?: boolean;
+  dismiss_topic_divergence?: boolean;
+  model?: string;
+  agent_id?: string;
+  project_id?: string;
+  branch?: string | null;
+  worktree_path?: string | null;
+  use_worktree?: boolean;
+  worktree_hint?: string | null;
+  pinned?: boolean;
+  archived?: boolean;
+  inbox_state?: InboxState | null;
+  inbox_badge?: string | null;
+  inbox_summary?: string | null;
+}
+
+/** Mirrors the backend `UiStateSnapshot` reported via `POST /api/ui/state`. */
+export interface UiStateSnapshot {
+  workspace_view?: string | null;
+  sidebar_tab?: string | null;
+  active_chat_id?: string | null;
+  split_chat_id?: string | null;
+  active_drawer?: string | null;
+  active_clank_id?: string | null;
+  updated_at?: string | null;
+}
+
+/** Mirrors the backend `UiCommandReq` broadcast as a `ui_command` WS event. */
+export interface UiCommand {
+  action: string;
+  target?: string | null;
+  id?: string | null;
+  drawer?: string | null;
+  split_chat_id?: string | null;
+  message?: string | null;
+  tone?: string | null;
 }
 
 export interface ChatMessage {
@@ -753,7 +818,10 @@ export type ServerWsEvent =
   | { type: 'usage:claude_updated'; payload: AntigravityUsageResponse }
   | { type: 'terminal:output'; payload: { id: string; data_b64: string } }
   | { type: 'terminal:exit'; payload: { id: string; exit_code: number | null } }
-  | { type: 'grok_bot:request'; payload: GrokBotRequest };
+  | { type: 'grok_bot:request'; payload: GrokBotRequest }
+  /** Flat alias some backend paths may emit; `chat:updated` is the canonical event. */
+  | { type: 'chat_updated'; chat?: Chat; payload?: Chat }
+  | { type: 'ui_command'; command?: UiCommand; payload?: { command?: UiCommand } | UiCommand };
 
 export interface PickedFile {
   name: string;

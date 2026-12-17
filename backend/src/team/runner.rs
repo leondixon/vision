@@ -24,6 +24,30 @@ use uuid::Uuid;
 pub const MAX_QUEUED_TRIGGERS: usize = 10;
 pub const MAX_TRIGGERS_PER_MINUTE: usize = 30;
 
+/// Shared CLI & workflow guidance for Personal Bots collaborating with external
+/// Grok Bots (e.g. a PM GrokBot) and preparing ready-to-review work in Bot Inbox.
+pub const PERSONAL_BOT_CLI_GUIDANCE: &str = r#"### Bot Inbox, Grok Bots & UI Controls
+
+- Ask external Grok Bots (such as a PM GrokBot) for prioritized work items or context:
+  ```sh
+  clankers grok-bot list
+  clankers grok-bot ask <bot> "<prompt>"
+  ```
+- Stage proactive work directly in the user's **Bot Inbox** (isolated worktree + initial prep turn):
+  ```sh
+  clankers chats create --inbox --inbox-badge "Prepping" --inbox-summary "..." \
+    --project <id> --worktree --prompt "..." --wait
+  ```
+- Update the Bot Inbox badge & summary once your spec, plan, or initial pass is ready:
+  ```sh
+  clankers chats update <chat-id> --inbox-badge "Spec ready" --inbox-summary "..."
+  ```
+- Surface finished work or notify the user in the Clankers UI:
+  ```sh
+  clankers ui open chat --id <chat-id>
+  clankers ui toast "..."
+  ```"#;
+
 #[derive(Default)]
 struct PersonaTurnSlot {
     running: bool,
@@ -2375,5 +2399,52 @@ mod tests {
 
         handle.abort();
         let _ = std::fs::remove_dir_all(&tmp_data);
+    }
+
+    #[test]
+    fn test_personal_bot_prompt_guidance_includes_grok_bot_inbox_and_ui_commands() {
+        let persona = sample_persona_record("pm", "Maya", "PM");
+        let ctx = RunnerContext {
+            recent_outcomes: vec![],
+            recent_chats: vec![],
+            recent_messages: vec![],
+            existing_ref_codes: HashSet::new(),
+            open_linear_issues: vec![],
+        };
+        // JSON-only LLM prompt should NOT include shell CLI commands
+        let llm_prompt = build_llm_prompt(&persona, &ctx, None);
+        assert!(
+            !llm_prompt.contains("clankers grok-bot"),
+            "LLM-only JSON prompt should not embed shell CLI commands"
+        );
+
+        // Synced workspace INSTRUCTIONS.md (for ACP/Cursor personal bots) includes full Bot Inbox & Grok Bot guidance
+        let tmp_root = env::temp_dir().join(format!("clankers-guidance-ws-{}", Uuid::new_v4()));
+        let ws = workspace::sync_persona_workspace(
+            &tmp_root,
+            &persona,
+            "http://127.0.0.1:47821",
+            "tok_test",
+        )
+        .unwrap();
+        let instructions = std::fs::read_to_string(ws.join("INSTRUCTIONS.md")).unwrap();
+        for expected in [
+            "clankers grok-bot list",
+            "clankers grok-bot ask <bot>",
+            "clankers chats create --inbox --inbox-badge \"Prepping\"",
+            "clankers chats update <chat-id> --inbox-badge \"Spec ready\"",
+            "clankers ui open chat --id <chat-id>",
+            "clankers ui toast",
+        ] {
+            assert!(
+                PERSONAL_BOT_CLI_GUIDANCE.contains(expected),
+                "expected PERSONAL_BOT_CLI_GUIDANCE to contain `{expected}`"
+            );
+            assert!(
+                instructions.contains(expected),
+                "expected INSTRUCTIONS.md to contain `{expected}`"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&tmp_root);
     }
 }

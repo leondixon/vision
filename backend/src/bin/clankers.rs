@@ -1,3 +1,4 @@
+use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use serde_json::{json, Map, Value};
 use std::env;
 use std::io::Read;
@@ -17,18 +18,25 @@ USAGE:
   clankers <domain> <subcommand> [options]
 
 DOMAINS:
-  trigger   Trigger a team persona turn (alias for `team trigger`)
-  team      Inspect and drive team personas, messages, cards, and triggers
-  chats     List, inspect, create, send messages to, and stop Clankers chats
-  projects  List configured projects and git branches
-  agents    List configured ACP / CLI agents and availability
-  models    List available provider models
-  skills    List available slash skills for a workspace or chat
-  linear    List, inspect, comment on, and update Linear issues
-  slack     List Slack channels, read history, and post messages
-  grok-bot  Ask configured Grok Bots headlessly and inspect responses
-  browser   Capture browser page screenshots into Clankers
-  clank     Orchestrate multi-provider agent clanks (Claude, Antigravity Gemini 4, Cursor)
+  trigger      Trigger a team persona turn (alias for `team trigger`)
+  team         Inspect and drive team personas, messages, cards, outcomes, and triggers
+  chats        List, inspect, create, update, delete, handoff, and drive Clankers chats
+  projects     List, inspect, create, update, delete projects and git branches
+  agents       List configured ACP / CLI agents and availability
+  models       List available provider models
+  skills       List available slash skills for a workspace or chat
+  search       Search chats and messages
+  terminals    List, create, read, send input to, and delete PTY terminals
+  approvals    List integration approval requests
+  permissions  List pending agent tool permission requests
+  settings     Inspect Clankers app settings
+  usage        Check Antigravity / Claude provider usage quotas
+  ui           Inspect desktop UI state and send UI commands (open, toast)
+  linear       List, inspect, comment on, and update Linear issues
+  slack        List Slack channels, read history, and post messages
+  grok-bot     Ask configured Grok Bots headlessly and inspect responses
+  browser      Capture browser page screenshots into Clankers
+  clank        Orchestrate multi-provider agent clanks (Claude, Antigravity Gemini 4, Cursor)
 
 OPTIONS:
   -h, --help      Show help (use `clankers <domain> --help` for subcommands)
@@ -73,14 +81,25 @@ USAGE:
 SUBCOMMANDS:
   status       Show team personas status, pending cards, and last tick [--json]
   personas     List team personas [--json]
+  persona      Create, update, or delete a team persona (create|update|delete)
   messages     List team feed messages [--persona <id>] [--limit 20] [--json]
   triggers     List triggers for a persona [<persona>] [--limit 20] [--json]
   post         Post a persona message and/or action card [--persona <id>] [--text <t> | --text-file <p|->] ...
   card-status  Update a card's status <card-id> <pending|started|dismissed|approved> [--chat <id>] [--json]
+  outcomes     Record/update a chat outcome --chat <id> --title <t> --status <started|active|completed|blocked> [--summary <s>] [--card <id>] [--project-name <n>] [--json]
   run          Run a persona or all personas [<persona> | --all] [--json]
   stop         Stop a running persona turn <persona> [--json]
 
 Run `clankers team <subcommand> --help` for details.
+";
+
+const TEAM_PERSONA_HELP: &str = "\
+clankers team persona — Create, update, or delete team personas
+
+USAGE:
+  clankers team persona create --name <n> --role <r> [--prompt <p>|--prompt-file <p|->] [--schedule <mins>] [--runtime <llm|acp|cursor>] [--agent <id>] [--model <m>] [--initials <str>] [--accent <hex>] [--enabled|--disabled] [--json]
+  clankers team persona update <id> [--name <n>] [--role <r>] [--prompt <p>|--prompt-file <p|->] [--schedule <mins>] [--runtime <llm|acp|cursor>] [--agent <id>] [--model <m>] [--enabled|--disabled] [--json]
+  clankers team persona delete <id> [--json]
 ";
 
 const TEAM_POST_HELP: &str = "\
@@ -119,23 +138,35 @@ USAGE:
   clankers chats <subcommand> [options]
 
 SUBCOMMANDS:
-  list      List chats [--project <id>] [--archived] [--limit 30] [--json]
-  get       Get chat details <chat-id> [--json]
-  create    Create a chat [--title t] [--project <id>] [--branch b] [--worktree] [--agent <id>] [--model m] [--prompt <t>|--prompt-file <p|->] [--context-json <json>] [--wait [--timeout 600]] [--json]
-  send      Send a message to a chat <chat-id> (--text <t>|--file <p|->) [--model m] [--agent id] [--context-json <json>] [--wait [--timeout 600]] [--json]
-  messages  List messages in a chat <chat-id> [--limit 20] [--json]
-  diff      Show git diff for a chat workspace <chat-id> [--json]
-  stop      Stop an active chat stream <chat-id> [--json]
+  list           List chats [--project <id>] [--inbox] [--archived] [--limit 30] [--json]
+  get            Get chat details <chat-id> [--json]
+  create         Create a chat [--title t] [--project <id>] [--branch b] [--worktree] [--agent <id>] [--model m] [--inbox] [--inbox-badge <text>] [--inbox-summary <text>] [--prompt <t>|--prompt-file <p|->] [--context-json <json>] [--wait [--timeout 600]] [--json]
+  update         Update a chat <chat-id> [--title <t>] [--pin|--unpin] [--archive|--unarchive] [--model <m>] [--agent <id>] [--branch <b>] [--inbox-state <pending|accepted|dismissed|none>] [--inbox-badge <text>] [--inbox-summary <text>] [--json]
+  delete         Delete a chat <chat-id> [--json]
+  send           Send a message to a chat <chat-id> (--text <t>|--file <p|->) [--model m] [--agent id] [--context-json <json>] [--wait [--timeout 600]] [--json]
+  messages       List messages in a chat <chat-id> [--limit 20] [--json]
+  diff           Show git diff for a chat workspace <chat-id> [--json]
+  handoff        Hand off a chat <chat-id> [--preview] [--title <t>] [--model <m>] [--agent <id>] [--project <id>] [--branch <b>] [--worktree] [--json]
+  guide          Get or generate a change review guide <chat-id> [--generate] [--json]
+  files          List markdown files or read a workspace file <chat-id> [--read <path>] [--json]
+  doc-comments   List or add inline doc comments <chat-id> [--add --path <p> [--quote <q>] --comment <c>] [--path <p>] [--json]
+  context-reset  Reset agent session context for a chat <chat-id> [--json]
+  git-status     Show PR/merge git status across chats [--json]
+  stop           Stop an active chat stream <chat-id> [--json]
 ";
 
 const PROJECTS_HELP: &str = "\
-clankers projects — List projects and git branches
+clankers projects — Manage projects and git branches
 
 USAGE:
   clankers projects <subcommand> [options]
 
 SUBCOMMANDS:
   list                  List configured projects [--json]
+  get <id>              Get project details [--json]
+  create                Create a project --name <n> --path <dir> [--color <hex>] [--description <d>] [--json]
+  update <id>           Update a project [--name <n>] [--path <dir>] [--color <hex>] [--description <d>] [--json]
+  delete <id>           Delete a project [--json]
   branches <project-id> List git branches for a project [--json]
 ";
 
@@ -158,6 +189,77 @@ clankers skills — Inspect available slash skills
 
 USAGE:
   clankers skills list [--chat <id>] [--json]
+";
+
+const SEARCH_HELP: &str = "\
+clankers search — Search chats and messages
+
+USAGE:
+  clankers search <query> [--limit <n>] [--json]
+
+OPTIONS:
+  --limit <n>, -n  Maximum hits per section (chats and messages)
+  --json           Output pretty JSON
+  -h, --help       Show this help
+";
+
+const TERMINALS_HELP: &str = "\
+clankers terminals — Manage interactive PTY terminal sessions
+
+USAGE:
+  clankers terminals <subcommand> [options]
+
+SUBCOMMANDS:
+  list                List terminal sessions [--chat <id>] [--json]
+  create              Create a terminal [--cwd <dir>] [--chat <id>] [--cols <n>] [--rows <n>] [--json]
+  delete <id>         Delete a terminal session [--json]
+  buffer <id>         Read terminal scrollback buffer [--json]
+  input <id>          Send input to a terminal (--text <t> | --file <p|->) [--json]
+";
+
+const APPROVALS_HELP: &str = "\
+clankers approvals — Inspect integration approval requests
+
+USAGE:
+  clankers approvals list [--all] [--json]
+";
+
+const PERMISSIONS_HELP: &str = "\
+clankers permissions — Inspect pending agent tool permission requests
+
+USAGE:
+  clankers permissions list [--json]
+";
+
+const SETTINGS_HELP: &str = "\
+clankers settings — Inspect Clankers app settings
+
+USAGE:
+  clankers settings get [--json]
+";
+
+const USAGE_HELP: &str = "\
+clankers usage — Check provider usage quotas
+
+USAGE:
+  clankers usage [--provider <antigravity|claude>] [--json]
+
+OPTIONS:
+  --provider <p>  Limit to a single provider (antigravity|claude); default queries both
+  --json          Output pretty JSON
+  -h, --help      Show this help
+";
+
+const UI_HELP: &str = "\
+clankers ui — Inspect desktop UI state and drive UI commands
+
+USAGE:
+  clankers ui <subcommand> [options]
+
+SUBCOMMANDS:
+  state   Get current UI state snapshot [--json]
+  open    Open a view <chat|team|clank> [--id <id>] [--drawer <diff|files|docs|linear|clank|none>] [--split <chat-id>] [--json]
+  toast   Show a UI toast notification <message> [--tone <info|success|warning|error>] [--json]
 ";
 
 const LINEAR_HELP: &str = "\
@@ -638,8 +740,49 @@ enum Command {
         persona: String,
         json: bool,
     },
+    TeamPersonaCreate {
+        name: String,
+        role: String,
+        prompt: Option<String>,
+        prompt_file: Option<String>,
+        schedule: Option<i64>,
+        runtime: Option<String>,
+        agent: Option<String>,
+        model: Option<String>,
+        initials: Option<String>,
+        accent: Option<String>,
+        enabled: Option<bool>,
+        json: bool,
+    },
+    TeamPersonaUpdate {
+        id: String,
+        name: Option<String>,
+        role: Option<String>,
+        prompt: Option<String>,
+        prompt_file: Option<String>,
+        schedule: Option<i64>,
+        runtime: Option<String>,
+        agent: Option<String>,
+        model: Option<String>,
+        enabled: Option<bool>,
+        json: bool,
+    },
+    TeamPersonaDelete {
+        id: String,
+        json: bool,
+    },
+    TeamOutcomes {
+        chat: String,
+        title: String,
+        status: String,
+        summary: Option<String>,
+        card: Option<String>,
+        project_name: Option<String>,
+        json: bool,
+    },
     ChatsList {
         project: Option<String>,
+        inbox: bool,
         archived: bool,
         limit: usize,
         json: bool,
@@ -655,11 +798,31 @@ enum Command {
         worktree: bool,
         agent: Option<String>,
         model: Option<String>,
+        inbox: bool,
+        inbox_badge: Option<String>,
+        inbox_summary: Option<String>,
         prompt: Option<String>,
         prompt_file: Option<String>,
         context_json: Option<String>,
         wait: bool,
         timeout: u64,
+        json: bool,
+    },
+    ChatsUpdate {
+        chat_id: String,
+        title: Option<String>,
+        pinned: Option<bool>,
+        archived: Option<bool>,
+        model: Option<String>,
+        agent: Option<String>,
+        branch: Option<String>,
+        inbox_state: Option<Option<String>>,
+        inbox_badge: Option<String>,
+        inbox_summary: Option<String>,
+        json: bool,
+    },
+    ChatsDelete {
+        chat_id: String,
         json: bool,
     },
     ChatsSend {
@@ -682,11 +845,70 @@ enum Command {
         chat_id: String,
         json: bool,
     },
+    ChatsHandoff {
+        chat_id: String,
+        preview: bool,
+        title: Option<String>,
+        model: Option<String>,
+        agent: Option<String>,
+        project: Option<String>,
+        branch: Option<String>,
+        worktree: bool,
+        json: bool,
+    },
+    ChatsGuide {
+        chat_id: String,
+        generate: bool,
+        json: bool,
+    },
+    ChatsFiles {
+        chat_id: String,
+        read: Option<String>,
+        json: bool,
+    },
+    ChatsDocComments {
+        chat_id: String,
+        add: bool,
+        path: Option<String>,
+        quote: Option<String>,
+        comment: Option<String>,
+        json: bool,
+    },
+    ChatsContextReset {
+        chat_id: String,
+        json: bool,
+    },
+    ChatsGitStatus {
+        json: bool,
+    },
     ChatsStop {
         chat_id: String,
         json: bool,
     },
     ProjectsList {
+        json: bool,
+    },
+    ProjectsGet {
+        project_id: String,
+        json: bool,
+    },
+    ProjectsCreate {
+        name: String,
+        path: String,
+        color: Option<String>,
+        description: Option<String>,
+        json: bool,
+    },
+    ProjectsUpdate {
+        project_id: String,
+        name: Option<String>,
+        path: Option<String>,
+        color: Option<String>,
+        description: Option<String>,
+        json: bool,
+    },
+    ProjectsDelete {
+        project_id: String,
         json: bool,
     },
     ProjectsBranches {
@@ -702,6 +924,65 @@ enum Command {
     },
     SkillsList {
         chat: Option<String>,
+        json: bool,
+    },
+    Search {
+        query: String,
+        limit: Option<usize>,
+        json: bool,
+    },
+    TerminalsList {
+        chat: Option<String>,
+        json: bool,
+    },
+    TerminalsCreate {
+        cwd: Option<String>,
+        chat: Option<String>,
+        cols: Option<u16>,
+        rows: Option<u16>,
+        json: bool,
+    },
+    TerminalsDelete {
+        id: String,
+        json: bool,
+    },
+    TerminalsBuffer {
+        id: String,
+        json: bool,
+    },
+    TerminalsInput {
+        id: String,
+        text: Option<String>,
+        file: Option<String>,
+        json: bool,
+    },
+    ApprovalsList {
+        all: bool,
+        json: bool,
+    },
+    PermissionsList {
+        json: bool,
+    },
+    SettingsGet {
+        json: bool,
+    },
+    Usage {
+        provider: Option<String>,
+        json: bool,
+    },
+    UiState {
+        json: bool,
+    },
+    UiOpen {
+        target: String,
+        id: Option<String>,
+        drawer: Option<String>,
+        split: Option<String>,
+        json: bool,
+    },
+    UiToast {
+        message: String,
+        tone: Option<String>,
         json: bool,
     },
 }
@@ -767,6 +1048,13 @@ fn parse_args(raw_args: &[String], default_chat_id: Option<String>) -> Result<Ac
         "agents" => parse_agents(&raw_args[1..]),
         "models" => parse_models(&raw_args[1..]),
         "skills" => parse_skills(&raw_args[1..]),
+        "search" => parse_search(&raw_args[1..]),
+        "terminals" => parse_terminals(&raw_args[1..]),
+        "approvals" => parse_approvals(&raw_args[1..]),
+        "permissions" => parse_permissions(&raw_args[1..]),
+        "settings" => parse_settings(&raw_args[1..]),
+        "usage" => parse_usage(&raw_args[1..]),
+        "ui" => parse_ui(&raw_args[1..]),
         other => Err(format!(
             "Unknown command `{other}`. Run `clankers --help` for available commands."
         )),
@@ -1849,6 +2137,26 @@ fn parse_positive_u64(raw: &str, flag: &str) -> Result<u64, String> {
     Ok(parsed)
 }
 
+fn parse_positive_u16(raw: &str, flag: &str) -> Result<u16, String> {
+    let parsed = raw
+        .parse::<u16>()
+        .map_err(|_| format!("Invalid {flag} `{raw}`: expected positive integer (1..=65535)"))?;
+    if parsed == 0 {
+        return Err(format!("Invalid {flag} `0`: expected positive integer"));
+    }
+    Ok(parsed)
+}
+
+fn parse_non_negative_i64(raw: &str, flag: &str) -> Result<i64, String> {
+    let parsed = raw
+        .parse::<i64>()
+        .map_err(|_| format!("Invalid {flag} `{raw}`: expected non-negative integer"))?;
+    if parsed < 0 {
+        return Err(format!("Invalid {flag} `{raw}`: expected non-negative integer"));
+    }
+    Ok(parsed)
+}
+
 fn parse_trigger(args: &[String]) -> Result<Action, String> {
     if args.is_empty() || has_help_flag(args) || args[0] == "help" {
         return Ok(Action::Help(TRIGGER_HELP));
@@ -2410,8 +2718,333 @@ fn parse_team(args: &[String]) -> Result<Action, String> {
                 })?;
             Ok(Action::Run(Command::TeamStop { persona, json }))
         }
+        "persona" => parse_team_persona(rest),
+        "outcomes" => {
+            if has_help_flag(rest) {
+                return Ok(Action::Help(TEAM_HELP));
+            }
+            let mut chat: Option<String> = None;
+            let mut title: Option<String> = None;
+            let mut status: Option<String> = None;
+            let mut summary: Option<String> = None;
+            let mut card: Option<String> = None;
+            let mut project_name: Option<String> = None;
+            let mut json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let (flag, inline) = split_flag(&rest[i]);
+                match flag {
+                    "--chat" => chat = Some(next_flag_value(rest, &mut i, "--chat", inline)?),
+                    "--title" => title = Some(next_flag_value(rest, &mut i, "--title", inline)?),
+                    "--status" => {
+                        let s = next_flag_value(rest, &mut i, "--status", inline)?;
+                        if !matches!(s.as_str(), "started" | "active" | "completed" | "blocked") {
+                            return Err(format!(
+                                "Invalid --status `{s}` (expected started|active|completed|blocked)."
+                            ));
+                        }
+                        status = Some(s);
+                    }
+                    "--summary" => {
+                        summary = Some(next_flag_value(rest, &mut i, "--summary", inline)?);
+                    }
+                    "--card" => card = Some(next_flag_value(rest, &mut i, "--card", inline)?),
+                    "--project-name" => {
+                        project_name =
+                            Some(next_flag_value(rest, &mut i, "--project-name", inline)?);
+                    }
+                    "--json" if inline.is_none() => json = true,
+                    other => {
+                        return Err(format!(
+                            "Unknown option `{other}` for `clankers team outcomes`."
+                        ));
+                    }
+                }
+                i += 1;
+            }
+            let chat = chat
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| "Missing required --chat <id> for `clankers team outcomes`.".to_string())?;
+            let title = title
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| "Missing required --title <t> for `clankers team outcomes`.".to_string())?;
+            let status = status.ok_or_else(|| {
+                "Missing required --status <started|active|completed|blocked> for `clankers team outcomes`."
+                    .to_string()
+            })?;
+            Ok(Action::Run(Command::TeamOutcomes {
+                chat,
+                title,
+                status,
+                summary,
+                card,
+                project_name,
+                json,
+            }))
+        }
         other => Err(format!(
             "Unknown team subcommand `{other}`. Run `clankers team --help`."
+        )),
+    }
+}
+
+fn parse_team_persona(args: &[String]) -> Result<Action, String> {
+    if args.is_empty() || is_help_flag(&args[0]) || args[0] == "help" {
+        return Ok(Action::Help(TEAM_PERSONA_HELP));
+    }
+    let sub = args[0].as_str();
+    let rest = &args[1..];
+    match sub {
+        "create" => {
+            if has_help_flag(rest) {
+                return Ok(Action::Help(TEAM_PERSONA_HELP));
+            }
+            let mut name: Option<String> = None;
+            let mut role: Option<String> = None;
+            let mut prompt: Option<String> = None;
+            let mut prompt_file: Option<String> = None;
+            let mut schedule: Option<i64> = None;
+            let mut runtime: Option<String> = None;
+            let mut agent: Option<String> = None;
+            let mut model: Option<String> = None;
+            let mut initials: Option<String> = None;
+            let mut accent: Option<String> = None;
+            let mut enabled: Option<bool> = None;
+            let mut json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let (flag, inline) = split_flag(&rest[i]);
+                match flag {
+                    "--name" => name = Some(next_flag_value(rest, &mut i, "--name", inline)?),
+                    "--role" => role = Some(next_flag_value(rest, &mut i, "--role", inline)?),
+                    "--prompt" => prompt = Some(next_flag_value(rest, &mut i, "--prompt", inline)?),
+                    "--prompt-file" => {
+                        prompt_file =
+                            Some(next_flag_value(rest, &mut i, "--prompt-file", inline)?);
+                    }
+                    "--schedule" => {
+                        let v = next_flag_value(rest, &mut i, "--schedule", inline)?;
+                        schedule = Some(parse_non_negative_i64(&v, "--schedule")?);
+                    }
+                    "--runtime" => {
+                        let r = next_flag_value(rest, &mut i, "--runtime", inline)?
+                            .to_ascii_lowercase();
+                        if !matches!(r.as_str(), "llm" | "acp" | "cursor") {
+                            return Err(format!(
+                                "Invalid --runtime `{r}` (expected llm|acp|cursor)."
+                            ));
+                        }
+                        runtime = Some(r);
+                    }
+                    "--agent" => agent = Some(next_flag_value(rest, &mut i, "--agent", inline)?),
+                    "--model" => model = Some(next_flag_value(rest, &mut i, "--model", inline)?),
+                    "--initials" => {
+                        initials = Some(next_flag_value(rest, &mut i, "--initials", inline)?);
+                    }
+                    "--accent" => accent = Some(next_flag_value(rest, &mut i, "--accent", inline)?),
+                    "--enabled" if inline.is_none() => {
+                        if enabled == Some(false) {
+                            return Err("Cannot specify both --enabled and --disabled.".into());
+                        }
+                        enabled = Some(true);
+                    }
+                    "--disabled" if inline.is_none() => {
+                        if enabled == Some(true) {
+                            return Err("Cannot specify both --enabled and --disabled.".into());
+                        }
+                        enabled = Some(false);
+                    }
+                    "--json" if inline.is_none() => json = true,
+                    other => {
+                        return Err(format!(
+                            "Unknown option `{other}` for `clankers team persona create`."
+                        ));
+                    }
+                }
+                i += 1;
+            }
+            if prompt.is_some() && prompt_file.is_some() {
+                return Err("Cannot specify both --prompt and --prompt-file.".into());
+            }
+            let name = name
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| "Missing required --name <n> for `clankers team persona create`.".to_string())?;
+            let role = role
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| "Missing required --role <r> for `clankers team persona create`.".to_string())?;
+            Ok(Action::Run(Command::TeamPersonaCreate {
+                name,
+                role,
+                prompt,
+                prompt_file,
+                schedule,
+                runtime,
+                agent,
+                model,
+                initials,
+                accent,
+                enabled,
+                json,
+            }))
+        }
+        "update" => {
+            if has_help_flag(rest) {
+                return Ok(Action::Help(TEAM_PERSONA_HELP));
+            }
+            let mut id: Option<String> = None;
+            let mut name: Option<String> = None;
+            let mut role: Option<String> = None;
+            let mut prompt: Option<String> = None;
+            let mut prompt_file: Option<String> = None;
+            let mut schedule: Option<i64> = None;
+            let mut runtime: Option<String> = None;
+            let mut agent: Option<String> = None;
+            let mut model: Option<String> = None;
+            let mut enabled: Option<bool> = None;
+            let mut json = false;
+            let mut after_dd = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let arg = &rest[i];
+                if !after_dd && arg == "--" {
+                    after_dd = true;
+                    i += 1;
+                    continue;
+                }
+                if !after_dd && arg.starts_with('-') {
+                    let (flag, inline) = split_flag(arg);
+                    match flag {
+                        "--name" => name = Some(next_flag_value(rest, &mut i, "--name", inline)?),
+                        "--role" => role = Some(next_flag_value(rest, &mut i, "--role", inline)?),
+                        "--prompt" => {
+                            prompt = Some(next_flag_value(rest, &mut i, "--prompt", inline)?);
+                        }
+                        "--prompt-file" => {
+                            prompt_file =
+                                Some(next_flag_value(rest, &mut i, "--prompt-file", inline)?);
+                        }
+                        "--schedule" => {
+                            let v = next_flag_value(rest, &mut i, "--schedule", inline)?;
+                            schedule = Some(parse_non_negative_i64(&v, "--schedule")?);
+                        }
+                        "--runtime" => {
+                            let r = next_flag_value(rest, &mut i, "--runtime", inline)?
+                                .to_ascii_lowercase();
+                            if !matches!(r.as_str(), "llm" | "acp" | "cursor") {
+                                return Err(format!(
+                                    "Invalid --runtime `{r}` (expected llm|acp|cursor)."
+                                ));
+                            }
+                            runtime = Some(r);
+                        }
+                        "--agent" => {
+                            agent = Some(next_flag_value(rest, &mut i, "--agent", inline)?);
+                        }
+                        "--model" => {
+                            model = Some(next_flag_value(rest, &mut i, "--model", inline)?);
+                        }
+                        "--enabled" if inline.is_none() => {
+                            if enabled == Some(false) {
+                                return Err("Cannot specify both --enabled and --disabled.".into());
+                            }
+                            enabled = Some(true);
+                        }
+                        "--disabled" if inline.is_none() => {
+                            if enabled == Some(true) {
+                                return Err("Cannot specify both --enabled and --disabled.".into());
+                            }
+                            enabled = Some(false);
+                        }
+                        "--json" if inline.is_none() => json = true,
+                        other => {
+                            return Err(format!(
+                                "Unknown option `{other}` for `clankers team persona update`."
+                            ));
+                        }
+                    }
+                } else if id.is_none() {
+                    id = Some(arg.clone());
+                } else {
+                    return Err(format!(
+                        "Unexpected positional argument `{arg}` for `clankers team persona update`."
+                    ));
+                }
+                i += 1;
+            }
+            if prompt.is_some() && prompt_file.is_some() {
+                return Err("Cannot specify both --prompt and --prompt-file.".into());
+            }
+            let id = id
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    "Missing required <id>. Usage: clankers team persona update <id> [options]"
+                        .to_string()
+                })?;
+            let has_any = name.is_some()
+                || role.is_some()
+                || prompt.is_some()
+                || prompt_file.is_some()
+                || schedule.is_some()
+                || runtime.is_some()
+                || agent.is_some()
+                || model.is_some()
+                || enabled.is_some();
+            if !has_any {
+                return Err(
+                    "At least one field to update is required for `clankers team persona update`."
+                        .into(),
+                );
+            }
+            Ok(Action::Run(Command::TeamPersonaUpdate {
+                id,
+                name,
+                role,
+                prompt,
+                prompt_file,
+                schedule,
+                runtime,
+                agent,
+                model,
+                enabled,
+                json,
+            }))
+        }
+        "delete" => {
+            if has_help_flag(rest) {
+                return Ok(Action::Help(TEAM_PERSONA_HELP));
+            }
+            let mut id: Option<String> = None;
+            let mut json = false;
+            let mut after_dd = false;
+            for arg in rest {
+                if !after_dd && arg == "--" {
+                    after_dd = true;
+                    continue;
+                }
+                if !after_dd && arg == "--json" {
+                    json = true;
+                } else if !after_dd && arg.starts_with('-') {
+                    return Err(format!(
+                        "Unknown option `{arg}` for `clankers team persona delete`."
+                    ));
+                } else if id.is_none() {
+                    id = Some(arg.clone());
+                } else {
+                    return Err(format!(
+                        "Unexpected positional argument `{arg}` for `clankers team persona delete`."
+                    ));
+                }
+            }
+            let id = id
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    "Missing required <id>. Usage: clankers team persona delete <id> [--json]"
+                        .to_string()
+                })?;
+            Ok(Action::Run(Command::TeamPersonaDelete { id, json }))
+        }
+        other => Err(format!(
+            "Unknown team persona subcommand `{other}`. Expected create|update|delete."
         )),
     }
 }
@@ -2428,6 +3061,7 @@ fn parse_chats(args: &[String]) -> Result<Action, String> {
                 return Ok(Action::Help(CHATS_HELP));
             }
             let mut project: Option<String> = None;
+            let mut inbox = false;
             let mut archived = false;
             let mut limit: usize = 30;
             let mut json = false;
@@ -2438,6 +3072,7 @@ fn parse_chats(args: &[String]) -> Result<Action, String> {
                     "--project" => {
                         project = Some(next_flag_value(rest, &mut i, "--project", inline)?);
                     }
+                    "--inbox" if inline.is_none() => inbox = true,
                     "--archived" if inline.is_none() => archived = true,
                     "--limit" | "-n" => {
                         let v = next_flag_value(rest, &mut i, "--limit", inline)?;
@@ -2454,12 +3089,13 @@ fn parse_chats(args: &[String]) -> Result<Action, String> {
             }
             Ok(Action::Run(Command::ChatsList {
                 project,
+                inbox,
                 archived,
                 limit,
                 json,
             }))
         }
-        "get" | "diff" | "stop" => {
+        "get" | "diff" | "stop" | "delete" | "context-reset" => {
             if has_help_flag(rest) {
                 return Ok(Action::Help(CHATS_HELP));
             }
@@ -2494,7 +3130,408 @@ fn parse_chats(args: &[String]) -> Result<Action, String> {
                 "get" => Command::ChatsGet { chat_id, json },
                 "diff" => Command::ChatsDiff { chat_id, json },
                 "stop" => Command::ChatsStop { chat_id, json },
+                "delete" => Command::ChatsDelete { chat_id, json },
+                "context-reset" => Command::ChatsContextReset { chat_id, json },
                 _ => unreachable!(),
+            }))
+        }
+        "git-status" => {
+            if has_help_flag(rest) {
+                return Ok(Action::Help(CHATS_HELP));
+            }
+            let mut json = false;
+            for arg in rest {
+                if arg == "--json" {
+                    json = true;
+                } else {
+                    return Err(format!(
+                        "Unexpected argument `{arg}` for `clankers chats git-status`."
+                    ));
+                }
+            }
+            Ok(Action::Run(Command::ChatsGitStatus { json }))
+        }
+        "update" => {
+            if has_help_flag(rest) {
+                return Ok(Action::Help(CHATS_HELP));
+            }
+            let mut chat_id: Option<String> = None;
+            let mut title: Option<String> = None;
+            let mut pinned: Option<bool> = None;
+            let mut archived: Option<bool> = None;
+            let mut model: Option<String> = None;
+            let mut agent: Option<String> = None;
+            let mut branch: Option<String> = None;
+            let mut inbox_state: Option<Option<String>> = None;
+            let mut inbox_badge: Option<String> = None;
+            let mut inbox_summary: Option<String> = None;
+            let mut json = false;
+            let mut after_dd = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let arg = &rest[i];
+                if !after_dd && arg == "--" {
+                    after_dd = true;
+                    i += 1;
+                    continue;
+                }
+                if !after_dd && arg.starts_with('-') {
+                    let (flag, inline) = split_flag(arg);
+                    match flag {
+                        "--title" => {
+                            title = Some(next_flag_value(rest, &mut i, "--title", inline)?);
+                        }
+                        "--pin" if inline.is_none() => {
+                            if pinned == Some(false) {
+                                return Err("Cannot specify both --pin and --unpin.".into());
+                            }
+                            pinned = Some(true);
+                        }
+                        "--unpin" if inline.is_none() => {
+                            if pinned == Some(true) {
+                                return Err("Cannot specify both --pin and --unpin.".into());
+                            }
+                            pinned = Some(false);
+                        }
+                        "--archive" if inline.is_none() => {
+                            if archived == Some(false) {
+                                return Err("Cannot specify both --archive and --unarchive.".into());
+                            }
+                            archived = Some(true);
+                        }
+                        "--unarchive" if inline.is_none() => {
+                            if archived == Some(true) {
+                                return Err("Cannot specify both --archive and --unarchive.".into());
+                            }
+                            archived = Some(false);
+                        }
+                        "--model" => {
+                            model = Some(next_flag_value(rest, &mut i, "--model", inline)?);
+                        }
+                        "--agent" => {
+                            agent = Some(next_flag_value(rest, &mut i, "--agent", inline)?);
+                        }
+                        "--branch" => {
+                            branch = Some(next_flag_value(rest, &mut i, "--branch", inline)?);
+                        }
+                        "--inbox-state" => {
+                            let raw = next_flag_value(rest, &mut i, "--inbox-state", inline)?
+                                .to_ascii_lowercase();
+                            match raw.as_str() {
+                                "pending" | "accepted" | "dismissed" => {
+                                    inbox_state = Some(Some(raw));
+                                }
+                                "none" => {
+                                    inbox_state = Some(None);
+                                }
+                                _ => {
+                                    return Err(format!(
+                                        "Invalid --inbox-state `{raw}` (expected pending|accepted|dismissed|none)."
+                                    ));
+                                }
+                            }
+                        }
+                        "--inbox-badge" => {
+                            inbox_badge =
+                                Some(next_flag_value(rest, &mut i, "--inbox-badge", inline)?);
+                        }
+                        "--inbox-summary" => {
+                            inbox_summary =
+                                Some(next_flag_value(rest, &mut i, "--inbox-summary", inline)?);
+                        }
+                        "--json" if inline.is_none() => json = true,
+                        other => {
+                            return Err(format!(
+                                "Unknown option `{other}` for `clankers chats update`."
+                            ));
+                        }
+                    }
+                } else if chat_id.is_none() {
+                    chat_id = Some(arg.clone());
+                } else {
+                    return Err(format!(
+                        "Unexpected positional argument `{arg}` for `clankers chats update`."
+                    ));
+                }
+                i += 1;
+            }
+            let chat_id = chat_id
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    "Missing required <chat-id>. Usage: clankers chats update <chat-id> [options]"
+                        .to_string()
+                })?;
+            let has_any = title.is_some()
+                || pinned.is_some()
+                || archived.is_some()
+                || model.is_some()
+                || agent.is_some()
+                || branch.is_some()
+                || inbox_state.is_some()
+                || inbox_badge.is_some()
+                || inbox_summary.is_some();
+            if !has_any {
+                return Err(
+                    "At least one field to update is required for `clankers chats update`.".into(),
+                );
+            }
+            Ok(Action::Run(Command::ChatsUpdate {
+                chat_id,
+                title,
+                pinned,
+                archived,
+                model,
+                agent,
+                branch,
+                inbox_state,
+                inbox_badge,
+                inbox_summary,
+                json,
+            }))
+        }
+        "handoff" => {
+            if has_help_flag(rest) {
+                return Ok(Action::Help(CHATS_HELP));
+            }
+            let mut chat_id: Option<String> = None;
+            let mut preview = false;
+            let mut title: Option<String> = None;
+            let mut model: Option<String> = None;
+            let mut agent: Option<String> = None;
+            let mut project: Option<String> = None;
+            let mut branch: Option<String> = None;
+            let mut worktree = false;
+            let mut json = false;
+            let mut after_dd = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let arg = &rest[i];
+                if !after_dd && arg == "--" {
+                    after_dd = true;
+                    i += 1;
+                    continue;
+                }
+                if !after_dd && arg.starts_with('-') {
+                    let (flag, inline) = split_flag(arg);
+                    match flag {
+                        "--preview" if inline.is_none() => preview = true,
+                        "--title" => {
+                            title = Some(next_flag_value(rest, &mut i, "--title", inline)?);
+                        }
+                        "--model" => {
+                            model = Some(next_flag_value(rest, &mut i, "--model", inline)?);
+                        }
+                        "--agent" => {
+                            agent = Some(next_flag_value(rest, &mut i, "--agent", inline)?);
+                        }
+                        "--project" => {
+                            project = Some(next_flag_value(rest, &mut i, "--project", inline)?);
+                        }
+                        "--branch" => {
+                            branch = Some(next_flag_value(rest, &mut i, "--branch", inline)?);
+                        }
+                        "--worktree" if inline.is_none() => worktree = true,
+                        "--json" if inline.is_none() => json = true,
+                        other => {
+                            return Err(format!(
+                                "Unknown option `{other}` for `clankers chats handoff`."
+                            ));
+                        }
+                    }
+                } else if chat_id.is_none() {
+                    chat_id = Some(arg.clone());
+                } else {
+                    return Err(format!(
+                        "Unexpected positional argument `{arg}` for `clankers chats handoff`."
+                    ));
+                }
+                i += 1;
+            }
+            let chat_id = chat_id
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    "Missing required <chat-id>. Usage: clankers chats handoff <chat-id> [--preview] [options]"
+                        .to_string()
+                })?;
+            Ok(Action::Run(Command::ChatsHandoff {
+                chat_id,
+                preview,
+                title,
+                model,
+                agent,
+                project,
+                branch,
+                worktree,
+                json,
+            }))
+        }
+        "guide" => {
+            if has_help_flag(rest) {
+                return Ok(Action::Help(CHATS_HELP));
+            }
+            let mut chat_id: Option<String> = None;
+            let mut generate = false;
+            let mut json = false;
+            let mut after_dd = false;
+            for arg in rest {
+                if !after_dd && arg == "--" {
+                    after_dd = true;
+                    continue;
+                }
+                if !after_dd && arg == "--generate" {
+                    generate = true;
+                } else if !after_dd && arg == "--json" {
+                    json = true;
+                } else if !after_dd && arg.starts_with('-') {
+                    return Err(format!(
+                        "Unknown option `{arg}` for `clankers chats guide`."
+                    ));
+                } else if chat_id.is_none() {
+                    chat_id = Some(arg.clone());
+                } else {
+                    return Err(format!(
+                        "Unexpected positional argument `{arg}` for `clankers chats guide`."
+                    ));
+                }
+            }
+            let chat_id = chat_id
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    "Missing required <chat-id>. Usage: clankers chats guide <chat-id> [--generate] [--json]"
+                        .to_string()
+                })?;
+            Ok(Action::Run(Command::ChatsGuide {
+                chat_id,
+                generate,
+                json,
+            }))
+        }
+        "files" => {
+            if has_help_flag(rest) {
+                return Ok(Action::Help(CHATS_HELP));
+            }
+            let mut chat_id: Option<String> = None;
+            let mut read: Option<String> = None;
+            let mut json = false;
+            let mut after_dd = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let arg = &rest[i];
+                if !after_dd && arg == "--" {
+                    after_dd = true;
+                    i += 1;
+                    continue;
+                }
+                if !after_dd && arg.starts_with('-') {
+                    let (flag, inline) = split_flag(arg);
+                    match flag {
+                        "--read" => {
+                            read = Some(next_flag_value(rest, &mut i, "--read", inline)?);
+                        }
+                        "--json" if inline.is_none() => json = true,
+                        other => {
+                            return Err(format!(
+                                "Unknown option `{other}` for `clankers chats files`."
+                            ));
+                        }
+                    }
+                } else if chat_id.is_none() {
+                    chat_id = Some(arg.clone());
+                } else {
+                    return Err(format!(
+                        "Unexpected positional argument `{arg}` for `clankers chats files`."
+                    ));
+                }
+                i += 1;
+            }
+            let chat_id = chat_id
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    "Missing required <chat-id>. Usage: clankers chats files <chat-id> [--read <path>] [--json]"
+                        .to_string()
+                })?;
+            if let Some(ref p) = read {
+                if p.trim().is_empty() {
+                    return Err("--read requires a non-empty path.".into());
+                }
+            }
+            Ok(Action::Run(Command::ChatsFiles {
+                chat_id,
+                read,
+                json,
+            }))
+        }
+        "doc-comments" => {
+            if has_help_flag(rest) {
+                return Ok(Action::Help(CHATS_HELP));
+            }
+            let mut chat_id: Option<String> = None;
+            let mut add = false;
+            let mut path: Option<String> = None;
+            let mut quote: Option<String> = None;
+            let mut comment: Option<String> = None;
+            let mut json = false;
+            let mut after_dd = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let arg = &rest[i];
+                if !after_dd && arg == "--" {
+                    after_dd = true;
+                    i += 1;
+                    continue;
+                }
+                if !after_dd && arg.starts_with('-') {
+                    let (flag, inline) = split_flag(arg);
+                    match flag {
+                        "--add" if inline.is_none() => add = true,
+                        "--path" => {
+                            path = Some(next_flag_value(rest, &mut i, "--path", inline)?);
+                        }
+                        "--quote" => {
+                            quote = Some(next_flag_value(rest, &mut i, "--quote", inline)?);
+                        }
+                        "--comment" => {
+                            comment = Some(next_flag_value(rest, &mut i, "--comment", inline)?);
+                        }
+                        "--json" if inline.is_none() => json = true,
+                        other => {
+                            return Err(format!(
+                                "Unknown option `{other}` for `clankers chats doc-comments`."
+                            ));
+                        }
+                    }
+                } else if chat_id.is_none() {
+                    chat_id = Some(arg.clone());
+                } else {
+                    return Err(format!(
+                        "Unexpected positional argument `{arg}` for `clankers chats doc-comments`."
+                    ));
+                }
+                i += 1;
+            }
+            let chat_id = chat_id
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    "Missing required <chat-id>. Usage: clankers chats doc-comments <chat-id> [--add --path <p> --quote <q> --comment <c>] [--json]"
+                        .to_string()
+                })?;
+            if add {
+                if path.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                    return Err("--add requires --path <p>.".into());
+                }
+                if comment.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                    return Err("--add requires --comment <c>.".into());
+                }
+            } else if quote.is_some() || comment.is_some() {
+                return Err("--quote and --comment require --add.".into());
+            }
+            Ok(Action::Run(Command::ChatsDocComments {
+                chat_id,
+                add,
+                path,
+                quote,
+                comment,
+                json,
             }))
         }
         "messages" => {
@@ -2558,6 +3595,9 @@ fn parse_chats(args: &[String]) -> Result<Action, String> {
             let mut worktree = false;
             let mut agent: Option<String> = None;
             let mut model: Option<String> = None;
+            let mut inbox = false;
+            let mut inbox_badge: Option<String> = None;
+            let mut inbox_summary: Option<String> = None;
             let mut prompt: Option<String> = None;
             let mut prompt_file: Option<String> = None;
             let mut context_json: Option<String> = None;
@@ -2576,6 +3616,15 @@ fn parse_chats(args: &[String]) -> Result<Action, String> {
                     "--worktree" if inline.is_none() => worktree = true,
                     "--agent" => agent = Some(next_flag_value(rest, &mut i, "--agent", inline)?),
                     "--model" => model = Some(next_flag_value(rest, &mut i, "--model", inline)?),
+                    "--inbox" if inline.is_none() => inbox = true,
+                    "--inbox-badge" => {
+                        inbox_badge =
+                            Some(next_flag_value(rest, &mut i, "--inbox-badge", inline)?);
+                    }
+                    "--inbox-summary" => {
+                        inbox_summary =
+                            Some(next_flag_value(rest, &mut i, "--inbox-summary", inline)?);
+                    }
                     "--prompt" => prompt = Some(next_flag_value(rest, &mut i, "--prompt", inline)?),
                     "--prompt-file" => {
                         prompt_file = Some(next_flag_value(rest, &mut i, "--prompt-file", inline)?);
@@ -2611,6 +3660,9 @@ fn parse_chats(args: &[String]) -> Result<Action, String> {
                 worktree,
                 agent,
                 model,
+                inbox,
+                inbox_badge,
+                inbox_summary,
                 prompt,
                 prompt_file,
                 context_json,
@@ -2730,7 +3782,7 @@ fn parse_projects(args: &[String]) -> Result<Action, String> {
             }
             Ok(Action::Run(Command::ProjectsList { json }))
         }
-        "branches" => {
+        "get" | "delete" | "branches" => {
             if has_help_flag(rest) {
                 return Ok(Action::Help(PROJECTS_HELP));
             }
@@ -2746,23 +3798,137 @@ fn parse_projects(args: &[String]) -> Result<Action, String> {
                     json = true;
                 } else if !after_dd && arg.starts_with('-') {
                     return Err(format!(
-                        "Unknown option `{arg}` for `clankers projects branches`."
+                        "Unknown option `{arg}` for `clankers projects {sub}`."
                     ));
                 } else if project_id.is_none() {
                     project_id = Some(arg.clone());
                 } else {
                     return Err(format!(
-                        "Unexpected positional argument `{arg}` for `clankers projects branches`."
+                        "Unexpected positional argument `{arg}` for `clankers projects {sub}`."
                     ));
                 }
             }
             let project_id = project_id
                 .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| {
-                    "Missing required <project-id>. Usage: clankers projects branches <project-id> [--json]"
+                    format!("Missing required <project-id>. Usage: clankers projects {sub} <project-id> [--json]")
+                })?;
+            Ok(Action::Run(match sub {
+                "get" => Command::ProjectsGet { project_id, json },
+                "delete" => Command::ProjectsDelete { project_id, json },
+                "branches" => Command::ProjectsBranches { project_id, json },
+                _ => unreachable!(),
+            }))
+        }
+        "create" => {
+            if has_help_flag(rest) {
+                return Ok(Action::Help(PROJECTS_HELP));
+            }
+            let mut name: Option<String> = None;
+            let mut path: Option<String> = None;
+            let mut color: Option<String> = None;
+            let mut description: Option<String> = None;
+            let mut json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let (flag, inline) = split_flag(&rest[i]);
+                match flag {
+                    "--name" => name = Some(next_flag_value(rest, &mut i, "--name", inline)?),
+                    "--path" => path = Some(next_flag_value(rest, &mut i, "--path", inline)?),
+                    "--color" => color = Some(next_flag_value(rest, &mut i, "--color", inline)?),
+                    "--description" => {
+                        description = Some(next_flag_value(rest, &mut i, "--description", inline)?);
+                    }
+                    "--json" if inline.is_none() => json = true,
+                    other => {
+                        return Err(format!(
+                            "Unknown option `{other}` for `clankers projects create`."
+                        ));
+                    }
+                }
+                i += 1;
+            }
+            let name = name
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| "Missing required --name <n> for `clankers projects create`.".to_string())?;
+            let path = path
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| "Missing required --path <dir> for `clankers projects create`.".to_string())?;
+            Ok(Action::Run(Command::ProjectsCreate {
+                name,
+                path,
+                color,
+                description,
+                json,
+            }))
+        }
+        "update" => {
+            if has_help_flag(rest) {
+                return Ok(Action::Help(PROJECTS_HELP));
+            }
+            let mut project_id: Option<String> = None;
+            let mut name: Option<String> = None;
+            let mut path: Option<String> = None;
+            let mut color: Option<String> = None;
+            let mut description: Option<String> = None;
+            let mut json = false;
+            let mut after_dd = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let arg = &rest[i];
+                if !after_dd && arg == "--" {
+                    after_dd = true;
+                    i += 1;
+                    continue;
+                }
+                if !after_dd && arg.starts_with('-') {
+                    let (flag, inline) = split_flag(arg);
+                    match flag {
+                        "--name" => name = Some(next_flag_value(rest, &mut i, "--name", inline)?),
+                        "--path" => path = Some(next_flag_value(rest, &mut i, "--path", inline)?),
+                        "--color" => {
+                            color = Some(next_flag_value(rest, &mut i, "--color", inline)?);
+                        }
+                        "--description" => {
+                            description =
+                                Some(next_flag_value(rest, &mut i, "--description", inline)?);
+                        }
+                        "--json" if inline.is_none() => json = true,
+                        other => {
+                            return Err(format!(
+                                "Unknown option `{other}` for `clankers projects update`."
+                            ));
+                        }
+                    }
+                } else if project_id.is_none() {
+                    project_id = Some(arg.clone());
+                } else {
+                    return Err(format!(
+                        "Unexpected positional argument `{arg}` for `clankers projects update`."
+                    ));
+                }
+                i += 1;
+            }
+            let project_id = project_id
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    "Missing required <id>. Usage: clankers projects update <id> [options]"
                         .to_string()
                 })?;
-            Ok(Action::Run(Command::ProjectsBranches { project_id, json }))
+            if name.is_none() && path.is_none() && color.is_none() && description.is_none() {
+                return Err(
+                    "At least one of --name, --path, --color, or --description is required for `clankers projects update`."
+                        .into(),
+                );
+            }
+            Ok(Action::Run(Command::ProjectsUpdate {
+                project_id,
+                name,
+                path,
+                color,
+                description,
+                json,
+            }))
         }
         other => Err(format!(
             "Unknown projects subcommand `{other}`. Run `clankers projects --help`."
@@ -2862,6 +4028,503 @@ fn parse_skills(args: &[String]) -> Result<Action, String> {
         }
         other => Err(format!(
             "Unknown skills subcommand `{other}`. Run `clankers skills --help`."
+        )),
+    }
+}
+
+fn parse_search(args: &[String]) -> Result<Action, String> {
+    if args.is_empty() || has_help_flag(args) {
+        return Ok(Action::Help(SEARCH_HELP));
+    }
+    let mut query: Option<String> = None;
+    let mut limit: Option<usize> = None;
+    let mut json = false;
+    let mut after_dd = false;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if !after_dd && arg == "--" {
+            after_dd = true;
+            i += 1;
+            continue;
+        }
+        if !after_dd && arg.starts_with('-') {
+            let (flag, inline) = split_flag(arg);
+            match flag {
+                "--limit" | "-n" => {
+                    let v = next_flag_value(args, &mut i, "--limit", inline)?;
+                    limit = Some(parse_positive_usize(&v, "--limit")?);
+                }
+                "--json" if inline.is_none() => json = true,
+                other => {
+                    return Err(format!(
+                        "Unknown option `{other}` for `clankers search`. Run `clankers search --help`."
+                    ));
+                }
+            }
+        } else if query.is_none() {
+            query = Some(arg.clone());
+        } else {
+            return Err(format!(
+                "Unexpected positional argument `{arg}` for `clankers search`."
+            ));
+        }
+        i += 1;
+    }
+    let query = query
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
+            "Missing required <query>. Usage: clankers search <query> [--limit <n>] [--json]"
+                .to_string()
+        })?;
+    Ok(Action::Run(Command::Search { query, limit, json }))
+}
+
+fn parse_terminals(args: &[String]) -> Result<Action, String> {
+    if args.is_empty() || is_help_flag(&args[0]) || args[0] == "help" {
+        return Ok(Action::Help(TERMINALS_HELP));
+    }
+    let sub = args[0].as_str();
+    let rest = &args[1..];
+    match sub {
+        "list" => {
+            if has_help_flag(rest) {
+                return Ok(Action::Help(TERMINALS_HELP));
+            }
+            let mut chat: Option<String> = None;
+            let mut json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let (flag, inline) = split_flag(&rest[i]);
+                match flag {
+                    "--chat" => chat = Some(next_flag_value(rest, &mut i, "--chat", inline)?),
+                    "--json" if inline.is_none() => json = true,
+                    other => {
+                        return Err(format!(
+                            "Unknown option `{other}` for `clankers terminals list`."
+                        ));
+                    }
+                }
+                i += 1;
+            }
+            Ok(Action::Run(Command::TerminalsList { chat, json }))
+        }
+        "create" => {
+            if has_help_flag(rest) {
+                return Ok(Action::Help(TERMINALS_HELP));
+            }
+            let mut cwd: Option<String> = None;
+            let mut chat: Option<String> = None;
+            let mut cols: Option<u16> = None;
+            let mut rows: Option<u16> = None;
+            let mut json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let (flag, inline) = split_flag(&rest[i]);
+                match flag {
+                    "--cwd" => cwd = Some(next_flag_value(rest, &mut i, "--cwd", inline)?),
+                    "--chat" => chat = Some(next_flag_value(rest, &mut i, "--chat", inline)?),
+                    "--cols" => {
+                        let v = next_flag_value(rest, &mut i, "--cols", inline)?;
+                        cols = Some(parse_positive_u16(&v, "--cols")?);
+                    }
+                    "--rows" => {
+                        let v = next_flag_value(rest, &mut i, "--rows", inline)?;
+                        rows = Some(parse_positive_u16(&v, "--rows")?);
+                    }
+                    "--json" if inline.is_none() => json = true,
+                    other => {
+                        return Err(format!(
+                            "Unknown option `{other}` for `clankers terminals create`."
+                        ));
+                    }
+                }
+                i += 1;
+            }
+            Ok(Action::Run(Command::TerminalsCreate {
+                cwd,
+                chat,
+                cols,
+                rows,
+                json,
+            }))
+        }
+        "delete" | "buffer" => {
+            if has_help_flag(rest) {
+                return Ok(Action::Help(TERMINALS_HELP));
+            }
+            let mut id: Option<String> = None;
+            let mut json = false;
+            let mut after_dd = false;
+            for arg in rest {
+                if !after_dd && arg == "--" {
+                    after_dd = true;
+                    continue;
+                }
+                if !after_dd && arg == "--json" {
+                    json = true;
+                } else if !after_dd && arg.starts_with('-') {
+                    return Err(format!(
+                        "Unknown option `{arg}` for `clankers terminals {sub}`."
+                    ));
+                } else if id.is_none() {
+                    id = Some(arg.clone());
+                } else {
+                    return Err(format!(
+                        "Unexpected positional argument `{arg}` for `clankers terminals {sub}`."
+                    ));
+                }
+            }
+            let id = id
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    format!("Missing required <id>. Usage: clankers terminals {sub} <id> [--json]")
+                })?;
+            Ok(Action::Run(match sub {
+                "delete" => Command::TerminalsDelete { id, json },
+                "buffer" => Command::TerminalsBuffer { id, json },
+                _ => unreachable!(),
+            }))
+        }
+        "input" => {
+            if has_help_flag(rest) {
+                return Ok(Action::Help(TERMINALS_HELP));
+            }
+            let mut id: Option<String> = None;
+            let mut text: Option<String> = None;
+            let mut file: Option<String> = None;
+            let mut json = false;
+            let mut after_dd = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let arg = &rest[i];
+                if !after_dd && arg == "--" {
+                    after_dd = true;
+                    i += 1;
+                    continue;
+                }
+                if !after_dd && arg.starts_with('-') {
+                    let (flag, inline) = split_flag(arg);
+                    match flag {
+                        "--text" => text = Some(next_flag_value(rest, &mut i, "--text", inline)?),
+                        "--file" => file = Some(next_flag_value(rest, &mut i, "--file", inline)?),
+                        "--json" if inline.is_none() => json = true,
+                        other => {
+                            return Err(format!(
+                                "Unknown option `{other}` for `clankers terminals input`."
+                            ));
+                        }
+                    }
+                } else if id.is_none() {
+                    id = Some(arg.clone());
+                } else {
+                    return Err(format!(
+                        "Unexpected positional argument `{arg}` for `clankers terminals input`."
+                    ));
+                }
+                i += 1;
+            }
+            let id = id
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    "Missing required <id>. Usage: clankers terminals input <id> (--text <t> | --file <p|->) [--json]"
+                        .to_string()
+                })?;
+            if text.is_some() && file.is_some() {
+                return Err("Cannot specify both --text and --file.".into());
+            }
+            if text.is_none() && file.is_none() {
+                return Err("Missing required --text <t> or --file <p|->.".into());
+            }
+            Ok(Action::Run(Command::TerminalsInput {
+                id,
+                text,
+                file,
+                json,
+            }))
+        }
+        other => Err(format!(
+            "Unknown terminals subcommand `{other}`. Run `clankers terminals --help`."
+        )),
+    }
+}
+
+fn parse_approvals(args: &[String]) -> Result<Action, String> {
+    if args.is_empty() || is_help_flag(&args[0]) || args[0] == "help" {
+        return Ok(Action::Help(APPROVALS_HELP));
+    }
+    let sub = args[0].as_str();
+    let rest = &args[1..];
+    match sub {
+        "list" => {
+            if has_help_flag(rest) {
+                return Ok(Action::Help(APPROVALS_HELP));
+            }
+            let mut all = false;
+            let mut json = false;
+            for arg in rest {
+                match arg.as_str() {
+                    "--all" => all = true,
+                    "--json" => json = true,
+                    other => {
+                        return Err(format!(
+                            "Unexpected argument `{other}` for `clankers approvals list`."
+                        ));
+                    }
+                }
+            }
+            Ok(Action::Run(Command::ApprovalsList { all, json }))
+        }
+        other => Err(format!(
+            "Unknown approvals subcommand `{other}`. Run `clankers approvals --help`."
+        )),
+    }
+}
+
+fn parse_permissions(args: &[String]) -> Result<Action, String> {
+    if args.is_empty() || is_help_flag(&args[0]) || args[0] == "help" {
+        return Ok(Action::Help(PERMISSIONS_HELP));
+    }
+    let sub = args[0].as_str();
+    let rest = &args[1..];
+    match sub {
+        "list" => {
+            if has_help_flag(rest) {
+                return Ok(Action::Help(PERMISSIONS_HELP));
+            }
+            let mut json = false;
+            for arg in rest {
+                if arg == "--json" {
+                    json = true;
+                } else {
+                    return Err(format!(
+                        "Unexpected argument `{arg}` for `clankers permissions list`."
+                    ));
+                }
+            }
+            Ok(Action::Run(Command::PermissionsList { json }))
+        }
+        other => Err(format!(
+            "Unknown permissions subcommand `{other}`. Run `clankers permissions --help`."
+        )),
+    }
+}
+
+fn parse_settings(args: &[String]) -> Result<Action, String> {
+    if args.is_empty() || is_help_flag(&args[0]) || args[0] == "help" {
+        return Ok(Action::Help(SETTINGS_HELP));
+    }
+    let sub = args[0].as_str();
+    let rest = &args[1..];
+    match sub {
+        "get" => {
+            if has_help_flag(rest) {
+                return Ok(Action::Help(SETTINGS_HELP));
+            }
+            let mut json = false;
+            for arg in rest {
+                if arg == "--json" {
+                    json = true;
+                } else {
+                    return Err(format!(
+                        "Unexpected argument `{arg}` for `clankers settings get`."
+                    ));
+                }
+            }
+            Ok(Action::Run(Command::SettingsGet { json }))
+        }
+        other => Err(format!(
+            "Unknown settings subcommand `{other}`. Run `clankers settings --help`."
+        )),
+    }
+}
+
+fn parse_usage(args: &[String]) -> Result<Action, String> {
+    if has_help_flag(args) || args.first().map(String::as_str) == Some("help") {
+        return Ok(Action::Help(USAGE_HELP));
+    }
+    let mut provider: Option<String> = None;
+    let mut json = false;
+    let mut i = 0;
+    while i < args.len() {
+        let (flag, inline) = split_flag(&args[i]);
+        match flag {
+            "--provider" => {
+                let p = next_flag_value(args, &mut i, "--provider", inline)?.to_ascii_lowercase();
+                if !matches!(p.as_str(), "antigravity" | "claude") {
+                    return Err(format!(
+                        "Invalid --provider `{p}` (expected antigravity|claude)."
+                    ));
+                }
+                provider = Some(p);
+            }
+            "--json" if inline.is_none() => json = true,
+            other => {
+                return Err(format!(
+                    "Unknown option `{other}` for `clankers usage`. Run `clankers usage --help`."
+                ));
+            }
+        }
+        i += 1;
+    }
+    Ok(Action::Run(Command::Usage { provider, json }))
+}
+
+fn parse_ui(args: &[String]) -> Result<Action, String> {
+    if args.is_empty() || is_help_flag(&args[0]) || args[0] == "help" {
+        return Ok(Action::Help(UI_HELP));
+    }
+    let sub = args[0].as_str();
+    let rest = &args[1..];
+    match sub {
+        "state" => {
+            if has_help_flag(rest) {
+                return Ok(Action::Help(UI_HELP));
+            }
+            let mut json = false;
+            for arg in rest {
+                if arg == "--json" {
+                    json = true;
+                } else {
+                    return Err(format!(
+                        "Unexpected argument `{arg}` for `clankers ui state`."
+                    ));
+                }
+            }
+            Ok(Action::Run(Command::UiState { json }))
+        }
+        "open" => {
+            if has_help_flag(rest) {
+                return Ok(Action::Help(UI_HELP));
+            }
+            let mut target: Option<String> = None;
+            let mut id: Option<String> = None;
+            let mut drawer: Option<String> = None;
+            let mut split: Option<String> = None;
+            let mut json = false;
+            let mut after_dd = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let arg = &rest[i];
+                if !after_dd && arg == "--" {
+                    after_dd = true;
+                    i += 1;
+                    continue;
+                }
+                if !after_dd && arg.starts_with('-') {
+                    let (flag, inline) = split_flag(arg);
+                    match flag {
+                        "--id" => id = Some(next_flag_value(rest, &mut i, "--id", inline)?),
+                        "--drawer" => {
+                            let d = next_flag_value(rest, &mut i, "--drawer", inline)?
+                                .to_ascii_lowercase();
+                            if !matches!(
+                                d.as_str(),
+                                "diff" | "files" | "docs" | "linear" | "clank" | "none"
+                            ) {
+                                return Err(format!(
+                                    "Invalid --drawer `{d}` (expected diff|files|docs|linear|clank|none)."
+                                ));
+                            }
+                            drawer = Some(d);
+                        }
+                        "--split" => {
+                            split = Some(next_flag_value(rest, &mut i, "--split", inline)?);
+                        }
+                        "--json" if inline.is_none() => json = true,
+                        other => {
+                            return Err(format!(
+                                "Unknown option `{other}` for `clankers ui open`."
+                            ));
+                        }
+                    }
+                } else if target.is_none() {
+                    target = Some(arg.to_ascii_lowercase());
+                } else {
+                    return Err(format!(
+                        "Unexpected positional argument `{arg}` for `clankers ui open`."
+                    ));
+                }
+                i += 1;
+            }
+            let target = target
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    "Missing required <target> (chat|team|clank). Usage: clankers ui open <chat|team|clank> [--id <id>] [--drawer <diff|files|docs|linear|clank|none>] [--split <chat-id>] [--json]"
+                        .to_string()
+                })?;
+            if !matches!(target.as_str(), "chat" | "team" | "clank") {
+                return Err(format!(
+                    "Invalid target `{target}` (expected chat|team|clank)."
+                ));
+            }
+            Ok(Action::Run(Command::UiOpen {
+                target,
+                id,
+                drawer,
+                split,
+                json,
+            }))
+        }
+        "toast" => {
+            if has_help_flag(rest) {
+                return Ok(Action::Help(UI_HELP));
+            }
+            let mut message: Option<String> = None;
+            let mut tone: Option<String> = None;
+            let mut json = false;
+            let mut after_dd = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let arg = &rest[i];
+                if !after_dd && arg == "--" {
+                    after_dd = true;
+                    i += 1;
+                    continue;
+                }
+                if !after_dd && arg.starts_with('-') {
+                    let (flag, inline) = split_flag(arg);
+                    match flag {
+                        "--tone" => {
+                            let t = next_flag_value(rest, &mut i, "--tone", inline)?
+                                .to_ascii_lowercase();
+                            if !matches!(t.as_str(), "info" | "success" | "warning" | "error") {
+                                return Err(format!(
+                                    "Invalid --tone `{t}` (expected info|success|warning|error)."
+                                ));
+                            }
+                            tone = Some(t);
+                        }
+                        "--json" if inline.is_none() => json = true,
+                        other => {
+                            return Err(format!(
+                                "Unknown option `{other}` for `clankers ui toast`."
+                            ));
+                        }
+                    }
+                } else if message.is_none() {
+                    message = Some(arg.clone());
+                } else {
+                    return Err(format!(
+                        "Unexpected positional argument `{arg}` for `clankers ui toast`."
+                    ));
+                }
+                i += 1;
+            }
+            let message = message
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    "Missing required <message>. Usage: clankers ui toast <message> [--tone <info|success|warning|error>] [--json]"
+                        .to_string()
+                })?;
+            Ok(Action::Run(Command::UiToast {
+                message,
+                tone,
+                json,
+            }))
+        }
+        other => Err(format!(
+            "Unknown ui subcommand `{other}`. Run `clankers ui --help`."
         )),
     }
 }
@@ -3822,6 +5485,40 @@ fn format_human_output(cmd: &Command, val: &Value) -> String {
             "Stop persona {persona}: stopped={}",
             val_display(val, "stopped")
         ),
+        Command::TeamPersonaCreate { .. } => format!(
+            "Created persona {}: {} ({}) [runtime={}, enabled={}]",
+            val_str(val, &["id"]),
+            val_str(val, &["name"]),
+            val_str(val, &["role"]),
+            val_str(val, &["runtime"]),
+            val_display(val, "enabled"),
+        ),
+        Command::TeamPersonaUpdate { .. } => format!(
+            "Updated persona {}: {} ({}) [runtime={}, enabled={}]",
+            val_str(val, &["id"]),
+            val_str(val, &["name"]),
+            val_str(val, &["role"]),
+            val_str(val, &["runtime"]),
+            val_display(val, "enabled"),
+        ),
+        Command::TeamPersonaDelete { id, .. } => format!(
+            "Deleted persona {id}: deleted={}",
+            val_display(val, "deleted")
+        ),
+        Command::TeamOutcomes { .. } => {
+            let summary = val_str(val, &["summary"]);
+            let summary_part = if summary.is_empty() {
+                String::new()
+            } else {
+                format!(" — {summary}")
+            };
+            format!(
+                "Outcome for {} [{}]: {}{summary_part}",
+                val_str(val, &["chat_id"]),
+                val_str(val, &["status"]),
+                val_str(val, &["title"]),
+            )
+        }
         Command::ChatsList { .. } => {
             let Some(arr) = val.as_array() else {
                 return serde_json::to_string_pretty(val).unwrap_or_default();
@@ -3836,14 +5533,28 @@ fn format_human_output(cmd: &Command, val: &Value) -> String {
                     } else {
                         ""
                     };
+                    let inbox_state = val_str(c, &["inbox_state"]);
+                    let inbox_badge = val_str(c, &["inbox_badge"]);
+                    let inbox_tag = match (inbox_state.is_empty(), inbox_badge.is_empty()) {
+                        (false, false) => format!(" [inbox:{inbox_state} · {inbox_badge}]"),
+                        (false, true) => format!(" [inbox:{inbox_state}]"),
+                        (true, false) => format!(" [inbox:{inbox_badge}]"),
+                        (true, true) => String::new(),
+                    };
                     let proj = val_str(c, &["project_id"]);
                     let proj_tag = if proj.is_empty() {
                         String::new()
                     } else {
                         format!(" proj={proj}")
                     };
+                    let summary = val_str(c, &["inbox_summary"]);
+                    let summary_suffix = if summary.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" — {summary}")
+                    };
                     format!(
-                        "{}  [{}/{}]{proj_tag}{archived_tag}  {}",
+                        "{}  [{}/{}]{proj_tag}{inbox_tag}{archived_tag}  {}{summary_suffix}",
                         val_str(c, &["id"]),
                         val_str(c, &["agent_id"]),
                         val_str(c, &["model"]),
@@ -3880,8 +5591,53 @@ fn format_human_output(cmd: &Command, val: &Value) -> String {
             if !created_by.is_empty() {
                 lines.push(format!("Owner:    {created_by}"));
             }
+            let inbox_state = val_str(val, &["inbox_state"]);
+            let inbox_badge = val_str(val, &["inbox_badge"]);
+            if !inbox_state.is_empty() || !inbox_badge.is_empty() {
+                match (inbox_state.is_empty(), inbox_badge.is_empty()) {
+                    (false, false) => lines.push(format!("Inbox:    {inbox_state} ({inbox_badge})")),
+                    (false, true) => lines.push(format!("Inbox:    {inbox_state}")),
+                    (true, false) => lines.push(format!("Inbox:    {inbox_badge}")),
+                    (true, true) => {}
+                }
+            }
+            let inbox_summary = val_str(val, &["inbox_summary"]);
+            if !inbox_summary.is_empty() {
+                lines.push(format!("Summary:  {inbox_summary}"));
+            }
             lines.join("\n")
         }
+        Command::ChatsUpdate { .. } => {
+            let id = val_str(val, &["id"]);
+            let title = val_str(val, &["title"]);
+            let agent = val_str(val, &["agent_id"]);
+            let model = val_str(val, &["model"]);
+            let mut tags = Vec::new();
+            if val.get("pinned").and_then(Value::as_bool).unwrap_or(false) {
+                tags.push("pinned".to_string());
+            }
+            if val.get("archived").and_then(Value::as_bool).unwrap_or(false) {
+                tags.push("archived".to_string());
+            }
+            let inbox_state = val_str(val, &["inbox_state"]);
+            if !inbox_state.is_empty() {
+                tags.push(format!("inbox={inbox_state}"));
+            }
+            let inbox_badge = val_str(val, &["inbox_badge"]);
+            if !inbox_badge.is_empty() {
+                tags.push(format!("badge={inbox_badge}"));
+            }
+            let tag_part = if tags.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", tags.join(", "))
+            };
+            format!("Updated chat {id}: {title} ({agent}/{model}){tag_part}")
+        }
+        Command::ChatsDelete { chat_id, .. } => format!(
+            "Deleted chat {chat_id}: deleted={}",
+            val_display(val, "deleted")
+        ),
         Command::ChatsCreate { wait, .. } => {
             if *wait {
                 let cid = val_str(val, &["chat_id"]);
@@ -3968,6 +5724,199 @@ fn format_human_output(cmd: &Command, val: &Value) -> String {
             "Stop chat {chat_id}: stopped={}",
             val_display(val, "stopped")
         ),
+        Command::ChatsHandoff { preview, .. } => {
+            if *preview {
+                let src = val_str(val, &["source_chat_id"]);
+                let summary = val_str(val, &["summary"]);
+                let diff_summary = val
+                    .get("git_diff")
+                    .map(|d| val_str(d, &["summary"]))
+                    .unwrap_or("");
+                let mut out = vec![format!("Handoff preview for {src}")];
+                if !diff_summary.is_empty() {
+                    out.push(format!("Git diff: {diff_summary}"));
+                }
+                if !summary.is_empty() {
+                    out.push(String::new());
+                    out.push(summary.to_string());
+                }
+                out.join("\n")
+            } else {
+                let chat = val.get("chat").unwrap_or(val);
+                format!(
+                    "Handed off to chat {}: {} ({}/{})",
+                    val_str(chat, &["id"]),
+                    val_str(chat, &["title"]),
+                    val_str(chat, &["agent_id"]),
+                    val_str(chat, &["model"]),
+                )
+            }
+        }
+        Command::ChatsGuide { .. } => {
+            let avail = val.get("available").and_then(Value::as_bool).unwrap_or(false);
+            if !avail {
+                let err = val_str(val, &["error"]);
+                return if err.is_empty() {
+                    "Change guide unavailable.".to_string()
+                } else {
+                    format!("Change guide unavailable: {err}")
+                };
+            }
+            let mut out = vec![format!(
+                "{} [source={}, scope={}, risk={}, reversibility={}]",
+                val_str(val, &["title"]),
+                val_str(val, &["source"]),
+                val_str(val, &["scope"]),
+                val_str(val, &["overall_risk"]),
+                val_str(val, &["overall_reversibility"]),
+            )];
+            let summary = val_str(val, &["summary"]);
+            if !summary.is_empty() {
+                out.push(summary.to_string());
+            }
+            if let Some(chapters) = val.get("chapters").and_then(Value::as_array) {
+                for ch in chapters {
+                    let files_len = ch
+                        .get("files")
+                        .and_then(Value::as_array)
+                        .map(Vec::len)
+                        .unwrap_or(0);
+                    out.push(format!(
+                        "  [{}] {} ({} files, risk={})",
+                        val_str(ch, &["tier"]),
+                        val_str(ch, &["title"]),
+                        files_len,
+                        val_str(ch, &["risk"]),
+                    ));
+                }
+            }
+            out.join("\n")
+        }
+        Command::ChatsFiles { read, .. } => {
+            if read.is_some() {
+                if let Some(content) = val.get("content").and_then(Value::as_str) {
+                    content.to_string()
+                } else {
+                    format!(
+                        "{} ({}, {} bytes; non-text content)",
+                        val_str(val, &["display_path", "path"]),
+                        val_str(val, &["mime", "viewer_kind"]),
+                        val_display(val, "byte_size"),
+                    )
+                }
+            } else {
+                let files = val
+                    .get("files")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                if files.is_empty() {
+                    return "No markdown files found for chat.".to_string();
+                }
+                files
+                    .iter()
+                    .map(|f| {
+                        let open = val_display(f, "open_comment_count");
+                        let comments_part = if open.is_empty() || open == "0" {
+                            String::new()
+                        } else {
+                            format!(" ({open} open comments)")
+                        };
+                        format!(
+                            "[{}] {}{comments_part}",
+                            val_str(f, &["source"]),
+                            val_str(f, &["display_path", "path"]),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+        }
+        Command::ChatsDocComments { add, .. } => {
+            if *add {
+                format!(
+                    "Added doc comment {} on {} [{}]: {}",
+                    val_str(val, &["id"]),
+                    val_str(val, &["file_path"]),
+                    val_str(val, &["status"]),
+                    val_str(val, &["body"]),
+                )
+            } else {
+                let items = val
+                    .get("comments")
+                    .and_then(Value::as_array)
+                    .or_else(|| val.as_array());
+                let Some(comments) = items else {
+                    return serde_json::to_string_pretty(val).unwrap_or_default();
+                };
+                if comments.is_empty() {
+                    return "No document comments found.".to_string();
+                }
+                comments
+                    .iter()
+                    .map(|c| {
+                        let quote = val_str(c, &["quote"]);
+                        let quote_part = if quote.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" > {:?}", quote)
+                        };
+                        format!(
+                            "{} [{}] {}{quote_part}: {}",
+                            val_str(c, &["id"]),
+                            val_str(c, &["status"]),
+                            val_str(c, &["file_path"]),
+                            val_str(c, &["body"]),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+        }
+        Command::ChatsContextReset { chat_id, .. } => format!(
+            "Reset context for chat {chat_id}: reset={}, evicted={}",
+            val_display(val, "reset"),
+            val_display(val, "evicted"),
+        ),
+        Command::ChatsGitStatus { .. } => {
+            let Some(map) = val.as_object() else {
+                return serde_json::to_string_pretty(val).unwrap_or_default();
+            };
+            if map.is_empty() {
+                return "No chat git PR/merge statuses found.".to_string();
+            }
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            keys.into_iter()
+                .map(|cid| {
+                    let st = &map[cid];
+                    let kind = val_str(st, &["kind"]);
+                    let branch = val_str(st, &["branch"]);
+                    let pr_num = val_display(st, "pr_number");
+                    let pr_url = val_str(st, &["pr_url"]);
+                    let detail = val_str(st, &["detail"]);
+                    let mut extra = Vec::new();
+                    if !branch.is_empty() {
+                        extra.push(format!("branch={branch}"));
+                    }
+                    if !pr_num.is_empty() {
+                        extra.push(format!("PR #{pr_num}"));
+                    }
+                    if !pr_url.is_empty() {
+                        extra.push(pr_url.to_string());
+                    }
+                    if !detail.is_empty() {
+                        extra.push(detail.to_string());
+                    }
+                    if extra.is_empty() {
+                        format!("{cid}  [{kind}]")
+                    } else {
+                        format!("{cid}  [{kind}]  {}", extra.join(" · "))
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
         Command::ProjectsList { .. } => {
             let Some(arr) = val.as_array() else {
                 return serde_json::to_string_pretty(val).unwrap_or_default();
@@ -3987,6 +5936,46 @@ fn format_human_output(cmd: &Command, val: &Value) -> String {
                 .collect::<Vec<_>>()
                 .join("\n")
         }
+        Command::ProjectsGet { .. } => {
+            let mut lines = vec![format!(
+                "{} — {}",
+                val_str(val, &["id"]),
+                val_str(val, &["name"])
+            )];
+            let path = val_str(val, &["path"]);
+            if !path.is_empty() {
+                lines.push(format!("Path:        {path}"));
+            }
+            let color = val_str(val, &["color"]);
+            if !color.is_empty() {
+                lines.push(format!("Color:       {color}"));
+            }
+            let desc = val_str(val, &["description"]);
+            if !desc.is_empty() {
+                lines.push(format!("Description: {desc}"));
+            }
+            let branch = val_str(val, &["default_branch"]);
+            if !branch.is_empty() {
+                lines.push(format!("Branch:      {branch}"));
+            }
+            lines.join("\n")
+        }
+        Command::ProjectsCreate { .. } => format!(
+            "Created project {}: {} ({})",
+            val_str(val, &["id"]),
+            val_str(val, &["name"]),
+            val_str(val, &["path"]),
+        ),
+        Command::ProjectsUpdate { .. } => format!(
+            "Updated project {}: {} ({})",
+            val_str(val, &["id"]),
+            val_str(val, &["name"]),
+            val_str(val, &["path"]),
+        ),
+        Command::ProjectsDelete { project_id, .. } => format!(
+            "Deleted project {project_id}: deleted={}",
+            val_display(val, "deleted")
+        ),
         Command::ProjectsBranches { .. } => {
             let cur = val_str(val, &["current_branch"]);
             let branches = val
@@ -4089,7 +6078,278 @@ fn format_human_output(cmd: &Command, val: &Value) -> String {
                 .collect::<Vec<_>>()
                 .join("\n")
         }
+        Command::Search { .. } => {
+            let chats = val
+                .get("chats")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let messages = val
+                .get("messages")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if chats.is_empty() && messages.is_empty() {
+                return "No matching chats or messages found.".to_string();
+            }
+            let mut out = Vec::new();
+            if !chats.is_empty() {
+                out.push(format!("Chats ({}):", chats.len()));
+                for c in &chats {
+                    let preview = val_str(c, &["last_message_preview"]);
+                    let suffix = if preview.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" — {preview}")
+                    };
+                    out.push(format!(
+                        "  {}  {}{suffix}",
+                        val_str(c, &["id"]),
+                        val_str(c, &["title"]),
+                    ));
+                }
+            }
+            if !messages.is_empty() {
+                if !out.is_empty() {
+                    out.push(String::new());
+                }
+                out.push(format!("Messages ({}):", messages.len()));
+                for m in &messages {
+                    out.push(format!(
+                        "  {} [{}] ({}) {}",
+                        val_str(m, &["chat_id"]),
+                        val_str(m, &["role"]),
+                        val_str(m, &["chat_title"]),
+                        val_str(m, &["snippet"]),
+                    ));
+                }
+            }
+            out.join("\n")
+        }
+        Command::TerminalsList { .. } => {
+            let items = val
+                .get("sessions")
+                .and_then(Value::as_array)
+                .or_else(|| val.as_array());
+            let Some(sessions) = items else {
+                return serde_json::to_string_pretty(val).unwrap_or_default();
+            };
+            if sessions.is_empty() {
+                return "No terminal sessions found.".to_string();
+            }
+            sessions
+                .iter()
+                .map(|t| {
+                    let chat_id = val_str(t, &["chat_id"]);
+                    let chat_part = if chat_id.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" chat={chat_id}")
+                    };
+                    format!(
+                        "{}  [{}]{chat_part}  {}",
+                        val_str(t, &["id"]),
+                        val_str(t, &["status"]),
+                        val_str(t, &["cwd"]),
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        Command::TerminalsCreate { .. } => format!(
+            "Created terminal {} [{}] cwd={}",
+            val_str(val, &["id"]),
+            val_str(val, &["status"]),
+            val_str(val, &["cwd"]),
+        ),
+        Command::TerminalsDelete { id, .. } => format!(
+            "Deleted terminal {id}: ok={}",
+            val_display(val, "ok")
+        ),
+        Command::TerminalsBuffer { .. } => {
+            let b64 = val_str(val, &["data_b64"]);
+            if b64.is_empty() {
+                return format!(
+                    "(empty buffer; status={})",
+                    val_str(val, &["status"])
+                );
+            }
+            match BASE64_STANDARD.decode(b64) {
+                Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+                Err(_) => b64.to_string(),
+            }
+        }
+        Command::TerminalsInput { id, .. } => format!(
+            "Sent input to terminal {id}: ok={}",
+            val_display(val, "ok")
+        ),
+        Command::ApprovalsList { .. } => {
+            let Some(arr) = val.as_array() else {
+                return serde_json::to_string_pretty(val).unwrap_or_default();
+            };
+            if arr.is_empty() {
+                return "No approval requests found.".to_string();
+            }
+            arr.iter()
+                .map(|a| {
+                    format!(
+                        "{}  [{}] {}/{} — {}",
+                        val_str(a, &["id"]),
+                        val_str(a, &["status"]),
+                        val_str(a, &["source"]),
+                        val_str(a, &["action"]),
+                        val_str(a, &["summary"]),
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        Command::PermissionsList { .. } => {
+            let Some(arr) = val.as_array() else {
+                return serde_json::to_string_pretty(val).unwrap_or_default();
+            };
+            if arr.is_empty() {
+                return "No pending permission requests.".to_string();
+            }
+            arr.iter()
+                .map(|p| {
+                    format!(
+                        "{}  chat={} agent={} [{}] {}",
+                        val_str(p, &["id"]),
+                        val_str(p, &["chat_id"]),
+                        val_str(p, &["agent_id"]),
+                        val_str(p, &["kind"]),
+                        val_str(p, &["title"]),
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        Command::SettingsGet { .. } => {
+            let Some(obj) = val.as_object() else {
+                return serde_json::to_string_pretty(val).unwrap_or_default();
+            };
+            let mut keys: Vec<&String> = obj.keys().collect();
+            keys.sort();
+            keys.into_iter()
+                .map(|k| {
+                    let v = &obj[k];
+                    let rendered = if k.contains("key") || k.contains("token") {
+                        let non_empty = v
+                            .as_str()
+                            .map(|s| !s.trim().is_empty())
+                            .unwrap_or(false);
+                        if non_empty { "(set)".to_string() } else { "(unset)".to_string() }
+                    } else {
+                        match v {
+                            Value::String(s) => s.clone(),
+                            other => other.to_string(),
+                        }
+                    };
+                    format!("{k:<34} {rendered}")
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        Command::Usage { provider, .. } => {
+            if let Some(p) = provider {
+                format_usage_provider(p, val)
+            } else {
+                let mut sections = Vec::new();
+                for key in ["antigravity", "claude"] {
+                    if let Some(sub) = val.get(key) {
+                        sections.push(format_usage_provider(key, sub));
+                    }
+                }
+                if sections.is_empty() {
+                    serde_json::to_string_pretty(val).unwrap_or_default()
+                } else {
+                    sections.join("\n\n")
+                }
+            }
+        }
+        Command::UiState { .. } => {
+            let fields = [
+                ("workspace_view", "Workspace"),
+                ("sidebar_tab", "Sidebar"),
+                ("active_chat_id", "Active Chat"),
+                ("split_chat_id", "Split Chat"),
+                ("active_drawer", "Drawer"),
+                ("active_clank_id", "Clank"),
+                ("updated_at", "Updated"),
+            ];
+            let mut lines = Vec::new();
+            for (key, label) in fields {
+                let v = val_str(val, &[key]);
+                if !v.is_empty() {
+                    lines.push(format!("{label:<12} {v}"));
+                }
+            }
+            if lines.is_empty() {
+                "UI state is empty (no frontend snapshot reported yet).".to_string()
+            } else {
+                lines.join("\n")
+            }
+        }
+        Command::UiOpen {
+            target,
+            id,
+            drawer,
+            split,
+            ..
+        } => {
+            let mut parts = vec![format!("target={target}")];
+            if let Some(i) = id {
+                parts.push(format!("id={i}"));
+            }
+            if let Some(d) = drawer {
+                parts.push(format!("drawer={d}"));
+            }
+            if let Some(sp) = split {
+                parts.push(format!("split={sp}"));
+            }
+            format!("Sent UI open command ({}).", parts.join(", "))
+        }
+        Command::UiToast { message, tone, .. } => {
+            let t = tone.as_deref().unwrap_or("info");
+            format!("Sent UI toast [{t}]: {message}")
+        }
     }
+}
+
+fn format_usage_provider(provider: &str, val: &Value) -> String {
+    let avail = val.get("available").and_then(Value::as_bool).unwrap_or(false);
+    let mut out = vec![format!("{provider} (available={avail}):")];
+    if let Some(err) = val.get("error").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        out.push(format!("  error: {err}"));
+    }
+    if let Some(groups) = val.get("groups").and_then(Value::as_array) {
+        for g in groups {
+            let gname = val_str(g, &["name"]);
+            if !gname.is_empty() {
+                out.push(format!("  {gname}:"));
+            }
+            if let Some(buckets) = g.get("buckets").and_then(Value::as_array) {
+                for b in buckets {
+                    let bname = val_str(b, &["name", "id"]);
+                    let window = val_str(b, &["window"]);
+                    let rem = b
+                        .get("remaining_pct")
+                        .and_then(Value::as_f64)
+                        .map(|n| format!("{n:.0}%"))
+                        .unwrap_or_else(|| val_display(b, "remaining_pct"));
+                    let reset = val_str(b, &["reset_time"]);
+                    let reset_part = if reset.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" resets={reset}")
+                    };
+                    out.push(format!("    {bname:<24} [{window}] remaining={rem}{reset_part}"));
+                }
+            }
+        }
+    }
+    out.join("\n")
 }
 
 fn format_grok_bot_request(val: &Value) -> String {
@@ -4410,6 +6670,7 @@ fn command_http_timeout(cmd: &Command) -> Duration {
             ..
         } => Duration::from_secs(timeout.saturating_add(30).max(60)),
         Command::GrokBotAsk { wait: false, .. } => Duration::from_secs(60),
+        Command::ChatsGuide { generate: true, .. } => Duration::from_secs(MUTATION_TIMEOUT_SECS),
         _ if is_mutating => Duration::from_secs(MUTATION_TIMEOUT_SECS),
         _ => Duration::from_secs(READ_TIMEOUT_SECS),
     }
@@ -4469,17 +6730,22 @@ async fn execute(cmd: Command) -> Result<String, CliError> {
         }
         Command::ChatsList {
             project,
+            inbox,
             archived,
             limit,
             json,
         } => {
-            let val = send_json_request(
-                client.get(format!("{base_url}/api/chats")),
-                token.as_deref(),
-                &base_url,
-            )
-            .await?;
+            let mut req = client.get(format!("{base_url}/api/chats"));
+            if *inbox {
+                req = req.query(&[("inbox", "true")]);
+            }
+            let val = send_json_request(req, token.as_deref(), &base_url).await?;
             let mut chats = val.as_array().cloned().unwrap_or_default();
+            if *inbox {
+                chats.retain(|c| {
+                    c.get("inbox_state").and_then(Value::as_str) == Some("pending")
+                });
+            }
             if let Some(pid) = project.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 chats.retain(|c| c.get("project_id").and_then(Value::as_str) == Some(pid));
             }
@@ -4514,6 +6780,9 @@ async fn execute(cmd: Command) -> Result<String, CliError> {
             worktree,
             agent,
             model,
+            inbox,
+            inbox_badge,
+            inbox_summary,
             prompt,
             prompt_file,
             context_json,
@@ -4552,6 +6821,15 @@ async fn execute(cmd: Command) -> Result<String, CliError> {
             }
             if let Some(m) = model {
                 create_body.insert("model".into(), Value::String(m.clone()));
+            }
+            if *inbox {
+                create_body.insert("inbox_state".into(), Value::String("pending".to_string()));
+            }
+            if let Some(badge) = inbox_badge {
+                create_body.insert("inbox_badge".into(), Value::String(badge.clone()));
+            }
+            if let Some(summary) = inbox_summary {
+                create_body.insert("inbox_summary".into(), Value::String(summary.clone()));
             }
 
             let created = send_json_request(
@@ -4675,6 +6953,136 @@ async fn execute(cmd: Command) -> Result<String, CliError> {
                 return format_output(&cmd, &last_msg, *json);
             }
             return format_output(&cmd, &send_resp, *json);
+        }
+        Command::ChatsHandoff {
+            chat_id,
+            preview,
+            title,
+            model,
+            agent,
+            project,
+            branch,
+            worktree,
+            json,
+        } => {
+            let enc = encode_path_segment(chat_id);
+            if *preview {
+                let resp = send_json_request(
+                    client.post(format!("{base_url}/api/chats/{enc}/handoff/preview")),
+                    token.as_deref(),
+                    &base_url,
+                )
+                .await?;
+                return format_output(&cmd, &resp, *json);
+            }
+            let target_agent_id = if let Some(a) = agent {
+                a.clone()
+            } else {
+                let src_chat = send_json_request(
+                    client.get(format!("{base_url}/api/chats/{enc}")),
+                    token.as_deref(),
+                    &base_url,
+                )
+                .await?;
+                src_chat
+                    .get("agent_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("agy")
+                    .to_string()
+            };
+            let mut body = Map::new();
+            body.insert("target_agent_id".into(), Value::String(target_agent_id));
+            if let Some(m) = model {
+                body.insert("target_model".into(), Value::String(m.clone()));
+            }
+            if let Some(t) = title {
+                body.insert("title".into(), Value::String(t.clone()));
+            }
+            body.insert("include_git_diff".into(), Value::Bool(true));
+
+            let mut resp = send_json_request(
+                client
+                    .post(format!("{base_url}/api/chats/{enc}/handoff"))
+                    .json(&Value::Object(body)),
+                token.as_deref(),
+                &base_url,
+            )
+            .await?;
+
+            if project.is_some() || branch.is_some() || *worktree {
+                if let Some(new_id) = resp
+                    .get("chat")
+                    .and_then(|c| c.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                {
+                    let new_enc = encode_path_segment(&new_id);
+                    let mut patch = Map::new();
+                    if let Some(p) = project {
+                        patch.insert("project_id".into(), Value::String(p.clone()));
+                    }
+                    if let Some(b) = branch {
+                        patch.insert("branch".into(), Value::String(b.clone()));
+                    }
+                    if *worktree {
+                        patch.insert("use_worktree".into(), Value::Bool(true));
+                    }
+                    let updated_chat = send_json_request(
+                        client
+                            .patch(format!("{base_url}/api/chats/{new_enc}"))
+                            .json(&Value::Object(patch)),
+                        token.as_deref(),
+                        &base_url,
+                    )
+                    .await?;
+                    if let Some(obj) = resp.as_object_mut() {
+                        obj.insert("chat".into(), updated_chat);
+                    }
+                }
+            }
+            return format_output(&cmd, &resp, *json);
+        }
+        Command::Search { query, limit, json } => {
+            let mut val = send_json_request(
+                client
+                    .get(format!("{base_url}/api/search"))
+                    .query(&[("q", query.as_str())]),
+                token.as_deref(),
+                &base_url,
+            )
+            .await?;
+            if let Some(max) = limit {
+                if let Some(chats) = val.get_mut("chats").and_then(Value::as_array_mut) {
+                    chats.truncate(*max);
+                }
+                if let Some(msgs) = val.get_mut("messages").and_then(Value::as_array_mut) {
+                    msgs.truncate(*max);
+                }
+            }
+            return format_output(&cmd, &val, *json);
+        }
+        Command::Usage {
+            provider: None,
+            json,
+        } => {
+            let agy = send_json_request(
+                client.get(format!("{base_url}/api/integrations/antigravity/usage")),
+                token.as_deref(),
+                &base_url,
+            )
+            .await?;
+            let claude = send_json_request(
+                client.get(format!("{base_url}/api/integrations/claude/usage")),
+                token.as_deref(),
+                &base_url,
+            )
+            .await?;
+            let combined = json!({
+                "antigravity": agy,
+                "claude": claude,
+            });
+            return format_output(&cmd, &combined, *json);
         }
         _ => {}
     }
@@ -5411,19 +7819,362 @@ async fn execute(cmd: Command) -> Result<String, CliError> {
                 client.post(format!("{base_url}/api/team/personas/{pid_enc}/stop")),
             )
         }
+        Command::TeamPersonaCreate {
+            name,
+            role,
+            prompt,
+            prompt_file,
+            schedule,
+            runtime,
+            agent,
+            model,
+            initials,
+            accent,
+            enabled,
+            json,
+        } => {
+            let mut body = Map::new();
+            body.insert("name".into(), Value::String(name.clone()));
+            body.insert("role".into(), Value::String(role.clone()));
+            if let Some(p) = prompt {
+                body.insert("system_prompt".into(), Value::String(p.clone()));
+            } else if let Some(pf) = prompt_file {
+                let text = read_text_source(pf, "prompt file")?;
+                body.insert("system_prompt".into(), Value::String(text));
+            }
+            if let Some(s) = schedule {
+                body.insert("schedule_minutes".into(), json!(s));
+            }
+            if let Some(rt) = runtime {
+                body.insert("runtime".into(), Value::String(rt.clone()));
+            }
+            if let Some(a) = agent {
+                body.insert("agent_id".into(), Value::String(a.clone()));
+            }
+            if let Some(m) = model {
+                body.insert("model".into(), Value::String(m.clone()));
+            }
+            if let Some(init) = initials {
+                body.insert("initials".into(), Value::String(init.clone()));
+            }
+            if let Some(acc) = accent {
+                body.insert("accent".into(), Value::String(acc.clone()));
+            }
+            if let Some(en) = enabled {
+                body.insert("enabled".into(), Value::Bool(*en));
+            }
+            (
+                *json,
+                client
+                    .post(format!("{base_url}/api/team/personas"))
+                    .json(&Value::Object(body)),
+            )
+        }
+        Command::TeamPersonaUpdate {
+            id,
+            name,
+            role,
+            prompt,
+            prompt_file,
+            schedule,
+            runtime,
+            agent,
+            model,
+            enabled,
+            json,
+        } => {
+            let enc = encode_path_segment(id);
+            let mut body = Map::new();
+            if let Some(n) = name {
+                body.insert("name".into(), Value::String(n.clone()));
+            }
+            if let Some(r) = role {
+                body.insert("role".into(), Value::String(r.clone()));
+            }
+            if let Some(p) = prompt {
+                body.insert("system_prompt".into(), Value::String(p.clone()));
+            } else if let Some(pf) = prompt_file {
+                let text = read_text_source(pf, "prompt file")?;
+                body.insert("system_prompt".into(), Value::String(text));
+            }
+            if let Some(s) = schedule {
+                body.insert("schedule_minutes".into(), json!(s));
+            }
+            if let Some(rt) = runtime {
+                body.insert("runtime".into(), Value::String(rt.clone()));
+            }
+            if let Some(a) = agent {
+                body.insert("agent_id".into(), Value::String(a.clone()));
+            }
+            if let Some(m) = model {
+                body.insert("model".into(), Value::String(m.clone()));
+            }
+            if let Some(en) = enabled {
+                body.insert("enabled".into(), Value::Bool(*en));
+            }
+            (
+                *json,
+                client
+                    .patch(format!("{base_url}/api/team/personas/{enc}"))
+                    .json(&Value::Object(body)),
+            )
+        }
+        Command::TeamPersonaDelete { id, json } => {
+            let enc = encode_path_segment(id);
+            (
+                *json,
+                client.delete(format!("{base_url}/api/team/personas/{enc}")),
+            )
+        }
+        Command::TeamOutcomes {
+            chat,
+            title,
+            status,
+            summary,
+            card,
+            project_name,
+            json,
+        } => {
+            let mut body = Map::new();
+            body.insert("chat_id".into(), Value::String(chat.clone()));
+            body.insert("title".into(), Value::String(title.clone()));
+            body.insert("status".into(), Value::String(status.clone()));
+            if let Some(s) = summary {
+                body.insert("summary".into(), Value::String(s.clone()));
+            }
+            if let Some(c) = card {
+                body.insert("card_id".into(), Value::String(c.clone()));
+            }
+            if let Some(pn) = project_name {
+                body.insert("project_name".into(), Value::String(pn.clone()));
+            }
+            (
+                *json,
+                client
+                    .post(format!("{base_url}/api/team/chat-outcomes"))
+                    .json(&Value::Object(body)),
+            )
+        }
         Command::ChatsGet { chat_id, json } => {
             let enc = encode_path_segment(chat_id);
             (*json, client.get(format!("{base_url}/api/chats/{enc}")))
         }
+        Command::ChatsUpdate {
+            chat_id,
+            title,
+            pinned,
+            archived,
+            model,
+            agent,
+            branch,
+            inbox_state,
+            inbox_badge,
+            inbox_summary,
+            json,
+        } => {
+            let enc = encode_path_segment(chat_id);
+            let mut body = Map::new();
+            if let Some(t) = title {
+                body.insert("title".into(), Value::String(t.clone()));
+            }
+            if let Some(p) = pinned {
+                body.insert("pinned".into(), Value::Bool(*p));
+            }
+            if let Some(a) = archived {
+                body.insert("archived".into(), Value::Bool(*a));
+            }
+            if let Some(m) = model {
+                body.insert("model".into(), Value::String(m.clone()));
+            }
+            if let Some(ag) = agent {
+                body.insert("agent_id".into(), Value::String(ag.clone()));
+            }
+            if let Some(b) = branch {
+                body.insert("branch".into(), Value::String(b.clone()));
+            }
+            if let Some(st_opt) = inbox_state {
+                match st_opt {
+                    Some(st) => {
+                        body.insert("inbox_state".into(), Value::String(st.clone()));
+                    }
+                    None => {
+                        body.insert("inbox_state".into(), Value::Null);
+                    }
+                }
+            }
+            if let Some(badge) = inbox_badge {
+                body.insert("inbox_badge".into(), Value::String(badge.clone()));
+            }
+            if let Some(summary) = inbox_summary {
+                body.insert("inbox_summary".into(), Value::String(summary.clone()));
+            }
+            (
+                *json,
+                client
+                    .patch(format!("{base_url}/api/chats/{enc}"))
+                    .json(&Value::Object(body)),
+            )
+        }
+        Command::ChatsDelete { chat_id, json } => {
+            let enc = encode_path_segment(chat_id);
+            (*json, client.delete(format!("{base_url}/api/chats/{enc}")))
+        }
         Command::ChatsDiff { chat_id, json } => {
             let enc = encode_path_segment(chat_id);
             (*json, client.get(format!("{base_url}/api/chats/{enc}/diff")))
+        }
+        Command::ChatsGuide {
+            chat_id,
+            generate,
+            json,
+        } => {
+            let enc = encode_path_segment(chat_id);
+            if *generate {
+                (
+                    *json,
+                    client
+                        .post(format!("{base_url}/api/chats/{enc}/guide/generate"))
+                        .json(&json!({})),
+                )
+            } else {
+                (*json, client.get(format!("{base_url}/api/chats/{enc}/guide")))
+            }
+        }
+        Command::ChatsFiles {
+            chat_id,
+            read,
+            json,
+        } => {
+            let enc = encode_path_segment(chat_id);
+            if let Some(path) = read {
+                (
+                    *json,
+                    client
+                        .get(format!("{base_url}/api/chats/{enc}/files/read"))
+                        .query(&[("path", path.as_str())]),
+                )
+            } else {
+                (
+                    *json,
+                    client.get(format!("{base_url}/api/chats/{enc}/markdown-files")),
+                )
+            }
+        }
+        Command::ChatsDocComments {
+            chat_id,
+            add,
+            path,
+            quote,
+            comment,
+            json,
+        } => {
+            let enc = encode_path_segment(chat_id);
+            if *add {
+                let mut body = Map::new();
+                body.insert(
+                    "file_path".into(),
+                    Value::String(path.clone().unwrap_or_default()),
+                );
+                body.insert(
+                    "quote".into(),
+                    Value::String(quote.clone().unwrap_or_default()),
+                );
+                body.insert(
+                    "body".into(),
+                    Value::String(comment.clone().unwrap_or_default()),
+                );
+                (
+                    *json,
+                    client
+                        .post(format!("{base_url}/api/chats/{enc}/doc-comments"))
+                        .json(&Value::Object(body)),
+                )
+            } else {
+                let mut req = client.get(format!("{base_url}/api/chats/{enc}/doc-comments"));
+                if let Some(p) = path {
+                    req = req.query(&[("file_path", p.as_str())]);
+                }
+                (*json, req)
+            }
+        }
+        Command::ChatsContextReset { chat_id, json } => {
+            let enc = encode_path_segment(chat_id);
+            (
+                *json,
+                client.post(format!("{base_url}/api/chats/{enc}/context/reset")),
+            )
+        }
+        Command::ChatsGitStatus { json } => {
+            (*json, client.get(format!("{base_url}/api/chats/git-status")))
         }
         Command::ChatsStop { chat_id, json } => {
             let enc = encode_path_segment(chat_id);
             (*json, client.post(format!("{base_url}/api/chats/{enc}/stop")))
         }
         Command::ProjectsList { json } => (*json, client.get(format!("{base_url}/api/projects"))),
+        Command::ProjectsGet { project_id, json } => {
+            let enc = encode_path_segment(project_id);
+            (*json, client.get(format!("{base_url}/api/projects/{enc}")))
+        }
+        Command::ProjectsCreate {
+            name,
+            path,
+            color,
+            description,
+            json,
+        } => {
+            let mut body = Map::new();
+            body.insert("name".into(), Value::String(name.clone()));
+            body.insert("path".into(), Value::String(path.clone()));
+            if let Some(c) = color {
+                body.insert("color".into(), Value::String(c.clone()));
+            }
+            if let Some(d) = description {
+                body.insert("description".into(), Value::String(d.clone()));
+            }
+            (
+                *json,
+                client
+                    .post(format!("{base_url}/api/projects"))
+                    .json(&Value::Object(body)),
+            )
+        }
+        Command::ProjectsUpdate {
+            project_id,
+            name,
+            path,
+            color,
+            description,
+            json,
+        } => {
+            let enc = encode_path_segment(project_id);
+            let mut body = Map::new();
+            if let Some(n) = name {
+                body.insert("name".into(), Value::String(n.clone()));
+            }
+            if let Some(p) = path {
+                body.insert("path".into(), Value::String(p.clone()));
+            }
+            if let Some(c) = color {
+                body.insert("color".into(), Value::String(c.clone()));
+            }
+            if let Some(d) = description {
+                body.insert("description".into(), Value::String(d.clone()));
+            }
+            (
+                *json,
+                client
+                    .patch(format!("{base_url}/api/projects/{enc}"))
+                    .json(&Value::Object(body)),
+            )
+        }
+        Command::ProjectsDelete { project_id, json } => {
+            let enc = encode_path_segment(project_id);
+            (
+                *json,
+                client.delete(format!("{base_url}/api/projects/{enc}")),
+            )
+        }
         Command::ProjectsBranches { project_id, json } => {
             let enc = encode_path_segment(project_id);
             (
@@ -5446,12 +8197,151 @@ async fn execute(cmd: Command) -> Result<String, CliError> {
             }
             (*json, req)
         }
+        Command::TerminalsList { chat, json } => {
+            let mut req = client.get(format!("{base_url}/api/terminals"));
+            if let Some(cid) = chat {
+                req = req.query(&[("chat_id", cid.as_str())]);
+            }
+            (*json, req)
+        }
+        Command::TerminalsCreate {
+            cwd,
+            chat,
+            cols,
+            rows,
+            json,
+        } => {
+            let mut body = Map::new();
+            if let Some(dir) = cwd {
+                body.insert("cwd".into(), Value::String(dir.clone()));
+            }
+            if let Some(cid) = chat {
+                body.insert("chat_id".into(), Value::String(cid.clone()));
+            }
+            if let Some(c) = cols {
+                body.insert("cols".into(), json!(c));
+            }
+            if let Some(r) = rows {
+                body.insert("rows".into(), json!(r));
+            }
+            (
+                *json,
+                client
+                    .post(format!("{base_url}/api/terminals"))
+                    .json(&Value::Object(body)),
+            )
+        }
+        Command::TerminalsDelete { id, json } => {
+            let enc = encode_path_segment(id);
+            (
+                *json,
+                client.delete(format!("{base_url}/api/terminals/{enc}")),
+            )
+        }
+        Command::TerminalsBuffer { id, json } => {
+            let enc = encode_path_segment(id);
+            (
+                *json,
+                client.get(format!("{base_url}/api/terminals/{enc}/buffer")),
+            )
+        }
+        Command::TerminalsInput {
+            id,
+            text,
+            file,
+            json,
+        } => {
+            let enc = encode_path_segment(id);
+            let data = if let Some(t) = text {
+                t.clone()
+            } else if let Some(f) = file {
+                read_text_source(f, "input file")?
+            } else {
+                return Err(CliError::general("Missing --text or --file."));
+            };
+            (
+                *json,
+                client
+                    .post(format!("{base_url}/api/terminals/{enc}/input"))
+                    .json(&json!({ "data": data })),
+            )
+        }
+        Command::ApprovalsList { all, json } => {
+            let mut req = client.get(format!("{base_url}/api/approvals"));
+            if *all {
+                req = req.query(&[("all", "true")]);
+            }
+            (*json, req)
+        }
+        Command::PermissionsList { json } => {
+            (*json, client.get(format!("{base_url}/api/permissions")))
+        }
+        Command::SettingsGet { json } => (*json, client.get(format!("{base_url}/api/settings"))),
+        Command::Usage {
+            provider: Some(p),
+            json,
+        } => {
+            let path = match p.as_str() {
+                "claude" => "/api/integrations/claude/usage",
+                _ => "/api/integrations/antigravity/usage",
+            };
+            (*json, client.get(format!("{base_url}{path}")))
+        }
+        Command::UiState { json } => (*json, client.get(format!("{base_url}/api/ui/state"))),
+        Command::UiOpen {
+            target,
+            id,
+            drawer,
+            split,
+            json,
+        } => {
+            let mut body = Map::new();
+            body.insert("action".into(), Value::String("open".to_string()));
+            body.insert("target".into(), Value::String(target.clone()));
+            if let Some(i) = id {
+                body.insert("id".into(), Value::String(i.clone()));
+            }
+            if let Some(d) = drawer {
+                body.insert("drawer".into(), Value::String(d.clone()));
+            }
+            if let Some(sp) = split {
+                body.insert("split_chat_id".into(), Value::String(sp.clone()));
+            }
+            (
+                *json,
+                client
+                    .post(format!("{base_url}/api/ui/command"))
+                    .json(&Value::Object(body)),
+            )
+        }
+        Command::UiToast {
+            message,
+            tone,
+            json,
+        } => {
+            let mut body = Map::new();
+            body.insert("action".into(), Value::String("toast".to_string()));
+            body.insert("message".into(), Value::String(message.clone()));
+            body.insert(
+                "tone".into(),
+                Value::String(tone.clone().unwrap_or_else(|| "info".to_string())),
+            );
+            (
+                *json,
+                client
+                    .post(format!("{base_url}/api/ui/command"))
+                    .json(&Value::Object(body)),
+            )
+        }
         Command::TeamPersonas { .. }
         | Command::TeamMessages { .. }
         | Command::ChatsList { .. }
         | Command::ChatsMessages { .. }
         | Command::ChatsCreate { .. }
-        | Command::ChatsSend { .. } => unreachable!("handled above"),
+        | Command::ChatsSend { .. }
+        | Command::ChatsHandoff { .. }
+        | Command::Search { .. }
+        | Command::Usage { provider: None, .. } => unreachable!("handled above"),
     };
 
     let parsed = send_json_request(req_builder, token.as_deref(), &base_url).await?;
@@ -5936,6 +8826,7 @@ mod tests {
             .unwrap(),
             Action::Run(Command::ChatsList {
                 project: Some("p1".into()),
+                inbox: false,
                 archived: true,
                 limit: 10,
                 json: true,
@@ -5981,6 +8872,9 @@ mod tests {
                 worktree: true,
                 agent: Some("mock".into()),
                 model: Some("mock-default".into()),
+                inbox: false,
+                inbox_badge: None,
+                inbox_summary: None,
                 prompt: Some("Do work".into()),
                 prompt_file: None,
                 context_json: None,
@@ -6412,5 +9306,606 @@ mod tests {
         assert!(reqs_out.contains("gbr_1 [completed] PM Grok"));
         assert!(reqs_out.contains("triggered=trg_42"));
         assert!(reqs_out.contains("gbr_3 [failed] PM Grok"));
+    }
+
+    #[test]
+    fn parses_chats_parity_and_inbox_commands() {
+        assert_eq!(
+            parse_args(&s(&["chats", "list", "--inbox", "--json"]), None).unwrap(),
+            Action::Run(Command::ChatsList {
+                project: None,
+                inbox: true,
+                archived: false,
+                limit: 30,
+                json: true,
+            })
+        );
+
+        assert_eq!(
+            parse_args(
+                &s(&[
+                    "chats",
+                    "create",
+                    "--title",
+                    "Spec draft",
+                    "--inbox",
+                    "--inbox-badge",
+                    "Prepping",
+                    "--inbox-summary",
+                    "Drafting API spec",
+                    "--json"
+                ]),
+                None
+            )
+            .unwrap(),
+            Action::Run(Command::ChatsCreate {
+                title: Some("Spec draft".into()),
+                project: None,
+                branch: None,
+                worktree: false,
+                agent: None,
+                model: None,
+                inbox: true,
+                inbox_badge: Some("Prepping".into()),
+                inbox_summary: Some("Drafting API spec".into()),
+                prompt: None,
+                prompt_file: None,
+                context_json: None,
+                wait: false,
+                timeout: 600,
+                json: true,
+            })
+        );
+
+        assert_eq!(
+            parse_args(
+                &s(&[
+                    "chats",
+                    "update",
+                    "chat-1",
+                    "--title",
+                    "Renamed",
+                    "--pin",
+                    "--unarchive",
+                    "--model",
+                    "opus",
+                    "--agent",
+                    "claude",
+                    "--branch",
+                    "feat/inbox",
+                    "--inbox-state",
+                    "accepted",
+                    "--inbox-badge",
+                    "Spec ready",
+                    "--inbox-summary",
+                    "Ready for review",
+                    "--json"
+                ]),
+                None
+            )
+            .unwrap(),
+            Action::Run(Command::ChatsUpdate {
+                chat_id: "chat-1".into(),
+                title: Some("Renamed".into()),
+                pinned: Some(true),
+                archived: Some(false),
+                model: Some("opus".into()),
+                agent: Some("claude".into()),
+                branch: Some("feat/inbox".into()),
+                inbox_state: Some(Some("accepted".into())),
+                inbox_badge: Some("Spec ready".into()),
+                inbox_summary: Some("Ready for review".into()),
+                json: true,
+            })
+        );
+
+        assert_eq!(
+            parse_args(&s(&["chats", "update", "chat-1", "--inbox-state", "none"]), None).unwrap(),
+            Action::Run(Command::ChatsUpdate {
+                chat_id: "chat-1".into(),
+                title: None,
+                pinned: None,
+                archived: None,
+                model: None,
+                agent: None,
+                branch: None,
+                inbox_state: Some(None),
+                inbox_badge: None,
+                inbox_summary: None,
+                json: false,
+            })
+        );
+        // Validation errors on chats update
+        assert!(parse_args(&s(&["chats", "update", "chat-1"]), None).is_err());
+        assert!(parse_args(&s(&["chats", "update", "chat-1", "--pin", "--unpin"]), None).is_err());
+        assert!(parse_args(&s(&["chats", "update", "chat-1", "--archive", "--unarchive"]), None).is_err());
+        assert!(parse_args(&s(&["chats", "update", "chat-1", "--inbox-state", "bogus"]), None).is_err());
+
+        assert_eq!(
+            parse_args(&s(&["chats", "delete", "chat-9", "--json"]), None).unwrap(),
+            Action::Run(Command::ChatsDelete {
+                chat_id: "chat-9".into(),
+                json: true,
+            })
+        );
+
+        assert_eq!(
+            parse_args(
+                &s(&[
+                    "chats",
+                    "handoff",
+                    "chat-1",
+                    "--preview",
+                    "--title",
+                    "Next",
+                    "--model",
+                    "neon",
+                    "--agent",
+                    "agy",
+                    "--project",
+                    "p1",
+                    "--branch",
+                    "main",
+                    "--worktree",
+                    "--json"
+                ]),
+                None
+            )
+            .unwrap(),
+            Action::Run(Command::ChatsHandoff {
+                chat_id: "chat-1".into(),
+                preview: true,
+                title: Some("Next".into()),
+                model: Some("neon".into()),
+                agent: Some("agy".into()),
+                project: Some("p1".into()),
+                branch: Some("main".into()),
+                worktree: true,
+                json: true,
+            })
+        );
+
+        assert_eq!(
+            parse_args(&s(&["chats", "guide", "chat-1", "--generate", "--json"]), None).unwrap(),
+            Action::Run(Command::ChatsGuide {
+                chat_id: "chat-1".into(),
+                generate: true,
+                json: true,
+            })
+        );
+        assert_eq!(
+            parse_args(&s(&["chats", "files", "chat-1", "--read", "docs/spec.md"]), None).unwrap(),
+            Action::Run(Command::ChatsFiles {
+                chat_id: "chat-1".into(),
+                read: Some("docs/spec.md".into()),
+                json: false,
+            })
+        );
+        assert_eq!(
+            parse_args(
+                &s(&[
+                    "chats",
+                    "doc-comments",
+                    "chat-1",
+                    "--add",
+                    "--path",
+                    "README.md",
+                    "--quote",
+                    "Overview",
+                    "--comment",
+                    "Clarify setup",
+                    "--json"
+                ]),
+                None
+            )
+            .unwrap(),
+            Action::Run(Command::ChatsDocComments {
+                chat_id: "chat-1".into(),
+                add: true,
+                path: Some("README.md".into()),
+                quote: Some("Overview".into()),
+                comment: Some("Clarify setup".into()),
+                json: true,
+            })
+        );
+        assert!(parse_args(&s(&["chats", "doc-comments", "chat-1", "--add"]), None).is_err());
+        assert!(parse_args(&s(&["chats", "doc-comments", "chat-1", "--comment", "hi"]), None).is_err());
+
+        assert_eq!(
+            parse_args(&s(&["chats", "context-reset", "chat-1", "--json"]), None).unwrap(),
+            Action::Run(Command::ChatsContextReset {
+                chat_id: "chat-1".into(),
+                json: true,
+            })
+        );
+        assert_eq!(
+            parse_args(&s(&["chats", "git-status", "--json"]), None).unwrap(),
+            Action::Run(Command::ChatsGitStatus { json: true })
+        );
+    }
+
+    #[test]
+    fn parses_team_persona_outcomes_and_projects_commands() {
+        assert_eq!(
+            parse_args(
+                &s(&[
+                    "team",
+                    "persona",
+                    "create",
+                    "--name",
+                    "Release Bot",
+                    "--role",
+                    "Release Manager",
+                    "--prompt",
+                    "Watch releases",
+                    "--schedule",
+                    "60",
+                    "--runtime",
+                    "acp",
+                    "--agent",
+                    "agy",
+                    "--model",
+                    "neon",
+                    "--initials",
+                    "RB",
+                    "--accent",
+                    "#2563eb",
+                    "--enabled",
+                    "--json"
+                ]),
+                None
+            )
+            .unwrap(),
+            Action::Run(Command::TeamPersonaCreate {
+                name: "Release Bot".into(),
+                role: "Release Manager".into(),
+                prompt: Some("Watch releases".into()),
+                prompt_file: None,
+                schedule: Some(60),
+                runtime: Some("acp".into()),
+                agent: Some("agy".into()),
+                model: Some("neon".into()),
+                initials: Some("RB".into()),
+                accent: Some("#2563eb".into()),
+                enabled: Some(true),
+                json: true,
+            })
+        );
+        assert!(parse_args(&s(&["team", "persona", "create", "--name", "X"]), None).is_err());
+        assert!(parse_args(
+            &s(&["team", "persona", "create", "--name", "X", "--role", "R", "--runtime", "bad"]),
+            None
+        )
+        .is_err());
+
+        assert_eq!(
+            parse_args(
+                &s(&[
+                    "team",
+                    "persona",
+                    "update",
+                    "pm",
+                    "--role",
+                    "Principal PM",
+                    "--schedule",
+                    "0",
+                    "--disabled",
+                    "--json"
+                ]),
+                None
+            )
+            .unwrap(),
+            Action::Run(Command::TeamPersonaUpdate {
+                id: "pm".into(),
+                name: None,
+                role: Some("Principal PM".into()),
+                prompt: None,
+                prompt_file: None,
+                schedule: Some(0),
+                runtime: None,
+                agent: None,
+                model: None,
+                enabled: Some(false),
+                json: true,
+            })
+        );
+        assert!(parse_args(&s(&["team", "persona", "update", "pm"]), None).is_err());
+
+        assert_eq!(
+            parse_args(&s(&["team", "persona", "delete", "custom-bot", "--json"]), None).unwrap(),
+            Action::Run(Command::TeamPersonaDelete {
+                id: "custom-bot".into(),
+                json: true,
+            })
+        );
+
+        assert_eq!(
+            parse_args(
+                &s(&[
+                    "team",
+                    "outcomes",
+                    "--chat",
+                    "c1",
+                    "--title",
+                    "Shipped auth",
+                    "--status",
+                    "completed",
+                    "--summary",
+                    "All tests pass",
+                    "--card",
+                    "card-1",
+                    "--project-name",
+                    "Clankers",
+                    "--json"
+                ]),
+                None
+            )
+            .unwrap(),
+            Action::Run(Command::TeamOutcomes {
+                chat: "c1".into(),
+                title: "Shipped auth".into(),
+                status: "completed".into(),
+                summary: Some("All tests pass".into()),
+                card: Some("card-1".into()),
+                project_name: Some("Clankers".into()),
+                json: true,
+            })
+        );
+        assert!(parse_args(
+            &s(&["team", "outcomes", "--chat", "c1", "--title", "T", "--status", "nope"]),
+            None
+        )
+        .is_err());
+
+        assert_eq!(
+            parse_args(&s(&["projects", "get", "p1", "--json"]), None).unwrap(),
+            Action::Run(Command::ProjectsGet {
+                project_id: "p1".into(),
+                json: true,
+            })
+        );
+        assert_eq!(
+            parse_args(
+                &s(&[
+                    "projects",
+                    "create",
+                    "--name",
+                    "Web",
+                    "--path",
+                    "/tmp/web",
+                    "--color",
+                    "#10b981",
+                    "--description",
+                    "Web repo",
+                    "--json"
+                ]),
+                None
+            )
+            .unwrap(),
+            Action::Run(Command::ProjectsCreate {
+                name: "Web".into(),
+                path: "/tmp/web".into(),
+                color: Some("#10b981".into()),
+                description: Some("Web repo".into()),
+                json: true,
+            })
+        );
+        assert!(parse_args(&s(&["projects", "create", "--name", "Web"]), None).is_err());
+        assert_eq!(
+            parse_args(
+                &s(&["projects", "update", "p1", "--name", "Web v2", "--json"]),
+                None
+            )
+            .unwrap(),
+            Action::Run(Command::ProjectsUpdate {
+                project_id: "p1".into(),
+                name: Some("Web v2".into()),
+                path: None,
+                color: None,
+                description: None,
+                json: true,
+            })
+        );
+        assert!(parse_args(&s(&["projects", "update", "p1"]), None).is_err());
+        assert_eq!(
+            parse_args(&s(&["projects", "delete", "p1", "--json"]), None).unwrap(),
+            Action::Run(Command::ProjectsDelete {
+                project_id: "p1".into(),
+                json: true,
+            })
+        );
+    }
+
+    #[test]
+    fn parses_new_top_level_domains() {
+        assert_eq!(
+            parse_args(&s(&["search", "bot inbox", "--limit", "10", "--json"]), None).unwrap(),
+            Action::Run(Command::Search {
+                query: "bot inbox".into(),
+                limit: Some(10),
+                json: true,
+            })
+        );
+
+        assert_eq!(
+            parse_args(&s(&["terminals", "list", "--json"]), None).unwrap(),
+            Action::Run(Command::TerminalsList {
+                chat: None,
+                json: true,
+            })
+        );
+        assert_eq!(
+            parse_args(
+                &s(&[
+                    "terminals",
+                    "create",
+                    "--cwd",
+                    "/tmp",
+                    "--chat",
+                    "c1",
+                    "--cols",
+                    "120",
+                    "--rows",
+                    "40",
+                    "--json"
+                ]),
+                None
+            )
+            .unwrap(),
+            Action::Run(Command::TerminalsCreate {
+                cwd: Some("/tmp".into()),
+                chat: Some("c1".into()),
+                cols: Some(120),
+                rows: Some(40),
+                json: true,
+            })
+        );
+        assert_eq!(
+            parse_args(&s(&["terminals", "delete", "term-1", "--json"]), None).unwrap(),
+            Action::Run(Command::TerminalsDelete {
+                id: "term-1".into(),
+                json: true,
+            })
+        );
+        assert_eq!(
+            parse_args(&s(&["terminals", "buffer", "term-1", "--json"]), None).unwrap(),
+            Action::Run(Command::TerminalsBuffer {
+                id: "term-1".into(),
+                json: true,
+            })
+        );
+        assert_eq!(
+            parse_args(
+                &s(&["terminals", "input", "term-1", "--text", "ls -la\n", "--json"]),
+                None
+            )
+            .unwrap(),
+            Action::Run(Command::TerminalsInput {
+                id: "term-1".into(),
+                text: Some("ls -la\n".into()),
+                file: None,
+                json: true,
+            })
+        );
+        assert!(parse_args(&s(&["terminals", "input", "term-1"]), None).is_err());
+        assert!(parse_args(
+            &s(&["terminals", "input", "term-1", "--text", "hi", "--file", "-"]),
+            None
+        )
+        .is_err());
+
+        assert_eq!(
+            parse_args(&s(&["approvals", "list", "--json"]), None).unwrap(),
+            Action::Run(Command::ApprovalsList {
+                all: false,
+                json: true,
+            })
+        );
+        assert_eq!(
+            parse_args(&s(&["permissions", "list", "--json"]), None).unwrap(),
+            Action::Run(Command::PermissionsList { json: true })
+        );
+        assert_eq!(
+            parse_args(&s(&["settings", "get", "--json"]), None).unwrap(),
+            Action::Run(Command::SettingsGet { json: true })
+        );
+
+        assert_eq!(
+            parse_args(&s(&["usage"]), None).unwrap(),
+            Action::Run(Command::Usage {
+                provider: None,
+                json: false,
+            })
+        );
+        assert_eq!(
+            parse_args(&s(&["usage", "--provider", "claude", "--json"]), None).unwrap(),
+            Action::Run(Command::Usage {
+                provider: Some("claude".into()),
+                json: true,
+            })
+        );
+        assert!(parse_args(&s(&["usage", "--provider", "openai"]), None).is_err());
+
+        assert_eq!(
+            parse_args(&s(&["ui", "state", "--json"]), None).unwrap(),
+            Action::Run(Command::UiState { json: true })
+        );
+        assert_eq!(
+            parse_args(
+                &s(&[
+                    "ui",
+                    "open",
+                    "chat",
+                    "--id",
+                    "c1",
+                    "--drawer",
+                    "diff",
+                    "--split",
+                    "c2",
+                    "--json"
+                ]),
+                None
+            )
+            .unwrap(),
+            Action::Run(Command::UiOpen {
+                target: "chat".into(),
+                id: Some("c1".into()),
+                drawer: Some("diff".into()),
+                split: Some("c2".into()),
+                json: true,
+            })
+        );
+        assert!(parse_args(&s(&["ui", "open", "bogus"]), None).is_err());
+        assert!(parse_args(&s(&["ui", "open", "chat", "--drawer", "invalid"]), None).is_err());
+        assert_eq!(
+            parse_args(
+                &s(&["ui", "toast", "Spec is ready!", "--tone", "success", "--json"]),
+                None
+            )
+            .unwrap(),
+            Action::Run(Command::UiToast {
+                message: "Spec is ready!".into(),
+                tone: Some("success".into()),
+                json: true,
+            })
+        );
+        assert!(parse_args(&s(&["ui", "toast", "Hello", "--tone", "loud"]), None).is_err());
+        assert!(parse_args(&s(&["ui", "toast"]), None).is_err());
+    }
+
+    #[test]
+    fn formats_inbox_and_terminal_human_outputs() {
+        let chats_cmd = Command::ChatsList {
+            project: None,
+            inbox: true,
+            archived: false,
+            limit: 30,
+            json: false,
+        };
+        let chats = json!([
+            {
+                "id": "chat-1",
+                "agent_id": "agy",
+                "model": "neon",
+                "title": "Prep Q2 roadmap",
+                "inbox_state": "pending",
+                "inbox_badge": "Spec ready",
+                "inbox_summary": "Draft ready for review"
+            }
+        ]);
+        let chats_out = format_human_output(&chats_cmd, &chats);
+        assert!(chats_out.contains("inbox:pending · Spec ready"));
+        assert!(chats_out.contains("Draft ready for review"));
+
+        let buf_cmd = Command::TerminalsBuffer {
+            id: "t1".into(),
+            json: false,
+        };
+        let buf = json!({
+            "id": "t1",
+            "data_b64": BASE64_STANDARD.encode("hello terminal\n"),
+            "status": "running"
+        });
+        assert_eq!(format_human_output(&buf_cmd, &buf), "hello terminal\n");
     }
 }
