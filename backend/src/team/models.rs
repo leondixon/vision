@@ -1,4 +1,4 @@
-use crate::models::AttachedContextItem;
+use crate::models::{AttachedContextItem, ToolCallRecord};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
@@ -47,6 +47,10 @@ pub struct TeamPersonaRecord {
     pub avatar: Option<String>,
     #[serde(default)]
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub cron_expr: Option<String>,
+    #[serde(default)]
+    pub event_subscriptions: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -92,6 +96,10 @@ pub struct TeamMessageRecord {
     pub text: String,
     pub created_at: String,
     pub action_card: Option<TeamActionCardRecord>,
+    #[serde(default)]
+    pub tool_calls: Vec<ToolCallRecord>,
+    #[serde(default)]
+    pub thoughts: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -154,6 +162,10 @@ pub struct CreatePersonaReq {
     pub agent_id: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub cron_expr: Option<String>,
+    #[serde(default)]
+    pub event_subscriptions: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -174,6 +186,10 @@ pub struct UpdatePersonaReq {
     pub agent_id: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub model: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub cron_expr: Option<Option<String>>,
+    #[serde(default)]
+    pub event_subscriptions: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -414,6 +430,24 @@ pub enum TeamWsEvent {
     },
     #[serde(rename = "team_trigger_updated")]
     TriggerUpdated { trigger: TeamTriggerRecord },
+    #[serde(rename = "team_stream_delta")]
+    StreamDelta {
+        persona_id: String,
+        trigger_id: String,
+        delta: String,
+    },
+    #[serde(rename = "team_stream_tool_call")]
+    StreamToolCall {
+        persona_id: String,
+        trigger_id: String,
+        tool_call: ToolCallRecord,
+    },
+    #[serde(rename = "team_stream_thought")]
+    StreamThought {
+        persona_id: String,
+        trigger_id: String,
+        thought: String,
+    },
     #[serde(rename = "team_reset")]
     Reset,
 }
@@ -513,6 +547,50 @@ pub fn is_valid_trigger_source(s: &str) -> bool {
         && s.len() <= 64
         && s.bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+pub const VALID_EVENT_SUBSCRIPTIONS: [&str; 3] = [
+    "linear.issue",
+    "chat.completed",
+    "grok_bot.reply",
+];
+
+pub fn is_valid_event_subscription(s: &str) -> bool {
+    VALID_EVENT_SUBSCRIPTIONS.contains(&s)
+}
+
+/// Validates, trims, lowercases, and deduplicates persona event subscriptions.
+pub fn normalize_and_validate_event_subscriptions(
+    raw: Vec<String>,
+) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for item in raw {
+        let norm = item.trim().to_ascii_lowercase();
+        if norm.is_empty() {
+            continue;
+        }
+        if !is_valid_event_subscription(&norm) {
+            return Err(format!(
+                "Invalid event subscription '{norm}': expected one of {}",
+                VALID_EVENT_SUBSCRIPTIONS.join(", ")
+            ));
+        }
+        if !out.contains(&norm) {
+            out.push(norm);
+        }
+    }
+    Ok(out)
+}
+
+/// Validates and normalizes an optional 5-field cron expression using `crate::team::cron::validate_cron_expr`.
+/// None or empty/whitespace-only strings normalize to `Ok(None)`.
+pub fn normalize_and_validate_cron_expr(raw: Option<&str>) -> Result<Option<String>, String> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let normalized = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+    crate::team::cron::validate_cron_expr(&normalized)?;
+    Ok(Some(normalized))
 }
 
 pub fn is_valid_outcome_status(s: &str) -> bool {

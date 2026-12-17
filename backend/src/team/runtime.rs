@@ -1,5 +1,5 @@
 use crate::acp_manager::{AcpStreamEvent, AcpTurnRequest, SessionTokenStore};
-use crate::models::{ChatMessage, ToolCallRecord};
+use crate::models::{AgentConfig, ChatMessage, ToolCallRecord};
 use crate::routes::AppState;
 use crate::swarm::backends::{cursor, TurnRequest};
 use crate::swarm::types::BackendKind;
@@ -27,6 +27,46 @@ struct TurnOutcome {
     text: String,
     action_card: Option<NewActionCard>,
     suppress_cardless_schedule: bool,
+    tool_calls: Vec<ToolCallRecord>,
+    thoughts: Vec<String>,
+}
+
+pub fn filter_messages_for_persona(
+    messages: Vec<TeamMessageRecord>,
+    persona_id: &str,
+) -> Vec<TeamMessageRecord> {
+    messages
+        .into_iter()
+        .filter(|m| m.persona_id.as_deref() == Some(persona_id) || m.persona_id.is_none())
+        .collect()
+}
+
+fn upsert_tool_call(list: &mut Vec<ToolCallRecord>, incoming: ToolCallRecord) -> ToolCallRecord {
+    if let Some(existing) = list.iter_mut().find(|tc| tc.id == incoming.id) {
+        if !incoming.title.is_empty() && incoming.title != "Tool call" {
+            existing.title = incoming.title;
+        }
+        if !incoming.kind.is_empty() {
+            existing.kind = incoming.kind;
+        }
+        if !incoming.status.is_empty() {
+            existing.status = incoming.status;
+        }
+        if incoming.input.is_some() {
+            existing.input = incoming.input;
+        }
+        if incoming.output.is_some() {
+            existing.output = incoming.output;
+        }
+        if incoming.diff.is_some() {
+            existing.diff = incoming.diff;
+        }
+        existing.clone()
+    } else {
+        let cloned = incoming.clone();
+        list.push(incoming);
+        cloned
+    }
 }
 
 struct CursorTokenGuard {
@@ -38,6 +78,27 @@ impl Drop for CursorTokenGuard {
     fn drop(&mut self) {
         self.store.revoke_for_chat(&self.chat_id);
     }
+}
+
+pub fn select_default_acp_agent_id(agents: &[AgentConfig]) -> Option<String> {
+    let enabled: Vec<&AgentConfig> = agents
+        .iter()
+        .filter(|a| a.enabled && a.id != "mock")
+        .collect();
+    for preferred in ["agy", "claude"] {
+        if let Some(found) = enabled.iter().find(|a| a.id == preferred) {
+            return Some(found.id.clone());
+        }
+    }
+    enabled.first().map(|a| a.id.clone())
+}
+
+/// Picks the best enabled non-mock ACP agent for personal bots that don't have an explicit
+/// `agent_id` configured (e.g. legacy `llm` personas), so chatting with them uses a real
+/// tool-capable agent instead of a canned deterministic fallback.
+pub fn resolve_default_acp_agent_id(state: &AppState) -> Option<String> {
+    let agents = state.agents.list();
+    select_default_acp_agent_id(&agents)
 }
 
 pub fn turn_timeout_duration() -> Duration {
@@ -136,7 +197,11 @@ pub fn build_prompt_envelope(
     if !recent_messages.is_empty() {
         out.push_str("recent team feed (last 10):\n");
         for m in recent_messages.iter().rev().take(10).rev() {
-            let author = m.persona_id.as_deref().unwrap_or(&m.author_kind);
+            let author = if m.author_kind == "user" {
+                "user"
+            } else {
+                m.persona_id.as_deref().unwrap_or(&m.author_kind)
+            };
             let card_note = m
                 .action_card
                 .as_ref()
@@ -151,7 +216,14 @@ pub fn build_prompt_envelope(
         }
     }
 
-    out.push_str("Read INSTRUCTIONS.md and MEMORY.md before acting. Reply NO_REPLY to stay silent.");
+    let is_user_chat = batch.iter().any(|t| t.source == "user");
+    if is_user_chat {
+        out.push_str(
+            "The user is chatting with you directly. Read INSTRUCTIONS.md and MEMORY.md, use available tools (such as `clankers grok-bot ...`, `clankers linear ...`, `clankers chats ...`) when helpful, and reply directly and conversationally to the user.",
+        );
+    } else {
+        out.push_str("Read INSTRUCTIONS.md and MEMORY.md before acting. Reply NO_REPLY to stay silent.");
+    }
     out
 }
 
@@ -240,10 +312,19 @@ pub async fn execute_trigger_batch(
             }));
     }
 
+    let fallback_acp_agent = if persona.runtime == "llm" && runner.allow_external_llm() {
+        resolve_default_acp_agent_id(&state)
+    } else {
+        None
+    };
+
     let initial_detail = match persona.runtime.as_str() {
         "acp" => format!("{} ({}) is working...", persona.name, persona.agent_id.as_deref().unwrap_or("acp")),
         "cursor" => format!("{} (cursor) is working...", persona.name),
-        _ => format!("{} is thinking...", persona.name),
+        _ => match fallback_acp_agent.as_deref() {
+            Some(aid) => format!("{} ({aid}) is working...", persona.name),
+            None => format!("{} is thinking...", persona.name),
+        },
     };
     state
         .events
@@ -272,9 +353,14 @@ pub async fn execute_trigger_batch(
     });
 
     let turn_result = match persona.runtime.as_str() {
-        "acp" => run_acp_turn(&state, &runner, &persona, &batch, inner_cancel_rx).await,
+        "acp" => run_acp_turn(&state, &runner, &persona, &batch, inner_cancel_rx, None).await,
         "cursor" => run_cursor_persona_turn(&state, &runner, &persona, &batch, inner_cancel_rx).await,
-        _ => run_llm_turn(&state, &runner, &persona, &batch, inner_cancel_rx).await,
+        _ => match fallback_acp_agent {
+            Some(aid) => {
+                run_acp_turn(&state, &runner, &persona, &batch, inner_cancel_rx, Some(aid)).await
+            }
+            None => run_llm_turn(&state, &runner, &persona, &batch, inner_cancel_rx).await,
+        },
     };
 
     watcher_handle.abort();
@@ -310,12 +396,14 @@ pub async fn execute_trigger_batch(
 
                 let allow_post = !outcome.suppress_cardless_schedule || card.is_some();
                 if allow_post {
-                    if let Ok(msg) = team_db::create_message(
+                    if let Ok(msg) = team_db::create_message_with_trace(
                         &state.db,
                         "persona",
                         Some(&persona_id),
                         outcome.text.trim(),
                         card,
+                        outcome.tool_calls,
+                        outcome.thoughts,
                     ) {
                         final_message_id = Some(msg.id.clone());
                         state
@@ -444,6 +532,8 @@ async fn run_llm_turn(
         text: ctx_and_out.text,
         action_card: ctx_and_out.action_card,
         suppress_cardless_schedule: is_schedule_checkin,
+        tool_calls: Vec::new(),
+        thoughts: Vec::new(),
     })
 }
 
@@ -453,22 +543,30 @@ async fn run_acp_turn(
     persona: &TeamPersonaRecord,
     batch: &[TeamTriggerRecord],
     cancel_rx: oneshot::Receiver<()>,
+    agent_id_override: Option<String>,
 ) -> Result<TurnOutcome, String> {
-    let agent_id = persona
-        .agent_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "ACP persona requires a configured agent_id".to_string())?
-        .to_string();
+    let agent_id = agent_id_override
+        .or_else(|| {
+            persona
+                .agent_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .ok_or_else(|| "ACP persona requires a configured agent_id".to_string())?;
 
     let ws_path = runner.workspace_dir_for(&persona.id)?;
-    let recent_messages = team_db::list_messages(&state.db).unwrap_or_default();
+    let recent_messages = filter_messages_for_persona(
+        team_db::list_messages(&state.db).unwrap_or_default(),
+        &persona.id,
+    );
     let envelope = build_prompt_envelope(persona, batch, &recent_messages);
     let primary_trigger_id = batch
         .first()
         .map(|t| t.id.clone())
         .unwrap_or_else(|| format!("trg_{}", uuid::Uuid::new_v4()));
+    let stream_trigger_id = primary_trigger_id.clone();
 
     let chat_id = format!("team:{}", persona.id);
     let envelope_msg = ChatMessage {
@@ -505,32 +603,62 @@ async fn run_acp_turn(
 
     let collect_task = tokio::spawn(async move {
         let mut final_text = String::new();
+        let mut tool_calls: Vec<ToolCallRecord> = Vec::new();
+        let mut thoughts: Vec<String> = Vec::new();
         let mut stream_err: Option<String> = None;
         while let Some(ev) = rx.recv().await {
             match ev {
-                AcpStreamEvent::Delta(chunk) => final_text.push_str(&chunk),
+                AcpStreamEvent::Delta(chunk) => {
+                    final_text.push_str(&chunk);
+                    if !chunk.is_empty() {
+                        events.publish(ServerEvent::Team(TeamWsEvent::StreamDelta {
+                            persona_id: persona_id.clone(),
+                            trigger_id: stream_trigger_id.clone(),
+                            delta: chunk,
+                        }));
+                    }
+                }
                 AcpStreamEvent::ToolCall(tc) => {
+                    let merged = upsert_tool_call(&mut tool_calls, tc);
+                    events.publish(ServerEvent::Team(TeamWsEvent::StreamToolCall {
+                        persona_id: persona_id.clone(),
+                        trigger_id: stream_trigger_id.clone(),
+                        tool_call: merged.clone(),
+                    }));
                     events.publish(ServerEvent::Team(TeamWsEvent::RunnerStatus {
                         persona_id: persona_id.clone(),
                         running: true,
-                        detail: Some(format_tool_call_detail(&persona_name, &tc)),
+                        detail: Some(format_tool_call_detail(&persona_name, &merged)),
                     }));
+                }
+                AcpStreamEvent::Thought(thought) => {
+                    if !thought.is_empty() {
+                        thoughts.push(thought.clone());
+                        events.publish(ServerEvent::Team(TeamWsEvent::StreamThought {
+                            persona_id: persona_id.clone(),
+                            trigger_id: stream_trigger_id.clone(),
+                            thought,
+                        }));
+                    }
                 }
                 AcpStreamEvent::Error(e) => {
                     stream_err = Some(e);
                 }
-                AcpStreamEvent::Thought(_)
-                | AcpStreamEvent::Plan(_)
-                | AcpStreamEvent::Usage(_) => {}
+                AcpStreamEvent::Plan(_) | AcpStreamEvent::Usage(_) => {}
             }
         }
-        (final_text, stream_err)
+        (final_text, tool_calls, thoughts, stream_err)
     });
 
     let stream_res = state.acp_manager.stream_turn(req, tx, cancel_rx).await;
-    let (final_text, stream_err) = collect_task
-        .await
-        .unwrap_or_else(|_| (String::new(), Some("ACP event collector panicked".to_string())));
+    let (final_text, tool_calls, thoughts, stream_err) = collect_task.await.unwrap_or_else(|_| {
+        (
+            String::new(),
+            Vec::new(),
+            Vec::new(),
+            Some("ACP event collector panicked".to_string()),
+        )
+    });
 
     stream_res?;
     if let Some(err) = stream_err {
@@ -541,6 +669,8 @@ async fn run_acp_turn(
         text: final_text,
         action_card: None,
         suppress_cardless_schedule: false,
+        tool_calls,
+        thoughts,
     })
 }
 
@@ -561,7 +691,10 @@ async fn run_cursor_persona_turn(
         chat_id: chat_id.clone(),
     };
 
-    let recent_messages = team_db::list_messages(&state.db).unwrap_or_default();
+    let recent_messages = filter_messages_for_persona(
+        team_db::list_messages(&state.db).unwrap_or_default(),
+        &persona.id,
+    );
     let envelope = build_prompt_envelope(persona, batch, &recent_messages);
     let cursor_session_id = team_db::get_cursor_session_id(&state.db, &persona.id)
         .ok()
@@ -626,6 +759,8 @@ async fn run_cursor_persona_turn(
         text: res.response_text,
         action_card: None,
         suppress_cardless_schedule: false,
+        tool_calls: Vec::new(),
+        thoughts: Vec::new(),
     })
 }
 
@@ -653,6 +788,8 @@ mod tests {
             workspace_dir: "/tmp/ws/ops".into(),
             avatar: Some("forge".into()),
             last_error: None,
+            cron_expr: None,
+            event_subscriptions: vec![],
         }
     }
 
@@ -689,5 +826,199 @@ mod tests {
         assert!(env.contains("event: Deploy failed"));
         assert!(env.contains("(truncated)"));
         assert!(env.contains("Read INSTRUCTIONS.md and MEMORY.md before acting. Reply NO_REPLY to stay silent."));
+    }
+
+    #[test]
+    fn test_prompt_envelope_for_user_chat_encourages_direct_reply() {
+        let persona = dummy_persona();
+        let trg = TeamTriggerRecord {
+            id: "trg_chat".into(),
+            persona_id: "ops".into(),
+            source: "user".into(),
+            event: "Say hi to product manager".into(),
+            payload: None,
+            dedupe_key: None,
+            status: "running".into(),
+            error: None,
+            message_id: None,
+            created_at: "2026-12-17T22:51:00Z".into(),
+            started_at: None,
+            finished_at: None,
+        };
+        let env = build_prompt_envelope(&persona, &[trg], &[]);
+        assert!(env.contains("event: Say hi to product manager"));
+        assert!(env.contains("The user is chatting with you directly"));
+        assert!(env.contains("clankers grok-bot"));
+        assert!(!env.contains("Reply NO_REPLY to stay silent"));
+    }
+
+    #[test]
+    fn test_select_default_acp_agent_id_preference_order() {
+        let mk = |id: &str, enabled: bool| AgentConfig {
+            id: id.into(),
+            name: id.into(),
+            description: String::new(),
+            transport: "acp".into(),
+            command: id.into(),
+            args: vec![],
+            env: Default::default(),
+            default_model: String::new(),
+            enabled,
+            builtin: true,
+        };
+        assert_eq!(
+            select_default_acp_agent_id(&[mk("mock", true), mk("claude", true), mk("agy", true)]),
+            Some("agy".into())
+        );
+        assert_eq!(
+            select_default_acp_agent_id(&[mk("mock", true), mk("agy", false), mk("claude", true)]),
+            Some("claude".into())
+        );
+        assert_eq!(
+            select_default_acp_agent_id(&[mk("mock", true), mk("codex", true)]),
+            Some("codex".into())
+        );
+        assert_eq!(select_default_acp_agent_id(&[mk("mock", true)]), None);
+    }
+
+    #[test]
+    fn test_filter_messages_for_persona_and_user_author_label() {
+        let mk_msg = |id: &str, author_kind: &str, persona_id: Option<&str>, text: &str| {
+            TeamMessageRecord {
+                id: id.into(),
+                author_kind: author_kind.into(),
+                persona_id: persona_id.map(str::to_string),
+                text: text.into(),
+                created_at: "2026-12-17T00:00:00Z".into(),
+                action_card: None,
+                tool_calls: vec![],
+                thoughts: vec![],
+            }
+        };
+
+        let all = vec![
+            mk_msg("m1", "user", None, "broadcast hello"),
+            mk_msg("m2", "user", Some("ops"), "1:1 question for ops"),
+            mk_msg("m3", "persona", Some("ops"), "ops answer"),
+            mk_msg("m4", "user", Some("other"), "private to other bot"),
+            mk_msg("m5", "persona", Some("other"), "other bot secret"),
+        ];
+
+        let filtered = filter_messages_for_persona(all, "ops");
+        let ids: Vec<&str> = filtered.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["m1", "m2", "m3"]);
+
+        let persona = dummy_persona();
+        let trg = TeamTriggerRecord {
+            id: "trg_1to1".into(),
+            persona_id: "ops".into(),
+            source: "user".into(),
+            event: "Follow up".into(),
+            payload: None,
+            dedupe_key: None,
+            status: "running".into(),
+            error: None,
+            message_id: None,
+            created_at: "2026-12-17T00:01:00Z".into(),
+            started_at: None,
+            finished_at: None,
+        };
+        let env = build_prompt_envelope(&persona, &[trg], &filtered);
+        assert!(env.contains("- user: broadcast hello"));
+        assert!(env.contains("- user: 1:1 question for ops"));
+        assert!(env.contains("- ops: ops answer"));
+        assert!(!env.contains("private to other bot"));
+        assert!(!env.contains("other bot secret"));
+    }
+
+    #[test]
+    fn test_upsert_tool_call_merges_by_id() {
+        let mut calls = Vec::new();
+        let first = upsert_tool_call(
+            &mut calls,
+            ToolCallRecord {
+                id: "call-1".into(),
+                title: "Read INSTRUCTIONS.md".into(),
+                kind: "read".into(),
+                status: "running".into(),
+                input: Some(serde_json::json!({ "path": "INSTRUCTIONS.md" })),
+                output: None,
+                diff: None,
+            },
+        );
+        assert_eq!(calls.len(), 1);
+        assert_eq!(first.status, "running");
+
+        let updated = upsert_tool_call(
+            &mut calls,
+            ToolCallRecord {
+                id: "call-1".into(),
+                title: "Tool call".into(), // placeholder should not overwrite original title
+                kind: String::new(),
+                status: "completed".into(),
+                input: None,
+                output: Some(serde_json::json!({ "ok": true })),
+                diff: None,
+            },
+        );
+        assert_eq!(calls.len(), 1);
+        assert_eq!(updated.title, "Read INSTRUCTIONS.md");
+        assert_eq!(updated.kind, "read");
+        assert_eq!(updated.status, "completed");
+        assert!(updated.input.is_some());
+        assert_eq!(updated.output, Some(serde_json::json!({ "ok": true })));
+    }
+
+    #[test]
+    fn test_team_stream_ws_events_serialize_flat() {
+        let delta_json: serde_json::Value = serde_json::from_str(
+            &ServerEvent::Team(TeamWsEvent::StreamDelta {
+                persona_id: "ops".into(),
+                trigger_id: "trg_1".into(),
+                delta: "Hello ".into(),
+            })
+            .to_ws_json()
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(delta_json["type"], "team_stream_delta");
+        assert_eq!(delta_json["persona_id"], "ops");
+        assert_eq!(delta_json["trigger_id"], "trg_1");
+        assert_eq!(delta_json["delta"], "Hello ");
+        assert!(delta_json.get("payload").is_none());
+
+        let thought_json: serde_json::Value = serde_json::from_str(
+            &ServerEvent::Team(TeamWsEvent::StreamThought {
+                persona_id: "ops".into(),
+                trigger_id: "trg_1".into(),
+                thought: "Checking logs".into(),
+            })
+            .to_ws_json()
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(thought_json["type"], "team_stream_thought");
+        assert_eq!(thought_json["thought"], "Checking logs");
+
+        let tc_json: serde_json::Value = serde_json::from_str(
+            &ServerEvent::Team(TeamWsEvent::StreamToolCall {
+                persona_id: "ops".into(),
+                trigger_id: "trg_1".into(),
+                tool_call: ToolCallRecord {
+                    id: "tc-9".into(),
+                    title: "List issues".into(),
+                    kind: "bash".into(),
+                    status: "completed".into(),
+                    input: None,
+                    output: None,
+                    diff: None,
+                },
+            })
+            .to_ws_json()
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(tc_json["type"], "team_stream_tool_call");
+        assert_eq!(tc_json["tool_call"]["id"], "tc-9");
     }
 }

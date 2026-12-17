@@ -1,11 +1,12 @@
 use crate::db::Database;
-use crate::models::AttachedContextItem;
+use crate::models::{AttachedContextItem, ToolCallRecord};
 use crate::team::models::{
     default_card_action_type, default_persona_avatar, derive_initials, is_valid_card_action_type,
     is_valid_card_status, is_valid_outcome_status, is_valid_persona_id, is_valid_persona_runtime,
-    is_valid_persona_status, normalize_persona_avatar, CreatePersonaReq, NewActionCard,
-    TeamActionCardRecord, TeamChatOutcomeRecord, TeamMessageRecord, TeamPersonaRecord,
-    TeamTriggerRecord, UpdatePersonaReq, UpsertChatOutcomeReq,
+    is_valid_persona_status, normalize_and_validate_cron_expr,
+    normalize_and_validate_event_subscriptions, normalize_persona_avatar, CreatePersonaReq,
+    NewActionCard, TeamActionCardRecord, TeamChatOutcomeRecord, TeamMessageRecord,
+    TeamPersonaRecord, TeamTriggerRecord, UpdatePersonaReq, UpsertChatOutcomeReq,
 };
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -16,7 +17,7 @@ use uuid::Uuid;
 const MAX_TEAM_MESSAGES: i64 = 200;
 const MAX_TRIGGERS_PER_PERSONA: i64 = 200;
 
-const PERSONA_SELECT_COLS: &str = "id, name, role, initials, accent, status, system_prompt, enabled, schedule_minutes, sources_json, last_run_at, is_builtin, runtime, agent_id, model, last_error, avatar";
+const PERSONA_SELECT_COLS: &str = "id, name, role, initials, accent, status, system_prompt, enabled, schedule_minutes, sources_json, last_run_at, is_builtin, runtime, agent_id, model, last_error, avatar, cron_expr, event_subscriptions_json";
 const CARD_SELECT_COLS: &str = "id, message_id, kind, ref_code, title, summary, tags_json, suggested_prompt, context_item_json, status, started_chat_id, created_at, updated_at, action_type, action_label, project_id, branch, use_worktree, agent_id, model, url, target_chat_id";
 const TRIGGER_SELECT_COLS: &str = "id, persona_id, source, event, payload_json, dedupe_key, status, error, message_id, created_at, started_at, finished_at";
 
@@ -140,6 +141,27 @@ pub fn init_team_tables(conn: &Connection) -> Result<(), String> {
     ensure_team_column(conn, "team_personas", "cursor_session_id", "TEXT")?;
     ensure_team_column(conn, "team_personas", "last_error", "TEXT")?;
     ensure_team_column(conn, "team_personas", "avatar", "TEXT")?;
+    ensure_team_column(conn, "team_personas", "cron_expr", "TEXT")?;
+    ensure_team_column(
+        conn,
+        "team_personas",
+        "event_subscriptions_json",
+        "TEXT NOT NULL DEFAULT '[]'",
+    )?;
+
+    // Team message trace migrations
+    ensure_team_column(
+        conn,
+        "team_messages",
+        "tool_calls_json",
+        "TEXT NOT NULL DEFAULT '[]'",
+    )?;
+    ensure_team_column(
+        conn,
+        "team_messages",
+        "thoughts_json",
+        "TEXT NOT NULL DEFAULT '[]'",
+    )?;
 
     // Rich action card migrations
     ensure_team_column(
@@ -219,6 +241,15 @@ fn row_to_persona(r: &rusqlite::Row<'_>) -> rusqlite::Result<TeamPersonaRecord> 
         .get::<_, Option<String>>(16)?
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
+    let cron_expr: Option<String> = r
+        .get::<_, Option<String>>(17)?
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let event_subscriptions_json: String = r
+        .get::<_, Option<String>>(18)?
+        .unwrap_or_else(|| "[]".to_string());
+    let event_subscriptions: Vec<String> =
+        serde_json::from_str(&event_subscriptions_json).unwrap_or_default();
     Ok(TeamPersonaRecord {
         id: r.get(0)?,
         name: r.get(1)?,
@@ -238,6 +269,8 @@ fn row_to_persona(r: &rusqlite::Row<'_>) -> rusqlite::Result<TeamPersonaRecord> 
         workspace_dir: String::new(),
         avatar,
         last_error: r.get(15)?,
+        cron_expr,
+        event_subscriptions,
     })
 }
 
@@ -404,16 +437,15 @@ pub fn create_persona(db: &Database, req: CreatePersonaReq) -> Result<TeamPerson
 
     let enabled = req.enabled.unwrap_or(true);
     let schedule_minutes = req.schedule_minutes.unwrap_or(0).max(0);
+    let cron_expr = normalize_and_validate_cron_expr(req.cron_expr.as_deref())?;
+    let event_subscriptions =
+        normalize_and_validate_event_subscriptions(req.event_subscriptions.unwrap_or_default())?;
     let sources = normalize_and_validate_sources(
         req.sources
             .unwrap_or_else(|| vec!["linear".to_string(), "chats".to_string()]),
     )?;
-    let status = if enabled {
-        if schedule_minutes > 0 {
-            "online"
-        } else {
-            "idle"
-        }
+    let status = if enabled && (schedule_minutes > 0 || cron_expr.is_some()) {
+        "online"
     } else {
         "idle"
     }
@@ -450,13 +482,15 @@ pub fn create_persona(db: &Database, req: CreatePersonaReq) -> Result<TeamPerson
 
     let now = Utc::now().to_rfc3339();
     let sources_json = serde_json::to_string(&sources).unwrap_or_else(|_| "[]".to_string());
+    let event_subscriptions_json =
+        serde_json::to_string(&event_subscriptions).unwrap_or_else(|_| "[]".to_string());
     let system_prompt = req.system_prompt.trim().to_string();
 
     db.with_conn(|conn| {
         conn.execute(
             "INSERT INTO team_personas
-             (id, name, role, initials, accent, status, system_prompt, enabled, schedule_minutes, sources_json, last_run_at, is_builtin, sort_order, created_at, updated_at, runtime, agent_id, model, cursor_session_id, last_error, avatar)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, 0, 100, ?11, ?11, ?12, ?13, ?14, NULL, NULL, ?15)",
+             (id, name, role, initials, accent, status, system_prompt, enabled, schedule_minutes, sources_json, last_run_at, is_builtin, sort_order, created_at, updated_at, runtime, agent_id, model, cursor_session_id, last_error, avatar, cron_expr, event_subscriptions_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, 0, 100, ?11, ?11, ?12, ?13, ?14, NULL, NULL, ?15, ?16, ?17)",
             params![
                 id,
                 name,
@@ -473,6 +507,8 @@ pub fn create_persona(db: &Database, req: CreatePersonaReq) -> Result<TeamPerson
                 agent_id,
                 model,
                 avatar,
+                cron_expr,
+                event_subscriptions_json,
             ],
         )
         .map_err(|e| format!("insert team persona: {e}"))?;
@@ -498,6 +534,8 @@ pub fn create_persona(db: &Database, req: CreatePersonaReq) -> Result<TeamPerson
         workspace_dir: String::new(),
         avatar,
         last_error: None,
+        cron_expr,
+        event_subscriptions,
     })
 }
 
@@ -546,6 +584,14 @@ pub fn update_persona(
     };
     let explicit_avatar = match req.avatar.as_deref() {
         Some(raw) => Some(normalize_persona_avatar(Some(raw))?),
+        None => None,
+    };
+    let explicit_cron_expr = match req.cron_expr {
+        Some(opt) => Some(normalize_and_validate_cron_expr(opt.as_deref())?),
+        None => None,
+    };
+    let validated_event_subscriptions = match req.event_subscriptions {
+        Some(subs) => Some(normalize_and_validate_event_subscriptions(subs)?),
         None => None,
     };
 
@@ -602,6 +648,12 @@ pub fn update_persona(
         if let Some(model_opt) = req.model {
             cur.model = clean_opt_str(model_opt);
         }
+        if let Some(cron_opt) = explicit_cron_expr {
+            cur.cron_expr = cron_opt;
+        }
+        if let Some(subs) = validated_event_subscriptions {
+            cur.event_subscriptions = subs;
+        }
 
         let runtime_changed = prev_runtime != cur.runtime;
 
@@ -611,7 +663,7 @@ pub fn update_persona(
         if let Some(enabled) = req.enabled {
             cur.enabled = enabled;
             if cur.status != "running" {
-                cur.status = if enabled && cur.schedule_minutes > 0 {
+                cur.status = if enabled && (cur.schedule_minutes > 0 || cur.cron_expr.is_some()) {
                     "online".to_string()
                 } else {
                     "idle".to_string()
@@ -625,6 +677,8 @@ pub fn update_persona(
         }
 
         let sources_json = serde_json::to_string(&cur.sources).unwrap_or_else(|_| "[]".to_string());
+        let event_subscriptions_json =
+            serde_json::to_string(&cur.event_subscriptions).unwrap_or_else(|_| "[]".to_string());
 
         if update_status {
             conn.execute(
@@ -633,8 +687,8 @@ pub fn update_persona(
                      system_prompt = ?7, enabled = ?8, schedule_minutes = ?9, sources_json = ?10,
                      runtime = ?11, agent_id = ?12, model = ?13,
                      cursor_session_id = CASE WHEN ?14 = 1 THEN NULL ELSE cursor_session_id END,
-                     avatar = ?15,
-                     updated_at = ?16
+                     avatar = ?15, cron_expr = ?16, event_subscriptions_json = ?17,
+                     updated_at = ?18
                  WHERE id = ?1",
                 params![
                     cur.id,
@@ -652,6 +706,8 @@ pub fn update_persona(
                     cur.model,
                     if runtime_changed { 1i64 } else { 0i64 },
                     cur.avatar,
+                    cur.cron_expr,
+                    event_subscriptions_json,
                     now,
                 ],
             )
@@ -663,8 +719,8 @@ pub fn update_persona(
                      system_prompt = ?6, enabled = ?7, schedule_minutes = ?8, sources_json = ?9,
                      runtime = ?10, agent_id = ?11, model = ?12,
                      cursor_session_id = CASE WHEN ?13 = 1 THEN NULL ELSE cursor_session_id END,
-                     avatar = ?14,
-                     updated_at = ?15
+                     avatar = ?14, cron_expr = ?15, event_subscriptions_json = ?16,
+                     updated_at = ?17
                  WHERE id = ?1",
                 params![
                     cur.id,
@@ -681,6 +737,8 @@ pub fn update_persona(
                     cur.model,
                     if runtime_changed { 1i64 } else { 0i64 },
                     cur.avatar,
+                    cur.cron_expr,
+                    event_subscriptions_json,
                     now,
                 ],
             )
@@ -762,7 +820,7 @@ pub fn finish_persona_run_state_with_error(
         let Some(cur) = get_persona_on_conn(conn, id)? else {
             return Ok(None);
         };
-        let next_status = if cur.enabled && cur.schedule_minutes > 0 {
+        let next_status = if cur.enabled && (cur.schedule_minutes > 0 || cur.cron_expr.is_some()) {
             "online"
         } else {
             "idle"
@@ -817,9 +875,9 @@ pub fn list_messages(db: &Database) -> Result<Vec<TeamMessageRecord>, String> {
     db.with_conn(|conn| {
         let mut msg_stmt = conn
             .prepare(
-                "SELECT id, author_kind, persona_id, text, created_at
+                "SELECT id, author_kind, persona_id, text, created_at, tool_calls_json, thoughts_json
                  FROM (
-                     SELECT id, author_kind, persona_id, text, created_at, rowid AS rid
+                     SELECT id, author_kind, persona_id, text, created_at, tool_calls_json, thoughts_json, rowid AS rid
                      FROM team_messages
                      ORDER BY created_at DESC, rowid DESC
                      LIMIT ?1
@@ -828,9 +886,25 @@ pub fn list_messages(db: &Database) -> Result<Vec<TeamMessageRecord>, String> {
             )
             .map_err(|e| e.to_string())?;
 
-        let raw_msgs: Vec<(String, String, Option<String>, String, String)> = msg_stmt
+        let raw_msgs: Vec<(
+            String,
+            String,
+            Option<String>,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+        )> = msg_stmt
             .query_map(params![MAX_TEAM_MESSAGES], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
             })
             .map_err(|e| e.to_string())?
             .collect::<Result<Vec<_>, _>>()
@@ -857,17 +931,29 @@ pub fn list_messages(db: &Database) -> Result<Vec<TeamMessageRecord>, String> {
 
         let messages = raw_msgs
             .into_iter()
-            .map(|(id, author_kind, persona_id, text, created_at)| {
-                let action_card = cards_by_msg.remove(&id);
-                TeamMessageRecord {
-                    id,
-                    author_kind,
-                    persona_id,
-                    text,
-                    created_at,
-                    action_card,
-                }
-            })
+            .map(
+                |(id, author_kind, persona_id, text, created_at, tool_calls_json, thoughts_json)| {
+                    let action_card = cards_by_msg.remove(&id);
+                    let tool_calls: Vec<ToolCallRecord> = tool_calls_json
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str(s).ok())
+                        .unwrap_or_default();
+                    let thoughts: Vec<String> = thoughts_json
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str(s).ok())
+                        .unwrap_or_default();
+                    TeamMessageRecord {
+                        id,
+                        author_kind,
+                        persona_id,
+                        text,
+                        created_at,
+                        action_card,
+                        tool_calls,
+                        thoughts,
+                    }
+                },
+            )
             .collect();
 
         Ok(messages)
@@ -881,14 +967,36 @@ pub fn create_message(
     text: &str,
     card: Option<NewActionCard>,
 ) -> Result<TeamMessageRecord, String> {
+    create_message_with_trace(db, author_kind, persona_id, text, card, Vec::new(), Vec::new())
+}
+
+pub fn create_message_with_trace(
+    db: &Database,
+    author_kind: &str,
+    persona_id: Option<&str>,
+    text: &str,
+    card: Option<NewActionCard>,
+    tool_calls: Vec<ToolCallRecord>,
+    thoughts: Vec<String>,
+) -> Result<TeamMessageRecord, String> {
     let now = Utc::now().to_rfc3339();
     let msg_id = format!("team-msg-{}", Uuid::new_v4());
+    let tool_calls_json = serde_json::to_string(&tool_calls).unwrap_or_else(|_| "[]".to_string());
+    let thoughts_json = serde_json::to_string(&thoughts).unwrap_or_else(|_| "[]".to_string());
 
     db.with_conn(|conn| {
         conn.execute(
-            "INSERT INTO team_messages (id, author_kind, persona_id, text, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![msg_id, author_kind, persona_id, text, now],
+            "INSERT INTO team_messages (id, author_kind, persona_id, text, created_at, tool_calls_json, thoughts_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                msg_id,
+                author_kind,
+                persona_id,
+                text,
+                now,
+                tool_calls_json,
+                thoughts_json
+            ],
         )
         .map_err(|e| format!("insert team message: {e}"))?;
 
@@ -969,6 +1077,8 @@ pub fn create_message(
             text: text.to_string(),
             created_at: now,
             action_card,
+            tool_calls,
+            thoughts,
         })
     })
 }
@@ -1268,7 +1378,7 @@ pub fn reconcile_stale_state_on_boot(db: &Database) -> Result<(usize, usize), St
         let reset_personas = conn
             .execute(
                 "UPDATE team_personas
-                 SET status = CASE WHEN enabled != 0 AND schedule_minutes > 0 THEN 'online' ELSE 'idle' END,
+                 SET status = CASE WHEN enabled != 0 AND (schedule_minutes > 0 OR (cron_expr IS NOT NULL AND TRIM(cron_expr) != '')) THEN 'online' ELSE 'idle' END,
                      updated_at = ?1
                  WHERE status = 'running'",
                 params![now],
@@ -1469,6 +1579,7 @@ mod tests {
                 runtime: Some("cursor".into()),
                 agent_id: None,
                 model: Some("grok".into()),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -2041,5 +2152,247 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(cleared.avatar, None);
+    }
+
+    #[test]
+    fn test_message_trace_persistence_and_idempotent_migrations() {
+        let db = Database::open_in_memory().unwrap();
+        let persona = create_persona(
+            &db,
+            CreatePersonaReq {
+                name: "Trace Bot".into(),
+                role: "Ops".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let tc = ToolCallRecord {
+            id: "tc-1".into(),
+            title: "Run clankers linear list".into(),
+            kind: "bash".into(),
+            status: "completed".into(),
+            input: Some(serde_json::json!({ "cmd": "clankers linear list" })),
+            output: Some(serde_json::json!({ "count": 3 })),
+            diff: None,
+        };
+        let created = create_message_with_trace(
+            &db,
+            "persona",
+            Some(&persona.id),
+            "Checked Linear backlog.",
+            None,
+            vec![tc.clone()],
+            vec!["Checking open issues first".into(), "Summarizing top 3".into()],
+        )
+        .unwrap();
+        assert_eq!(created.tool_calls.len(), 1);
+        assert_eq!(created.tool_calls[0].id, "tc-1");
+        assert_eq!(created.thoughts.len(), 2);
+
+        // Plain create_message delegates with empty trace
+        let plain = create_message(&db, "user", Some(&persona.id), "Thanks!", None).unwrap();
+        assert!(plain.tool_calls.is_empty());
+        assert!(plain.thoughts.is_empty());
+
+        // Hydrated from SQLite via list_messages
+        let listed = list_messages(&db).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].tool_calls.len(), 1);
+        assert_eq!(listed[0].tool_calls[0].title, "Run clankers linear list");
+        assert_eq!(listed[0].tool_calls[0].status, "completed");
+        assert_eq!(
+            listed[0].thoughts,
+            vec![
+                "Checking open issues first".to_string(),
+                "Summarizing top 3".to_string()
+            ]
+        );
+        assert_eq!(listed[1].persona_id.as_deref(), Some(persona.id.as_str()));
+        assert!(listed[1].tool_calls.is_empty());
+        assert!(listed[1].thoughts.is_empty());
+
+        // Idempotent migration on legacy DB missing new columns
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "
+            CREATE TABLE team_personas (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                role TEXT NOT NULL,
+                initials TEXT NOT NULL,
+                accent TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'online',
+                system_prompt TEXT NOT NULL DEFAULT '',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                schedule_minutes INTEGER NOT NULL DEFAULT 0,
+                sources_json TEXT NOT NULL DEFAULT '[\"linear\",\"chats\"]',
+                last_run_at TEXT,
+                is_builtin INTEGER NOT NULL DEFAULT 0,
+                sort_order INTEGER NOT NULL DEFAULT 100,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE team_messages (
+                id TEXT PRIMARY KEY,
+                author_kind TEXT NOT NULL,
+                persona_id TEXT,
+                text TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            INSERT INTO team_personas (id, name, role, initials, accent, status, system_prompt, enabled, schedule_minutes, sources_json, is_builtin, sort_order, created_at, updated_at)
+            VALUES ('legacy-1', 'Legacy', 'Ops', 'LG', '#5e6ad2', 'idle', '', 1, 0, '[]', 0, 100, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+            INSERT INTO team_messages (id, author_kind, persona_id, text, created_at)
+            VALUES ('legacy-msg-1', 'persona', 'legacy-1', 'Old reply', '2026-01-01T00:00:00Z');
+            ",
+        )
+        .unwrap();
+
+        init_team_tables(&conn).unwrap();
+        // Second call must remain idempotent
+        init_team_tables(&conn).unwrap();
+
+        let p = get_persona_on_conn(&conn, "legacy-1").unwrap().unwrap();
+        assert_eq!(p.cron_expr, None);
+        assert!(p.event_subscriptions.is_empty());
+        let (tc_json, th_json): (String, String) = conn
+            .query_row(
+                "SELECT tool_calls_json, thoughts_json FROM team_messages WHERE id = 'legacy-msg-1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(tc_json, "[]");
+        assert_eq!(th_json, "[]");
+    }
+
+    #[test]
+    fn test_persona_cron_and_event_subscriptions_crud() {
+        let db = Database::open_in_memory().unwrap();
+
+        // Reject invalid cron_expr and event_subscriptions on create
+        assert!(create_persona(
+            &db,
+            CreatePersonaReq {
+                name: "Bad Cron".into(),
+                role: "Ops".into(),
+                cron_expr: Some("0 9 * *".into()), // only 4 fields
+                ..Default::default()
+            },
+        )
+        .is_err());
+        assert!(create_persona(
+            &db,
+            CreatePersonaReq {
+                name: "Bad Cron Chars".into(),
+                role: "Ops".into(),
+                cron_expr: Some("0 9 * * MON".into()),
+                ..Default::default()
+            },
+        )
+        .is_err());
+        assert!(create_persona(
+            &db,
+            CreatePersonaReq {
+                name: "Bad Event".into(),
+                role: "Ops".into(),
+                event_subscriptions: Some(vec!["slack.message".into()]),
+                ..Default::default()
+            },
+        )
+        .is_err());
+
+        // Create with valid cron_expr + normalized/deduped event_subscriptions
+        let created = create_persona(
+            &db,
+            CreatePersonaReq {
+                name: "Morning Brief".into(),
+                role: "PM".into(),
+                schedule_minutes: Some(0),
+                cron_expr: Some("  0  9  *  *  1-5 ".into()),
+                event_subscriptions: Some(vec![
+                    "Linear.Issue".into(),
+                    "grok_bot.reply".into(),
+                    "linear.issue".into(),
+                ]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(created.cron_expr.as_deref(), Some("0 9 * * 1-5"));
+        assert_eq!(
+            created.event_subscriptions,
+            vec!["linear.issue".to_string(), "grok_bot.reply".to_string()]
+        );
+        assert_eq!(created.status, "online");
+
+        // Omitting cron_expr & event_subscriptions preserves them
+        let preserved = update_persona(
+            &db,
+            &created.id,
+            UpdatePersonaReq {
+                role: Some("Chief of Staff".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(preserved.cron_expr.as_deref(), Some("0 9 * * 1-5"));
+        assert_eq!(
+            preserved.event_subscriptions,
+            vec!["linear.issue".to_string(), "grok_bot.reply".to_string()]
+        );
+
+        // Update cron_expr and event_subscriptions (non-status branch)
+        let updated = update_persona(
+            &db,
+            &created.id,
+            UpdatePersonaReq {
+                cron_expr: Some(Some("*/15 * * * *".into())),
+                event_subscriptions: Some(vec!["chat.completed".into()]),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(updated.cron_expr.as_deref(), Some("*/15 * * * *"));
+        assert_eq!(updated.event_subscriptions, vec!["chat.completed".to_string()]);
+
+        // Clear cron_expr with Some(None) + toggle enabled (status branch)
+        let cleared = update_persona(
+            &db,
+            &created.id,
+            UpdatePersonaReq {
+                cron_expr: Some(None),
+                event_subscriptions: Some(vec![]),
+                enabled: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(cleared.cron_expr, None);
+        assert!(cleared.event_subscriptions.is_empty());
+        assert_eq!(cleared.status, "idle");
+
+        // Reject invalid cron_expr and event_subscriptions on update
+        assert!(update_persona(
+            &db,
+            &created.id,
+            UpdatePersonaReq {
+                cron_expr: Some(Some("invalid".into())),
+                ..Default::default()
+            },
+        )
+        .is_err());
+        assert!(update_persona(
+            &db,
+            &created.id,
+            UpdatePersonaReq {
+                event_subscriptions: Some(vec!["not.valid".into()]),
+                ..Default::default()
+            },
+        )
+        .is_err());
     }
 }

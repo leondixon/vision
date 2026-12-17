@@ -6,7 +6,7 @@
   import { grokBotStore } from '../stores/grokBot.svelte';
   import { teamStore } from '../stores/team.svelte';
   import { formatDayLabel, messageDayKey } from '../teamDisplay';
-  import type { PersonaBuilderDraft, TeamMessage } from '../teamTypes';
+  import type { PersonaBuilderDraft, TeamLiveStream, TeamMessage } from '../teamTypes';
   import PermissionCard from './PermissionCard.svelte';
   import ScrollToBottomPill from './ScrollToBottomPill.svelte';
   import StreamingStatusRow from './StreamingStatusRow.svelte';
@@ -78,14 +78,43 @@
 
   const feedSize = $derived(teamStore.filteredMessages.length + teamPermissions.length);
 
+  const liveStreams = $derived(teamStore.visibleLiveStreams);
+  // The status row can only expand one bot's trace; with several bots streaming it stays a summary.
+  const statusStream = $derived(liveStreams.length === 1 ? liveStreams[0] : undefined);
+
+  function liveMessage(stream: TeamLiveStream): TeamMessage {
+    return {
+      id: `live:${stream.personaId}:${stream.triggerId}`,
+      authorKind: 'persona',
+      personaId: stream.personaId,
+      text: stream.text,
+      timestamp: '',
+      createdAt: new Date(stream.startedAt).toISOString(),
+      actionCard: null,
+      toolCalls: [],
+      thoughts: []
+    };
+  }
+
   const runningPersonas = $derived(teamStore.personas.filter((p) => teamStore.isPersonaRunning(p.id)));
   const replyPersona = $derived(teamStore.getPersona(teamStore.replyPendingPersonaId));
   const activityText = $derived.by(() => {
-    if (replyPersona) return `${replyPersona.name} is typing`;
-    if (selectedPersona) {
-      return teamStore.isPersonaRunning(selectedPersona.id) ? `${selectedPersona.name} is working` : '';
+    if (selectedPersona && teamStore.isPersonaRunning(selectedPersona.id)) {
+      return teamStore.runningDetails[selectedPersona.id] || `${selectedPersona.name} is working`;
     }
-    if (runningPersonas.length === 1) return `${runningPersonas[0].name} is working`;
+    if (replyPersona && (!selectedPersona || replyPersona.id === selectedPersona.id)) {
+      return teamStore.runningDetails[replyPersona.id] || `${replyPersona.name} is typing`;
+    }
+    // Stream events can land before the runner status that marks the bot as running.
+    if (statusStream) {
+      const p = teamStore.getPersona(statusStream.personaId);
+      return (p && teamStore.runningDetails[p.id]) || `${p?.name ?? 'A bot'} is working`;
+    }
+    if (selectedPersona) return '';
+    if (runningPersonas.length === 1) {
+      const p = runningPersonas[0];
+      return teamStore.runningDetails[p.id] || `${p.name} is working`;
+    }
     if (runningPersonas.length > 1) return `${runningPersonas.length} teammates are working`;
     if (teamStore.replyPendingPersonaId) return 'A bot is typing';
     return '';
@@ -266,7 +295,7 @@
               <div class="skeleton-row"><span class="sk-avatar"></span><span class="sk-lines"></span></div>
               <div class="skeleton-row"><span class="sk-avatar"></span><span class="sk-lines"></span></div>
             </div>
-          {:else if teamStore.filteredMessages.length === 0}
+          {:else if teamStore.filteredMessages.length === 0 && liveStreams.length === 0}
             <EmptyState
               compact
               title={selectedPersona ? `No messages from ${selectedPersona.name} yet` : 'Your team is quiet'}
@@ -286,9 +315,17 @@
               <TeamFeedMessage
                 {msg}
                 filtered={Boolean(selectedPersona)}
-                isLast={i === teamStore.filteredMessages.length - 1 && !activityActive}
+                isLast={i === teamStore.filteredMessages.length - 1 && !activityActive && liveStreams.length === 0}
               />
             </div>
+          {/each}
+
+          {#each liveStreams as stream (stream.personaId)}
+            {#if stream.text}
+              <div class="msg-slot">
+                <TeamFeedMessage msg={liveMessage(stream)} filtered={Boolean(selectedPersona)} streaming />
+              </div>
+            {/if}
           {/each}
 
           {#if teamPermissions.length > 0}
@@ -309,7 +346,13 @@
 
           {#if activityActive}
             <div class="live-row">
-              <StreamingStatusRow label={activityText} startedAt={activityStartedAt} expandable={false} />
+              <StreamingStatusRow
+                label={activityText}
+                startedAt={statusStream?.startedAt ?? activityStartedAt}
+                toolCalls={statusStream?.toolCalls ?? []}
+                thoughts={statusStream?.thoughts ?? []}
+                expandable={statusStream !== undefined}
+              />
             </div>
           {/if}
         </div>

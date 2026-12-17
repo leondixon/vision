@@ -27,6 +27,7 @@ import {
   mapCard,
   mapMessage,
   mapPersona,
+  mapToolCall,
   mapTrigger,
   normalizeRemoteUrl,
   postAsPersona,
@@ -47,6 +48,7 @@ import type {
   TeamChatOutcomeInput,
   TeamConnectionStatus,
   TeamConnectionTestResult,
+  TeamLiveStream,
   TeamMessage,
   TeamPersona,
   TeamState,
@@ -55,6 +57,8 @@ import type {
   TriggerPersonaResult,
   UpsertPersonaInput
 } from '../teamTypes';
+
+import type { ToolCallRecord } from '../types';
 
 export type * from '../teamTypes';
 export type { BotDraftEntry, BotDraftSession } from '../botDrafts';
@@ -117,6 +121,20 @@ function saveBrainConfig(config: TeamBrainConfig) {
   }
 }
 
+/** ACP updates resend the call with empty/null fields; keep what the initial call already told us. */
+function mergeToolCall(prev: ToolCallRecord, next: ToolCallRecord): ToolCallRecord {
+  const genericTitle = !next.title || next.title === 'Tool call';
+  return {
+    ...prev,
+    title: genericTitle && prev.title ? prev.title : next.title,
+    kind: next.kind || prev.kind,
+    status: next.status || prev.status,
+    input: next.input ?? prev.input,
+    output: next.output ?? prev.output,
+    diff: next.diff ?? prev.diff
+  };
+}
+
 function errMessage(e: unknown): string {
   return (e as any)?.message || 'Team backend unreachable';
 }
@@ -134,6 +152,7 @@ class TeamStore {
   connectionError = $state<string | null>(null);
   isLoading = $state(false);
   runningPersonaIds = $state<string[]>([]);
+  runningDetails = $state<Record<string, string>>({});
   replyPendingPersonaId = $state<string | null>(null);
   /** Card currently launching a chat (UI double-click guard). */
   startingCardId = $state<string | null>(null);
@@ -144,6 +163,8 @@ class TeamStore {
   /** Last trigger update, surfaced as a subtle activity line until it fades. */
   latestTriggerActivity = $state<TeamTrigger | null>(null);
   private triggerActivityTimer: ReturnType<typeof setTimeout> | null = null;
+  /** In-flight replies keyed by persona id, fed by team_stream_* events. */
+  liveStreams = $state<Record<string, TeamLiveStream>>({});
 
   private generation = 0;
   private initPromise: Promise<void> | null = null;
@@ -227,9 +248,34 @@ class TeamStore {
         (m) => m.authorKind === 'user' || (m.personaId != null && this.personaIdSet.has(m.personaId))
       );
     }
+    const selected = this.selectedPersona;
+    // Unscoped user messages predate 1:1 threads; they only belong to a bot's DM when it is the only bot.
+    const includeLegacy = this.rawPersonas.length === 1;
     return this.messages.filter(
-      (m) => m.authorKind === 'user' || m.personaId === this.selectedPersona
+      (m) =>
+        m.personaId === selected ||
+        (includeLegacy && m.authorKind === 'user' && m.personaId == null)
     );
+  }
+
+  liveStreamFor(personaId: string): TeamLiveStream | undefined {
+    const stream = this.liveStreams[personaId];
+    if (!stream) return undefined;
+    const hasContent = stream.text.length > 0 || stream.toolCalls.length > 0 || stream.thoughts.length > 0;
+    return hasContent ? stream : undefined;
+  }
+
+  /** Streams to render in the current feed: the selected bot's, or every bot's in 'all'. */
+  get visibleLiveStreams(): TeamLiveStream[] {
+    if (this.selectedPersona !== 'all') {
+      const stream = this.liveStreamFor(this.selectedPersona);
+      return stream ? [stream] : [];
+    }
+    return Object.keys(this.liveStreams)
+      .filter((id) => this.personaIdSet.has(id))
+      .map((id) => this.liveStreamFor(id))
+      .filter((s): s is TeamLiveStream => s !== undefined)
+      .sort((a, b) => a.startedAt - b.startedAt);
   }
 
   /** Compat for the prototype Team panel. */
@@ -549,6 +595,7 @@ class TeamStore {
     this.abortAllDraftRequests();
     this.recentTriggers = [];
     this.latestTriggerActivity = null;
+    this.liveStreams = {};
     this.clearReplyPending();
     await this.refresh();
     if (next.mode === 'remote') this.connectRemoteSocket();
@@ -569,6 +616,7 @@ class TeamStore {
       this.triggerActivityTimer = null;
     }
     this.clearReplyPending();
+    this.liveStreams = {};
     this.connectionStatus = 'disconnected';
     this.isLoading = false;
   }
@@ -766,6 +814,7 @@ class TeamStore {
         if (msg.authorKind === 'persona') {
           this.personaReplySeq += 1;
           this.clearReplyPending();
+          if (msg.personaId) this.clearLiveStream(msg.personaId);
         }
         return;
       }
@@ -784,14 +833,50 @@ class TeamStore {
       case 'team_runner_status': {
         if (typeof ev.persona_id !== 'string') return;
         this.runnerSeq.set(ev.persona_id, (this.runnerSeq.get(ev.persona_id) ?? 0) + 1);
-        this.setRunning(ev.persona_id, Boolean(ev.running));
+        const detail = typeof ev.detail === 'string' && ev.detail.trim() ? ev.detail.trim() : null;
+        this.setRunning(ev.persona_id, Boolean(ev.running), detail);
+        if (!ev.running) this.clearLiveStream(ev.persona_id);
         return;
       }
       case 'team_trigger_updated': {
-        if (ev.trigger) this.upsertTrigger(mapTrigger(ev.trigger));
+        if (!ev.trigger) return;
+        const trigger = mapTrigger(ev.trigger);
+        this.upsertTrigger(trigger);
+        if (
+          (trigger.status === 'done' || trigger.status === 'failed') &&
+          this.liveStreams[trigger.personaId]?.triggerId === trigger.id
+        ) {
+          this.clearLiveStream(trigger.personaId);
+        }
+        return;
+      }
+      case 'team_stream_delta': {
+        if (typeof ev.persona_id !== 'string' || typeof ev.delta !== 'string') return;
+        const stream = this.streamFor(ev.persona_id, ev.trigger_id);
+        this.setLiveStream({ ...stream, text: stream.text + ev.delta });
+        return;
+      }
+      case 'team_stream_tool_call': {
+        if (typeof ev.persona_id !== 'string' || !ev.tool_call || typeof ev.tool_call !== 'object') return;
+        const toolCall = mapToolCall(ev.tool_call);
+        if (!toolCall.id) return;
+        const stream = this.streamFor(ev.persona_id, ev.trigger_id);
+        const idx = stream.toolCalls.findIndex((tc) => tc.id === toolCall.id);
+        const toolCalls =
+          idx === -1
+            ? [...stream.toolCalls, toolCall]
+            : stream.toolCalls.map((tc, i) => (i === idx ? mergeToolCall(tc, toolCall) : tc));
+        this.setLiveStream({ ...stream, toolCalls });
+        return;
+      }
+      case 'team_stream_thought': {
+        if (typeof ev.persona_id !== 'string' || typeof ev.thought !== 'string') return;
+        const stream = this.streamFor(ev.persona_id, ev.trigger_id);
+        this.setLiveStream({ ...stream, thoughts: [...stream.thoughts, ev.thought] });
         return;
       }
       case 'team_reset': {
+        this.liveStreams = {};
         void this.refresh();
         return;
       }
@@ -802,6 +887,25 @@ class TeamStore {
 
   private target() {
     return resolveTeamTarget(this.brainConfig);
+  }
+
+  /** Current stream for the persona, or a fresh one when a new trigger starts streaming. */
+  private streamFor(personaId: string, rawTriggerId: unknown): TeamLiveStream {
+    const triggerId = typeof rawTriggerId === 'string' ? rawTriggerId : '';
+    const existing = this.liveStreams[personaId];
+    if (existing && existing.triggerId === triggerId) return existing;
+    return { personaId, triggerId, text: '', toolCalls: [], thoughts: [], startedAt: Date.now() };
+  }
+
+  private setLiveStream(stream: TeamLiveStream) {
+    this.liveStreams = { ...this.liveStreams, [stream.personaId]: stream };
+  }
+
+  private clearLiveStream(personaId: string) {
+    if (!(personaId in this.liveStreams)) return;
+    const next = { ...this.liveStreams };
+    delete next[personaId];
+    this.liveStreams = next;
   }
 
   private emitDraftEvent(event: BotDraftEvent) {
@@ -922,6 +1026,10 @@ class TeamStore {
     this.messages = state.messages;
     this.chatOutcomes = state.chatOutcomes;
     this.runningPersonaIds = state.runner.runningPersonaIds;
+    // A refresh can land after the final reply; drop streams for bots that are no longer running.
+    const running = new Set(state.runner.runningPersonaIds);
+    const stale = Object.keys(this.liveStreams).filter((id) => !running.has(id));
+    for (const id of stale) this.clearLiveStream(id);
     if (this.selectedPersona !== 'all' && !state.personas.some((p) => p.id === this.selectedPersona)) {
       this.selectedPersona = 'all';
     }
@@ -1003,6 +1111,7 @@ class TeamStore {
     this.messages = this.messages.filter((m) => m.personaId !== id);
     this.recentTriggers = this.recentTriggers.filter((t) => t.personaId !== id);
     this.runningPersonaIds = this.runningPersonaIds.filter((x) => x !== id);
+    this.clearLiveStream(id);
     if (this.selectedPersona === id) this.selectedPersona = 'all';
   }
 
@@ -1011,10 +1120,19 @@ class TeamStore {
     this.chatOutcomes = [outcome, ...rest];
   }
 
-  private setRunning(personaId: string, running: boolean) {
+  private setRunning(personaId: string, running: boolean, detail?: string | null) {
     const has = this.runningPersonaIds.includes(personaId);
     if (running && !has) this.runningPersonaIds = [...this.runningPersonaIds, personaId];
     if (!running && has) this.runningPersonaIds = this.runningPersonaIds.filter((x) => x !== personaId);
+    if (!running) {
+      if (personaId in this.runningDetails) {
+        const next = { ...this.runningDetails };
+        delete next[personaId];
+        this.runningDetails = next;
+      }
+    } else if (detail) {
+      this.runningDetails = { ...this.runningDetails, [personaId]: detail };
+    }
   }
 
   private setReplyPending(personaId: string) {

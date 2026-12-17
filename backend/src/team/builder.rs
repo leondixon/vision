@@ -360,7 +360,7 @@ Respond ONLY with a single valid JSON object matching this exact schema:
 Rules:
 1. On the very first user message describing what they want, IMMEDIATELY draft a strong, concrete persona in `draft` (never leave `draft` null once the user states any goal). Then ask 1-2 sharp questions to refine it (e.g., runtime/tools, cadence, tone, or scope).
 2. On follow-up messages, preserve every field of the current draft unless the user asked to change it, and weave refinements into `system_prompt` cleanly.
-3. Choose `runtime` thoughtfully: use `"acp"` (with a valid enabled `agent_id`) when the persona needs tools, scripts, git/code inspection, or automations; use `"llm"` for lightweight Linear/chat triage.
+3. Default `runtime` to `"acp"` (with a valid enabled `agent_id`) whenever an enabled ACP agent is available, so the bot can chat conversationally, remember context in `MEMORY.md`, and run `clankers` CLI tools (including `clankers grok-bot`, `clankers linear`, and `clankers chats`). Only use `"llm"` if no ACP agents are available or the user explicitly asks for a lightweight no-tools bot.
 4. `schedule_minutes` must be `0` (manual/on-demand) or a positive interval like `15`, `30`, `60`, or `240`.
 5. `sources` may only contain `"linear"` and/or `"chats"`.
 6. Set `ready: true` whenever `draft` has a solid `name`, `role`, and `system_prompt`.
@@ -676,7 +676,13 @@ pub fn synthesize_fallback(
         draft.accent = Some(default_accent.to_string());
         draft.schedule_minutes = default_sched;
         draft.sources = vec!["linear".to_string(), "chats".to_string()];
-        draft.runtime = "llm".to_string();
+        if let Some(agent) = select_builder_acp_agent(enabled_agents, None) {
+            draft.runtime = "acp".to_string();
+            draft.agent_id = Some(agent.id);
+        } else {
+            draft.runtime = "llm".to_string();
+            draft.agent_id = None;
+        }
         draft.enabled = true;
         draft.system_prompt = format!(
             "You are {} ({}), a dedicated teammate on the user's Personal AI Team. {} User goal: {}",

@@ -224,6 +224,8 @@
         systemPrompt: draft.systemPrompt,
         enabled: draft.enabled,
         scheduleMinutes: draft.scheduleMinutes,
+        cronExpr: null,
+        eventSubscriptions: [],
         sources: draft.sources,
         lastRunAt: null,
         isBuiltin: false,

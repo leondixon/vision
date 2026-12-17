@@ -5,7 +5,9 @@
   import { teamStore } from '../../stores/team.svelte';
   import { personaHealth } from '../../teamDisplay';
   import type { TeamMessage } from '../../teamTypes';
+  import { filterVisibleToolCalls } from '../../toolSteps';
   import RobotAvatar from '../RobotAvatar.svelte';
+  import MessageActivityDisclosure from '../message/MessageActivityDisclosure.svelte';
   import MessageMarkdown from '../message/MessageMarkdown.svelte';
   import UserMessageBubble from '../message/UserMessageBubble.svelte';
   import { writeClipboard } from '../message/clipboard';
@@ -19,9 +21,11 @@
     filtered: boolean;
     /** Last row in the feed: its hover footer stays visible, like main chat. */
     isLast?: boolean;
+    /** In-flight reply: renders text block-by-block and hides the footer; tools/thoughts live in the status row. */
+    streaming?: boolean;
   }
 
-  let { msg, filtered, isLast = false }: Props = $props();
+  let { msg, filtered, isLast = false, streaming = false }: Props = $props();
 
   const COPIED_RESET_MS = 1600;
 
@@ -32,6 +36,10 @@
   const persona = $derived(isUser ? undefined : teamStore.getPersona(msg.personaId));
   const authorName = $derived(persona?.name ?? 'Team');
   const fullTime = $derived(absoluteTime(msg.createdAt));
+  const toolCalls = $derived(isUser || streaming ? [] : filterVisibleToolCalls(msg.toolCalls));
+  const thoughts = $derived(
+    isUser || streaming ? [] : msg.thoughts.filter((t) => t.trim().length > 0)
+  );
 
   onDestroy(() => {
     if (copiedTimer) clearTimeout(copiedTimer);
@@ -84,7 +92,10 @@
   <article
     class="msg-row"
     class:last-row={isLast}
-    aria-label={`Message from ${authorName}${persona ? `, ${persona.role}` : ''}`}
+    aria-label={streaming
+      ? `${authorName} is replying`
+      : `Message from ${authorName}${persona ? `, ${persona.role}` : ''}`}
+    aria-busy={streaming || undefined}
   >
     <div class="msg-author">
       <span class="avatar-wrap" aria-hidden="true">
@@ -121,8 +132,19 @@
       {/if}
     </div>
 
+    {#if toolCalls.length > 0 || thoughts.length > 0}
+      <MessageActivityDisclosure
+        {toolCalls}
+        {thoughts}
+        planEntries={[]}
+        streaming={false}
+        createdAt={msg.createdAt}
+        turnStartedAt={null}
+      />
+    {/if}
+
     {#if msg.text}
-      <MessageMarkdown content={msg.text} messageId={msg.id} />
+      <MessageMarkdown content={msg.text} messageId={msg.id} {streaming} />
     {/if}
 
     {#if msg.actionCard}
@@ -131,9 +153,11 @@
       </div>
     {/if}
 
-    <div class="msg-footer quiet">
-      {@render footer()}
-    </div>
+    {#if !streaming}
+      <div class="msg-footer quiet">
+        {@render footer()}
+      </div>
+    {/if}
   </article>
 {/if}
 

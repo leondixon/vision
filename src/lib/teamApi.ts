@@ -1,4 +1,6 @@
 import { getApiBase, getAuthToken } from './api';
+import type { ToolCallRecord } from './types';
+import { TEAM_EVENT_SUBSCRIPTIONS } from './teamTypes';
 import type {
   NewActionCardInput,
   PersonaBuilderChatInput,
@@ -12,6 +14,7 @@ import type {
   TeamCardKind,
   TeamCardStatus,
   TeamChatOutcome,
+  TeamEventSubscription,
   TeamChatOutcomeInput,
   TeamConnectionTestResult,
   TeamMessage,
@@ -111,6 +114,26 @@ function optStr(v: unknown): string | null {
   return typeof v === 'string' && v.length > 0 ? v : null;
 }
 
+function mapEventSubscriptions(v: unknown): TeamEventSubscription[] {
+  return TEAM_EVENT_SUBSCRIPTIONS.filter((ev) => Array.isArray(v) && v.includes(ev));
+}
+
+export function mapToolCall(raw: any): ToolCallRecord {
+  return {
+    id: String(raw?.id ?? ''),
+    title: typeof raw?.title === 'string' ? raw.title : '',
+    kind: typeof raw?.kind === 'string' ? raw.kind : '',
+    status: typeof raw?.status === 'string' ? raw.status : '',
+    input: raw?.input,
+    output: raw?.output,
+    diff: typeof raw?.diff === 'string' ? raw.diff : null
+  };
+}
+
+function mapToolCalls(v: unknown): ToolCallRecord[] {
+  return Array.isArray(v) ? v.filter((x) => x && typeof x === 'object').map(mapToolCall) : [];
+}
+
 function mapRuntime(v: unknown): PersonaRuntime {
   return v === 'acp' || v === 'cursor' ? v : 'llm';
 }
@@ -131,6 +154,8 @@ export function mapPersona(raw: any): TeamPersona {
     systemPrompt: raw.system_prompt ?? '',
     enabled: raw.enabled ?? true,
     scheduleMinutes: Number(raw.schedule_minutes ?? 0),
+    cronExpr: optStr(typeof raw.cron_expr === 'string' ? raw.cron_expr.trim() : null),
+    eventSubscriptions: mapEventSubscriptions(raw.event_subscriptions),
     sources: strArray(raw.sources),
     lastRunAt: raw.last_run_at ?? null,
     isBuiltin: Boolean(raw.is_builtin),
@@ -205,7 +230,9 @@ export function mapMessage(raw: any): TeamMessage {
     text: raw.text ?? '',
     timestamp: formatTeamTimestamp(createdAt),
     createdAt,
-    actionCard: raw.action_card ? mapCard(raw.action_card) : null
+    actionCard: raw.action_card ? mapCard(raw.action_card) : null,
+    toolCalls: mapToolCalls(raw.tool_calls),
+    thoughts: strArray(raw.thoughts)
   };
 }
 
@@ -245,6 +272,8 @@ function personaBody(input: Partial<UpsertPersonaInput>): Record<string, unknown
   if (input.systemPrompt !== undefined) body.system_prompt = input.systemPrompt;
   if (input.enabled !== undefined) body.enabled = input.enabled;
   if (input.scheduleMinutes !== undefined) body.schedule_minutes = input.scheduleMinutes;
+  if (input.cronExpr !== undefined) body.cron_expr = input.cronExpr;
+  if (input.eventSubscriptions !== undefined) body.event_subscriptions = input.eventSubscriptions;
   if (input.sources !== undefined) body.sources = input.sources;
   if (input.runtime !== undefined) body.runtime = input.runtime;
   if (input.agentId !== undefined) body.agent_id = input.agentId;

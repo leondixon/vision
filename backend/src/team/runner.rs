@@ -206,6 +206,10 @@ impl TeamRunner {
             .collect()
     }
 
+    pub fn allow_external_llm(&self) -> bool {
+        self.allow_external_llm
+    }
+
     pub fn cursor_procs(&self) -> RunningProcesses {
         self.cursor_procs.clone()
     }
@@ -669,7 +673,8 @@ impl TeamRunner {
         };
 
         let all_messages = team_db::list_messages(&state.db).unwrap_or_default();
-        let recent_messages: Vec<TeamMessageRecord> = all_messages
+        let scoped_messages = runtime::filter_messages_for_persona(all_messages, &persona.id);
+        let recent_messages: Vec<TeamMessageRecord> = scoped_messages
             .into_iter()
             .rev()
             .take(10)
@@ -752,7 +757,9 @@ impl TeamRunner {
             return Err(format!("Persona '{persona_id}' not found"));
         };
 
-        if persona.runtime != "llm" {
+        let use_agent_runtime = persona.runtime != "llm"
+            || (self.allow_external_llm && runtime::resolve_default_acp_agent_id(&state).is_some());
+        if use_agent_runtime {
             let (source, event) = if is_manual {
                 ("manual".to_string(), "Manual check-in".to_string())
             } else {
@@ -869,7 +876,9 @@ impl TeamRunner {
         persona: TeamPersonaRecord,
         user_text: String,
     ) {
-        if persona.runtime != "llm" {
+        let use_agent_runtime = persona.runtime != "llm"
+            || (self.allow_external_llm && runtime::resolve_default_acp_agent_id(&state).is_some());
+        if use_agent_runtime {
             let _ = self.enqueue_trigger(
                 state,
                 persona,
@@ -1031,10 +1040,63 @@ impl TeamRunner {
             .and_then(|v| v.as_str())
             .map(str::to_string)
     }
+    /// Wakes all enabled personas subscribed to `event_kind` (e.g. `chat.completed`, `grok_bot.reply`, `linear.issue`).
+    pub fn dispatch_subscribed_event(
+        &self,
+        state: &AppState,
+        event_kind: &str,
+        event_summary: String,
+        source: String,
+        payload: Option<Value>,
+        dedupe_prefix: Option<&str>,
+        exclude_persona_id: Option<&str>,
+    ) {
+        let Ok(personas) = team_db::list_personas(&state.db) else {
+            return;
+        };
+        for persona in personas {
+            if !persona.enabled {
+                continue;
+            }
+            if exclude_persona_id == Some(persona.id.as_str()) {
+                continue;
+            }
+            if !persona
+                .event_subscriptions
+                .iter()
+                .any(|sub| sub.eq_ignore_ascii_case(event_kind))
+            {
+                continue;
+            }
+            if !self.check_and_record_trigger_rate(&persona.id) {
+                continue;
+            }
+            let dedupe_key = dedupe_prefix.map(|prefix| format!("{prefix}:{}", persona.id));
+            let _ = self.enqueue_trigger(
+                state.clone(),
+                persona,
+                event_summary.clone(),
+                source.clone(),
+                payload.clone(),
+                dedupe_key,
+            );
+        }
+    }
 }
 
 pub fn is_persona_due(persona: &TeamPersonaRecord, now: DateTime<Utc>) -> bool {
-    if !persona.enabled || persona.schedule_minutes <= 0 {
+    if !persona.enabled {
+        return false;
+    }
+    if let Some(expr) = persona
+        .cron_expr
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return crate::team::cron::is_cron_due(expr, persona.last_run_at.as_deref(), now);
+    }
+    if persona.schedule_minutes <= 0 {
         return false;
     }
     let Some(ref last_run) = persona.last_run_at else {
@@ -1061,7 +1123,8 @@ pub fn spawn_scheduler(state: AppState) -> tokio::task::JoinHandle<()> {
     state.team.sync_all_workspaces(&state);
 
     tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(Duration::from_secs(60));
+        // Tick every 30s so a slow tick never skips a 1-minute cron boundary.
+        let mut ticker = tokio::time::interval(Duration::from_secs(30));
         // Consume the immediate first tick so startup does not stampede checks at t=0.
         ticker.tick().await;
         loop {
@@ -1984,6 +2047,8 @@ mod tests {
             workspace_dir: String::new(),
             avatar: Some(crate::team::models::default_persona_avatar(id).into()),
             last_error: None,
+            cron_expr: None,
+            event_subscriptions: vec![],
         }
     }
 

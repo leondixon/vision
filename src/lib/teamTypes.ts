@@ -1,4 +1,4 @@
-import type { AttachedContextItem } from './types';
+import type { AttachedContextItem, ToolCallRecord } from './types';
 
 export type TeamBrainMode = 'local' | 'remote';
 export type TeamConnectionStatus = 'connected' | 'connecting' | 'disconnected' | 'error';
@@ -9,6 +9,13 @@ export type TeamTriggerStatus = 'queued' | 'running' | 'done' | 'failed';
 export type TeamCardKind = 'linear' | 'pr' | 'qa' | 'chat';
 export type PersonaStatus = 'online' | 'idle' | 'running';
 export type TeamChatOutcomeStatus = 'started' | 'active' | 'completed' | 'blocked';
+export type TeamEventSubscription = 'linear.issue' | 'chat.completed' | 'grok_bot.reply';
+
+export const TEAM_EVENT_SUBSCRIPTIONS: readonly TeamEventSubscription[] = [
+  'linear.issue',
+  'chat.completed',
+  'grok_bot.reply'
+];
 
 export interface TeamBrainConfig {
   mode: TeamBrainMode;
@@ -28,6 +35,9 @@ export interface TeamPersona {
   systemPrompt: string;
   enabled: boolean;
   scheduleMinutes: number;
+  /** 5-field cron expression evaluated in UTC; takes the place of scheduleMinutes when set. */
+  cronExpr: string | null;
+  eventSubscriptions: TeamEventSubscription[];
   sources: string[];
   lastRunAt: string | null;
   isBuiltin: boolean;
@@ -128,6 +138,18 @@ export interface TeamMessage {
   timestamp: string;
   createdAt: string;
   actionCard?: TeamActionCard | null;
+  toolCalls: ToolCallRecord[];
+  thoughts: string[];
+}
+
+/** In-flight persona reply assembled from team_stream_* WS events. */
+export interface TeamLiveStream {
+  personaId: string;
+  triggerId: string;
+  text: string;
+  toolCalls: ToolCallRecord[];
+  thoughts: string[];
+  startedAt: number;
 }
 
 export interface TeamChatOutcome {
@@ -149,6 +171,8 @@ export interface UpsertPersonaInput {
   systemPrompt: string;
   enabled?: boolean;
   scheduleMinutes?: number;
+  cronExpr?: string | null;
+  eventSubscriptions?: TeamEventSubscription[];
   sources?: string[];
   runtime?: PersonaRuntime;
   agentId?: string | null;

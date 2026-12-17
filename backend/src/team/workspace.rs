@@ -198,6 +198,7 @@ The `clankers` CLI is on your `PATH` and pre-authenticated with your scoped sess
 
 ## Workspace Rules
 
+- You can be triggered autonomously by your configured cron schedule, subscribed events (`linear.issue`, `chat.completed`, `grok_bot.reply`), or scripts placed in `automations/` calling `../bin/trigger`.
 - `MEMORY.md` belongs to you. Read it at the start of every turn and update it with durable facts, decisions, and state.
 - `automations/` belongs to you. Place pollers, scripts, or webhook listeners here.
 - Any external script, cron job, launchd agent, or `nohup` loop **must** trigger you via `./bin/trigger`:
@@ -383,6 +384,8 @@ mod tests {
             workspace_dir: String::new(),
             avatar: Some("forge".into()),
             last_error: None,
+            cron_expr: None,
+            event_subscriptions: vec![],
         }
     }
 
@@ -471,6 +474,12 @@ mod tests {
         assert!(fs::read_to_string(ws.join("INSTRUCTIONS.md"))
             .unwrap()
             .contains("Updated prompt v2"));
+        let instructions_md = fs::read_to_string(ws.join("INSTRUCTIONS.md")).unwrap();
+        assert!(instructions_md.contains("cron schedule"));
+        assert!(instructions_md.contains("linear.issue"));
+        assert!(instructions_md.contains("chat.completed"));
+        assert!(instructions_md.contains("grok_bot.reply"));
+        assert!(instructions_md.contains("../bin/trigger"));
         assert!(fs::read_to_string(ws.join(".clankers/env"))
             .unwrap()
             .contains("CLANKERS_SESSION_TOKEN='clks_tok_v2'"));

@@ -5,13 +5,21 @@
   import { registerEscapeLayer } from '../escapeStack';
   import { store } from '../stores/app.svelte';
   import { teamStore } from '../stores/team.svelte';
-  import type {
-    PersonaBuilderDraft,
-    PersonaRuntime,
-    TeamPersona,
-    UpsertPersonaInput
+  import {
+    TEAM_EVENT_SUBSCRIPTIONS,
+    type PersonaBuilderDraft,
+    type PersonaRuntime,
+    type TeamEventSubscription,
+    type TeamPersona,
+    type UpsertPersonaInput
   } from '../teamTypes';
-  import { personaRuntimeLabel } from '../teamDisplay';
+  import {
+    EVENT_SUBSCRIPTION_LABELS,
+    describeCron,
+    personaRuntimeLabel,
+    personaScheduleLabel,
+    validateCronExpr
+  } from '../teamDisplay';
   import { ROBOT_AVATARS, resolvePersonaAvatar, type RobotAvatarId } from '../robotAvatars';
   import RobotAvatar from './RobotAvatar.svelte';
 
@@ -50,13 +58,24 @@
     { id: 'Violet', hex: '#a855f7' }
   ];
 
-  const SCHEDULES = [
-    { minutes: 0, label: 'Manual' },
-    { minutes: 15, label: 'Every 15m' },
-    { minutes: 30, label: 'Every 30m' },
-    { minutes: 60, label: 'Every 1h' },
-    { minutes: 240, label: 'Every 4h' }
+  type SchedulePreset = { id: string; label: string; minutes: number; cron: string | null };
+  const CUSTOM_CRON = 'custom';
+  // Cron runs are evaluated in UTC by the backend runner, so the labels say so.
+  const SCHEDULES: SchedulePreset[] = [
+    { id: 'manual', label: 'Manual', minutes: 0, cron: null },
+    { id: 'every-15', label: 'Every 15m', minutes: 15, cron: null },
+    { id: 'every-30', label: 'Every 30m', minutes: 30, cron: null },
+    { id: 'every-60', label: 'Every 1h', minutes: 60, cron: null },
+    { id: 'every-240', label: 'Every 4h', minutes: 240, cron: null },
+    { id: 'weekdays-9', label: 'Weekdays 9am (UTC)', minutes: 0, cron: '0 9 * * 1-5' },
+    { id: 'daily-9', label: 'Daily 9am (UTC)', minutes: 0, cron: '0 9 * * *' }
   ];
+
+  const EVENT_HINTS: Record<TeamEventSubscription, string> = {
+    'linear.issue': 'New or updated Linear issues',
+    'chat.completed': 'A local coding chat finishes',
+    'grok_bot.reply': 'A Grok Bot posts a reply'
+  };
 
   const SOURCES = [
     { id: 'linear', label: 'Linear', hint: 'Issues & project updates' },
@@ -79,7 +98,10 @@
   let initials = $state('');
   let accent = $state(ACCENTS[0].hex);
   let avatar = $state<RobotAvatarId>(ROBOT_AVATARS[0].id);
-  let scheduleMinutes = $state(0);
+  let scheduleChoice = $state('manual');
+  let customCron = $state('');
+  let customCronTouched = $state(false);
+  let eventSubscriptions = $state<TeamEventSubscription[]>([]);
   let sources = $state<string[]>(['linear']);
   let systemPrompt = $state('');
   let runtime = $state<PersonaRuntime>('llm');
@@ -88,6 +110,13 @@
   let runtimesEl = $state<HTMLDivElement | null>(null);
 
   const enabledAgents = $derived(store.agents.filter((a) => a.enabled));
+  function preferredDefaultAgentId(): string {
+    const enabled = store.agents.filter((a) => a.enabled && a.id !== 'mock');
+    for (const id of ['agy', 'claude']) {
+      if (enabled.some((a) => a.id === id)) return id;
+    }
+    return enabled[0]?.id ?? '';
+  }
   /** Keep a persona's current agent selectable even if it was disabled since. */
   const agentOptions = $derived(
     agentId && !enabledAgents.some((a) => a.id === agentId)
@@ -107,10 +136,11 @@
   let confirmingDelete = $state(false);
   let formError = $state<string | null>(null);
 
-  type FieldKey = 'name' | 'role' | 'prompt' | 'agent';
+  type FieldKey = 'name' | 'role' | 'cron' | 'prompt' | 'agent';
   const FIELD_INPUT_IDS: Record<FieldKey, string> = {
     name: 'persona-name',
     role: 'persona-role',
+    cron: 'persona-cron',
     prompt: 'persona-prompt',
     agent: 'persona-agent'
   };
@@ -124,11 +154,56 @@
   let keepEditingBtn = $state<HTMLButtonElement | null>(null);
 
   const derivedInitials = $derived(deriveInitials(name));
-  const scheduleOptions = $derived(
-    SCHEDULES.some((s) => s.minutes === scheduleMinutes)
-      ? SCHEDULES
-      : [...SCHEDULES, { minutes: scheduleMinutes, label: `Every ${scheduleBadge(scheduleMinutes)}` }]
+  /** Keeps a persona's non-preset interval selectable. */
+  let extraInterval = $state<SchedulePreset | null>(null);
+  const scheduleOptions = $derived(extraInterval ? [...SCHEDULES, extraInterval] : SCHEDULES);
+  const isCustomCron = $derived(scheduleChoice === CUSTOM_CRON);
+  const customCronError = $derived(isCustomCron ? validateCronExpr(customCron) : null);
+  const customCronPreview = $derived(
+    isCustomCron && !customCronError ? describeCron(customCron) : null
   );
+  const visibleCronError = $derived(
+    fieldErrors.cron ?? (customCronTouched && customCron.trim() ? customCronError : null)
+  );
+  /** The schedule the form would save: an interval, a cron expression, or neither. */
+  const resolvedSchedule = $derived.by((): { minutes: number; cron: string | null } => {
+    if (isCustomCron) return { minutes: 0, cron: customCron.trim().replace(/\s+/g, ' ') || null };
+    const preset = scheduleOptions.find((o) => o.id === scheduleChoice) ?? SCHEDULES[0];
+    return { minutes: preset.cron ? 0 : preset.minutes, cron: preset.cron };
+  });
+
+  function loadSchedule(minutes: number, cron: string | null) {
+    extraInterval = null;
+    customCronTouched = false;
+    customCron = '';
+    if (cron) {
+      const preset = SCHEDULES.find((o) => o.cron === cron);
+      scheduleChoice = preset?.id ?? CUSTOM_CRON;
+      if (!preset) customCron = cron;
+      return;
+    }
+    const preset = SCHEDULES.find((o) => !o.cron && o.minutes === minutes);
+    if (preset) {
+      scheduleChoice = preset.id;
+      return;
+    }
+    extraInterval = { id: `every-${minutes}`, label: `Every ${scheduleBadge(minutes)}`, minutes, cron: null };
+    scheduleChoice = extraInterval.id;
+  }
+
+  function handleScheduleChange() {
+    clearFieldError('cron');
+    if (scheduleChoice !== CUSTOM_CRON) return;
+    customCronTouched = false;
+    requestAnimationFrame(() => document.getElementById('persona-cron')?.focus());
+  }
+
+  function toggleEvent(id: TeamEventSubscription, checked: boolean) {
+    const next = new Set(eventSubscriptions);
+    if (checked) next.add(id);
+    else next.delete(id);
+    eventSubscriptions = TEAM_EVENT_SUBSCRIPTIONS.filter((ev) => next.has(ev));
+  }
   const busy = $derived(saving || deleting);
 
   untrack(() => {
@@ -143,7 +218,8 @@
     initials = draft.initials ?? '';
     accent = draft.accent ?? ACCENTS[teamStore.personas.length % ACCENTS.length].hex;
     avatar = resolvePersonaAvatar({ id: draft.name || 'draft', name: draft.name, avatar: draft.avatar });
-    scheduleMinutes = draft.scheduleMinutes ?? 0;
+    loadSchedule(draft.scheduleMinutes ?? 0, null);
+    eventSubscriptions = [];
     sources = draft.sources.length > 0 ? [...draft.sources] : ['linear', 'chats'];
     systemPrompt = draft.systemPrompt ?? '';
     runtime = draft.runtime ?? 'llm';
@@ -164,11 +240,18 @@
     avatar = persona
       ? resolvePersonaAvatar(persona)
       : ROBOT_AVATARS[teamStore.personas.length % ROBOT_AVATARS.length].id;
-    scheduleMinutes = persona?.scheduleMinutes ?? 0;
+    loadSchedule(persona?.scheduleMinutes ?? 0, persona?.cronExpr ?? null);
+    eventSubscriptions = persona ? [...persona.eventSubscriptions] : [];
     sources = persona ? [...persona.sources] : ['linear'];
     systemPrompt = persona?.systemPrompt ?? '';
-    runtime = persona?.runtime ?? 'llm';
-    agentId = persona?.agentId ?? '';
+    if (persona) {
+      runtime = persona.runtime ?? 'llm';
+      agentId = persona.agentId ?? '';
+    } else {
+      const defaultAgent = preferredDefaultAgentId();
+      runtime = defaultAgent ? 'acp' : 'llm';
+      agentId = defaultAgent;
+    }
     model = persona?.model ?? '';
     formError = null;
     fieldErrors = {};
@@ -184,7 +267,9 @@
       initials,
       accent,
       avatar,
-      scheduleMinutes,
+      resolvedSchedule.minutes,
+      resolvedSchedule.cron,
+      eventSubscriptions,
       [...sources].sort(),
       systemPrompt,
       runtime,
@@ -317,6 +402,9 @@
     const errors: Partial<Record<FieldKey, string>> = {};
     if (!trimmedName) errors.name = 'Give this bot a name.';
     if (!trimmedRole) errors.role = 'Describe the role, e.g. "PM" or "QA".';
+    if (isCustomCron && customCronError) {
+      errors.cron = customCron.trim() ? customCronError : 'Enter a cron expression, e.g. 0 9 * * 1-5.';
+    }
     if (runtime === 'acp' && !agentId) {
       errors.agent =
         agentOptions.length === 0
@@ -340,7 +428,9 @@
       avatar,
       systemPrompt: trimmedPrompt,
       enabled: editingPersona?.enabled ?? true,
-      scheduleMinutes,
+      scheduleMinutes: resolvedSchedule.minutes,
+      cronExpr: resolvedSchedule.cron,
+      eventSubscriptions: [...eventSubscriptions],
       sources: [...sources],
       runtime,
       agentId: runtime === 'acp' ? agentId : null,
@@ -499,7 +589,7 @@
                 type="button"
                 class="persona-select"
                 aria-current={active ? 'true' : undefined}
-                aria-label={`Edit ${persona.name}, ${persona.role}. ${persona.enabled ? 'Enabled' : 'Disabled'}, schedule ${scheduleBadge(persona.scheduleMinutes)}, ${formatLastRun(persona.lastRunAt)}`}
+                aria-label={`Edit ${persona.name}, ${persona.role}. ${persona.enabled ? 'Enabled' : 'Disabled'}, schedule ${personaScheduleLabel(persona)}, ${formatLastRun(persona.lastRunAt)}`}
                 onclick={() => editPersona(persona.id)}
               >
                 <span class="avatar" aria-hidden="true">
@@ -517,7 +607,9 @@
                 <span class="persona-text">
                   <span class="persona-name-row">
                     <span class="persona-name">{persona.name}</span>
-                    <span class="sched-badge">{scheduleBadge(persona.scheduleMinutes)}</span>
+                    <span class="sched-badge" title={persona.cronExpr ? `${describeCron(persona.cronExpr)} (${persona.cronExpr})` : undefined}
+                      >{persona.cronExpr ? 'Cron' : scheduleBadge(persona.scheduleMinutes)}</span
+                    >
                   </span>
                   <span class="persona-meta">
                     {persona.role} · {personaRuntimeLabel(persona, store.agents)} · {running
@@ -651,13 +743,41 @@
           </div>
           <div class="field">
             <label for="persona-schedule">Schedule</label>
-            <select id="persona-schedule" bind:value={scheduleMinutes}>
-              {#each scheduleOptions as opt (opt.minutes)}
-                <option value={opt.minutes}>{opt.label}</option>
+            <select id="persona-schedule" bind:value={scheduleChoice} onchange={handleScheduleChange}>
+              {#each scheduleOptions as opt (opt.id)}
+                <option value={opt.id}>{opt.label}</option>
               {/each}
+              <option value={CUSTOM_CRON}>Custom cron…</option>
             </select>
           </div>
         </div>
+
+        {#if isCustomCron}
+          <div class="field">
+            <label for="persona-cron">Cron expression</label>
+            <input
+              id="persona-cron"
+              type="text"
+              class="mono-input"
+              bind:value={customCron}
+              placeholder="0 9 * * 1-5"
+              autocomplete="off"
+              spellcheck="false"
+              aria-required="true"
+              aria-invalid={visibleCronError ? 'true' : undefined}
+              aria-describedby={visibleCronError ? 'persona-cron-error' : 'persona-cron-hint'}
+              oninput={() => clearFieldError('cron')}
+              onblur={() => (customCronTouched = true)}
+            />
+            {#if visibleCronError}
+              <span id="persona-cron-error" class="field-error">{visibleCronError}</span>
+            {:else}
+              <span id="persona-cron-hint" class="field-hint">
+                {customCronPreview ?? 'minute hour day-of-month month day-of-week, in UTC'}
+              </span>
+            {/if}
+          </div>
+        {/if}
 
         <div class="field">
           <span id="persona-runtime-label">Runtime</span>
@@ -845,6 +965,22 @@
               />
               <span class="check-label">{src.label}</span>
               <span class="field-hint">{src.hint}</span>
+            </label>
+          {/each}
+        </fieldset>
+
+        <fieldset class="field sources">
+          <legend>Wake on events</legend>
+          {#each TEAM_EVENT_SUBSCRIPTIONS as ev (ev)}
+            <label class="check-row" for={`persona-event-${ev}`}>
+              <input
+                id={`persona-event-${ev}`}
+                type="checkbox"
+                checked={eventSubscriptions.includes(ev)}
+                onchange={(e) => toggleEvent(ev, e.currentTarget.checked)}
+              />
+              <span class="check-label">{EVENT_SUBSCRIPTION_LABELS[ev]}</span>
+              <span class="field-hint">{EVENT_HINTS[ev]}</span>
             </label>
           {/each}
         </fieldset>
@@ -1364,6 +1500,11 @@
       transition: none;
       transform: none;
     }
+  }
+
+  .field input.mono-input {
+    font-family: var(--font-mono);
+    font-size: 12px;
   }
 
   .sources {

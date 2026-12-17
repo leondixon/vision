@@ -1,5 +1,5 @@
 import type { AgentStatusView } from './types';
-import type { TeamActionCard, TeamPersona } from './teamTypes';
+import type { TeamActionCard, TeamEventSubscription, TeamPersona } from './teamTypes';
 
 export function personaRuntimeLabel(persona: TeamPersona, agents: AgentStatusView[]): string {
   if (persona.runtime === 'cursor') return 'Cursor (Grok)';
@@ -90,13 +90,93 @@ export function formatAgo(iso: string | null | undefined, nowMs: number): string
   return age === 'just now' ? age : `${age} ago`;
 }
 
+export const EVENT_SUBSCRIPTION_LABELS: Record<TeamEventSubscription, string> = {
+  'linear.issue': 'Linear issues',
+  'chat.completed': 'Coding chat completed',
+  'grok_bot.reply': 'Grok Bot reply'
+};
+
+const CRON_FIELDS = [
+  { name: 'minute', min: 0, max: 59 },
+  { name: 'hour', min: 0, max: 23 },
+  { name: 'day of month', min: 1, max: 31 },
+  { name: 'month', min: 1, max: 12 },
+  // 0 and 7 are both Sunday.
+  { name: 'day of week', min: 0, max: 7 }
+] as const;
+
+function cronFieldError(part: string, field: (typeof CRON_FIELDS)[number]): string | null {
+  const bad = `Invalid ${field.name} "${part}" (allowed ${field.min}-${field.max})`;
+  const [range, step, ...extra] = part.split('/');
+  if (extra.length > 0 || range === '') return bad;
+  if (step !== undefined && !/^[1-9]\d*$/.test(step)) return bad;
+  if (range === '*') return null;
+  const bounds = range.split('-');
+  if (bounds.length > 2 || bounds.some((b) => !/^\d+$/.test(b))) return bad;
+  // Matches the backend: a step needs '*' or an 'a-b' range, so '5/2' is rejected.
+  if (step !== undefined && bounds.length !== 2) return bad;
+  const nums = bounds.map(Number);
+  if (nums.some((n) => n < field.min || n > field.max)) return bad;
+  if (nums.length === 2 && nums[0] > nums[1]) return bad;
+  return null;
+}
+
+/** Validates a standard 5-field cron expression; returns a user-facing error or null. */
+export function validateCronExpr(expr: string): string | null {
+  const fields = expr.trim().split(/\s+/).filter(Boolean);
+  if (fields.length !== 5) {
+    return 'Use 5 fields: minute hour day-of-month month day-of-week';
+  }
+  for (let i = 0; i < fields.length; i += 1) {
+    for (const part of fields[i].split(',')) {
+      const err = cronFieldError(part, CRON_FIELDS[i]);
+      if (err) return err;
+    }
+  }
+  return null;
+}
+
+const WEEKDAY_NAMES = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+
+/** Short label for common cron shapes, e.g. "Weekdays 09:00 UTC"; falls back to the raw expression. */
+export function describeCron(expr: string): string {
+  const trimmed = expr.trim().replace(/\s+/g, ' ');
+  const fields = trimmed.split(' ');
+  if (fields.length !== 5) return trimmed;
+  const [min, hour, dom, mon, dow] = fields;
+  const everyMin = /^\*\/([1-9]\d*)$/.exec(min);
+  if (everyMin && hour === '*' && dom === '*' && mon === '*' && dow === '*') {
+    return `Every ${formatScheduleInterval(Number(everyMin[1]))}`;
+  }
+  if (/^\d+$/.test(min) && hour === '*' && dom === '*' && mon === '*' && dow === '*') {
+    return `Hourly at :${min.padStart(2, '0')}`;
+  }
+  if (!/^\d+$/.test(min) || !/^\d+$/.test(hour) || dom !== '*' || mon !== '*') {
+    return `Cron ${trimmed}`;
+  }
+  const at = `${hour.padStart(2, '0')}:${min.padStart(2, '0')} UTC`;
+  if (dow === '*') return `Daily ${at}`;
+  if (dow === '1-5') return `Weekdays ${at}`;
+  if (dow === '0,6' || dow === '6,0') return `Weekends ${at}`;
+  if (/^[0-7]$/.test(dow)) return `${WEEKDAY_NAMES[Number(dow)]} ${at}`;
+  return `Cron ${trimmed}`;
+}
+
+/** Compact schedule label: cron description, "Every 30m", or "Manual". */
+export function personaScheduleLabel(persona: Pick<TeamPersona, 'scheduleMinutes' | 'cronExpr'>): string {
+  if (persona.cronExpr) return describeCron(persona.cronExpr);
+  const interval = formatScheduleInterval(persona.scheduleMinutes);
+  return interval ? `Every ${interval}` : 'Manual';
+}
+
 /** "Every 30m · ran 4m ago · next ~26m" (or "Manual runs only · never run"). */
 export function personaScheduleLine(
-  persona: Pick<TeamPersona, 'scheduleMinutes' | 'lastRunAt' | 'enabled'>,
+  persona: Pick<TeamPersona, 'scheduleMinutes' | 'cronExpr' | 'lastRunAt' | 'enabled'>,
   nowMs: number
 ): string {
-  const interval = formatScheduleInterval(persona.scheduleMinutes);
-  const parts = [interval ? `Every ${interval}` : 'Manual runs only'];
+  const interval = persona.cronExpr ? '' : formatScheduleInterval(persona.scheduleMinutes);
+  const lead = persona.cronExpr ? describeCron(persona.cronExpr) : interval ? `Every ${interval}` : 'Manual runs only';
+  const parts = [lead];
   const lastMs = persona.lastRunAt ? Date.parse(persona.lastRunAt) : NaN;
   parts.push(Number.isNaN(lastMs) ? 'never run' : `ran ${formatAgo(persona.lastRunAt, nowMs)}`);
   if (interval && persona.enabled) {

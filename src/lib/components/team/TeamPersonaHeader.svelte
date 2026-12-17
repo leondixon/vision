@@ -1,9 +1,10 @@
 <script lang="ts">
-  import { Bot, Check, Clock, Cloud, Copy, Cpu, FolderOpen, Pause, Pencil, Play, Square, Zap } from 'lucide-svelte';
+  import { Bell, Bot, Check, Clock, Cloud, Copy, Cpu, FolderOpen, Pause, Pencil, Play, Square, Zap } from 'lucide-svelte';
   import { onDestroy } from 'svelte';
   import { store } from '../../stores/app.svelte';
   import { teamStore } from '../../stores/team.svelte';
   import {
+    EVENT_SUBSCRIPTION_LABELS,
     PERSONA_HEALTH_LABELS,
     personaHealth,
     personaRuntimeDescription,
@@ -36,6 +37,7 @@
   const agentName = $derived(personaRuntimeLabel(persona, store.agents));
   const scheduleLine = $derived(personaScheduleLine(persona, nowMs));
   const runCheckLabel = $derived(`Run check for ${persona.name}`);
+  const eventLabels = $derived(persona.eventSubscriptions.map((ev) => EVENT_SUBSCRIPTION_LABELS[ev]));
 
   $effect(() => {
     void persona.id;
@@ -200,12 +202,24 @@
     </span>
     <span
       class="meta-item schedule-item"
-      title={persona.lastRunAt ? `Last run ${absoluteTime(persona.lastRunAt)}` : 'Never run'}
+      title={[
+        persona.cronExpr ? `Cron: ${persona.cronExpr} (UTC)` : null,
+        persona.lastRunAt ? `Last run ${absoluteTime(persona.lastRunAt)}` : 'Never run'
+      ]
+        .filter(Boolean)
+        .join(' · ')}
     >
       <Clock size={11} aria-hidden="true" />
       <span class="sr-only">Schedule:</span>
       {scheduleLine}
     </span>
+    {#if eventLabels.length > 0}
+      <span class="meta-item events-item" title={`Wakes on: ${eventLabels.join(', ')}`}>
+        <Bell size={11} aria-hidden="true" />
+        <span class="sr-only">Wakes on events:</span>
+        {eventLabels.length === 1 ? eventLabels[0] : `${eventLabels.length} events`}
+      </span>
+    {/if}
     {#if persona.model}
       <span class="meta-item mono" title="Model">
         <Cpu size={11} aria-hidden="true" />
@@ -412,6 +426,10 @@
 
   .schedule-item {
     font-variant-numeric: tabular-nums;
+  }
+
+  .events-item {
+    color: var(--accent-text);
   }
 
   .path-chip {

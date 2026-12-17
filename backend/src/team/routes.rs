@@ -4,10 +4,11 @@ use crate::team::builder;
 use crate::team::db::{self as team_db, DeletePersonaError};
 use crate::team::models::{
     is_valid_card_action_type, is_valid_card_kind, is_valid_persona_runtime,
-    is_valid_trigger_source, normalize_persona_avatar, CreatePersonaReq, CreateTeamMessageReq,
-    CreateTeamMessageResponse, NewActionCard, PersonaBuilderChatReq, PersonaPostReq,
-    TeamStateResponse, TeamWsEvent, TriggerPersonaReq, UpdateCardStatusReq, UpdatePersonaReq,
-    UpsertChatOutcomeReq,
+    is_valid_trigger_source, normalize_and_validate_cron_expr,
+    normalize_and_validate_event_subscriptions, normalize_persona_avatar, CreatePersonaReq,
+    CreateTeamMessageReq, CreateTeamMessageResponse, NewActionCard, PersonaBuilderChatReq,
+    PersonaPostReq, TeamStateResponse, TeamWsEvent, TriggerPersonaReq, UpdateCardStatusReq,
+    UpdatePersonaReq, UpsertChatOutcomeReq,
 };
 use crate::ws::ServerEvent;
 use axum::{
@@ -129,6 +130,14 @@ async fn create_persona(
     if let Err(e) = normalize_persona_avatar(req.avatar.as_deref()) {
         return err_resp(StatusCode::BAD_REQUEST, e);
     }
+    if let Err(e) = normalize_and_validate_cron_expr(req.cron_expr.as_deref()) {
+        return err_resp(StatusCode::BAD_REQUEST, e);
+    }
+    if let Some(ref subs) = req.event_subscriptions {
+        if let Err(e) = normalize_and_validate_event_subscriptions(subs.clone()) {
+            return err_resp(StatusCode::BAD_REQUEST, e);
+        }
+    }
 
     match team_db::create_persona(&state.db, req) {
         Ok(persona) => {
@@ -189,6 +198,16 @@ async fn update_persona(
     }
     if let Err(e) = normalize_persona_avatar(req.avatar.as_deref()) {
         return err_resp(StatusCode::BAD_REQUEST, e);
+    }
+    if let Some(ref cron_opt) = req.cron_expr {
+        if let Err(e) = normalize_and_validate_cron_expr(cron_opt.as_deref()) {
+            return err_resp(StatusCode::BAD_REQUEST, e);
+        }
+    }
+    if let Some(ref subs) = req.event_subscriptions {
+        if let Err(e) = normalize_and_validate_event_subscriptions(subs.clone()) {
+            return err_resp(StatusCode::BAD_REQUEST, e);
+        }
     }
 
     let runtime_changed = existing.runtime != next_runtime;
@@ -610,14 +629,28 @@ async fn create_team_message(
         return err_resp(StatusCode::BAD_REQUEST, "Message text is required".to_string());
     }
 
+    let requested_persona_id = req
+        .persona_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
+
     let target_persona = state
         .team
-        .resolve_reply_persona(&state.db, req.persona_id.as_deref(), text);
+        .resolve_reply_persona(&state.db, requested_persona_id, text);
 
-    let user_message = match team_db::create_message(&state.db, "user", None, text, None) {
-        Ok(msg) => msg,
-        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
-    };
+    let user_msg_persona_id = requested_persona_id.map(|req_id| {
+        target_persona
+            .as_ref()
+            .map(|p| p.id.as_str())
+            .unwrap_or(req_id)
+    });
+
+    let user_message =
+        match team_db::create_message(&state.db, "user", user_msg_persona_id, text, None) {
+            Ok(msg) => msg,
+            Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        };
 
     state
         .events
@@ -800,6 +833,25 @@ async fn upsert_chat_outcome(
                 state
                     .events
                     .publish(ServerEvent::Team(TeamWsEvent::CardUpdated { card }));
+            }
+            if outcome.status == "completed" {
+                let summary = format!("Coding chat completed: {}", outcome.title);
+                let payload = json!({
+                    "event": "chat.completed",
+                    "chat_id": outcome.chat_id,
+                    "title": outcome.title,
+                    "project_name": outcome.project_name,
+                    "summary": outcome.summary,
+                });
+                state.team.dispatch_subscribed_event(
+                    &state,
+                    "chat.completed",
+                    summary,
+                    "chat_completed".to_string(),
+                    Some(payload),
+                    Some(&format!("chat-completed:{}", outcome.chat_id)),
+                    None,
+                );
             }
             Json(outcome).into_response()
         }
@@ -2116,6 +2168,341 @@ mod tests {
         let created: Value = create_resp.json().await.unwrap();
         assert_eq!(created["name"], "Juno");
         assert_eq!(created["schedule_minutes"], 30);
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_1to1_user_message_scoping_and_all_view() {
+        let (addr, state, handle) = spawn_team_server("dm-secret").await;
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+        let mut rx = state.events.subscribe();
+
+        let devon_id = seed_test_persona(&state.db, "Devon", "Tech Lead", 0);
+        let sora_id = seed_test_persona(&state.db, "Sora", "QA", 0);
+
+        // Drain seed events
+        while rx.try_recv().is_ok() {}
+
+        // 1. Direct 1:1 message targeting devon -> user_message.persona_id == devon_id
+        let dm_res: Value = client
+            .post(format!("{base}/api/team/messages"))
+            .bearer_auth("dm-secret")
+            .json(&json!({
+                "text": "Check the API latency",
+                "persona_id": devon_id
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(dm_res["reply_pending"], true);
+        assert_eq!(dm_res["user_message"]["author_kind"], "user");
+        assert_eq!(dm_res["user_message"]["persona_id"], devon_id);
+
+        // 2. Explicit "all" view -> user_message.persona_id is null
+        let all_res: Value = client
+            .post(format!("{base}/api/team/messages"))
+            .bearer_auth("dm-secret")
+            .json(&json!({
+                "text": "@sora check regression suite",
+                "persona_id": "all"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(all_res["reply_pending"], true);
+        assert_eq!(all_res["user_message"]["author_kind"], "user");
+        assert!(all_res["user_message"]["persona_id"].is_null());
+
+        // 3. Omitted persona_id -> user_message.persona_id is null
+        let none_res: Value = client
+            .post(format!("{base}/api/team/messages"))
+            .bearer_auth("dm-secret")
+            .json(&json!({
+                "text": "General status check"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(none_res["user_message"]["author_kind"], "user");
+        assert!(none_res["user_message"]["persona_id"].is_null());
+
+        // Verify WS broadcast preserved scoped persona_id on the 1:1 user message
+        let dm_msg_id = dm_res["user_message"]["id"].as_str().unwrap();
+        let mut saw_scoped_ws = false;
+        while let Ok(ev) = rx.try_recv() {
+            let v: Value = serde_json::from_str(&ev.to_ws_json().unwrap()).unwrap();
+            if v["type"] == "team_message_created"
+                && v["message"]["id"] == dm_msg_id
+                && v["message"]["persona_id"] == devon_id
+            {
+                saw_scoped_ws = true;
+            }
+        }
+        assert!(
+            saw_scoped_ws,
+            "expected team_message_created WS event with scoped persona_id={devon_id}"
+        );
+        let _ = sora_id;
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_persona_cron_and_event_subscriptions_routes() {
+        let (addr, _state, handle) = spawn_team_server("cron-secret").await;
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        // Reject invalid cron_expr on POST -> 400
+        let bad_cron = client
+            .post(format!("{base}/api/team/personas"))
+            .bearer_auth("cron-secret")
+            .json(&json!({
+                "name": "Bad Cron Bot",
+                "role": "Ops",
+                "cron_expr": "0 9 * *"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_cron.status(), StatusCode::BAD_REQUEST);
+
+        // Reject invalid cron chars on POST -> 400
+        let bad_chars = client
+            .post(format!("{base}/api/team/personas"))
+            .bearer_auth("cron-secret")
+            .json(&json!({
+                "name": "Bad Cron Chars",
+                "role": "Ops",
+                "cron_expr": "0 9 * * MON"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_chars.status(), StatusCode::BAD_REQUEST);
+
+        // Reject unknown event_subscriptions on POST -> 400
+        let bad_event = client
+            .post(format!("{base}/api/team/personas"))
+            .bearer_auth("cron-secret")
+            .json(&json!({
+                "name": "Bad Event Bot",
+                "role": "Ops",
+                "event_subscriptions": ["linear.issue", "bogus.event"]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_event.status(), StatusCode::BAD_REQUEST);
+
+        // Create with valid cron_expr and event_subscriptions -> 201
+        let create_resp = client
+            .post(format!("{base}/api/team/personas"))
+            .bearer_auth("cron-secret")
+            .json(&json!({
+                "name": "Morning Ops",
+                "role": "SRE",
+                "cron_expr": "0 9 * * 1-5",
+                "event_subscriptions": ["linear.issue", "grok_bot.reply"]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+        let created: Value = create_resp.json().await.unwrap();
+        let pid = created["id"].as_str().unwrap().to_string();
+        assert_eq!(created["cron_expr"], "0 9 * * 1-5");
+        assert_eq!(
+            created["event_subscriptions"],
+            json!(["linear.issue", "grok_bot.reply"])
+        );
+        assert_eq!(created["status"], "online");
+
+        // PATCH omitting cron_expr preserves existing cron_expr
+        let preserved: Value = client
+            .patch(format!("{base}/api/team/personas/{pid}"))
+            .bearer_auth("cron-secret")
+            .json(&json!({ "role": "Staff SRE" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(preserved["cron_expr"], "0 9 * * 1-5");
+        assert_eq!(
+            preserved["event_subscriptions"],
+            json!(["linear.issue", "grok_bot.reply"])
+        );
+
+        // PATCH with invalid cron_expr -> 400
+        let bad_patch_cron = client
+            .patch(format!("{base}/api/team/personas/{pid}"))
+            .bearer_auth("cron-secret")
+            .json(&json!({ "cron_expr": "not a cron" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_patch_cron.status(), StatusCode::BAD_REQUEST);
+
+        // PATCH with invalid event_subscriptions -> 400
+        let bad_patch_ev = client
+            .patch(format!("{base}/api/team/personas/{pid}"))
+            .bearer_auth("cron-secret")
+            .json(&json!({ "event_subscriptions": ["bad.event"] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_patch_ev.status(), StatusCode::BAD_REQUEST);
+
+        // PATCH updating cron_expr & event_subscriptions -> 200
+        let updated: Value = client
+            .patch(format!("{base}/api/team/personas/{pid}"))
+            .bearer_auth("cron-secret")
+            .json(&json!({
+                "cron_expr": "*/15 * * * *",
+                "event_subscriptions": ["chat.completed"]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(updated["cron_expr"], "*/15 * * * *");
+        assert_eq!(updated["event_subscriptions"], json!(["chat.completed"]));
+
+        // PATCH with cron_expr: null clears it cleanly via double-option
+        let cleared: Value = client
+            .patch(format!("{base}/api/team/personas/{pid}"))
+            .bearer_auth("cron-secret")
+            .json(&json!({ "cron_expr": null, "event_subscriptions": [] }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(cleared["cron_expr"].is_null());
+        assert_eq!(cleared["event_subscriptions"], json!([]));
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_acp_persona_streaming_ws_events_and_persisted_trace() {
+        // Requires compiled `clankers-mock-acp` binary (built by `cargo build --bins`).
+        if crate::agent_registry::resolve_mock_acp_binary().is_none() {
+            return;
+        }
+
+        let (addr, state, handle) = spawn_team_server("stream-secret").await;
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+        let mut rx = state.events.subscribe();
+
+        let created: Value = client
+            .post(format!("{base}/api/team/personas"))
+            .bearer_auth("stream-secret")
+            .json(&json!({
+                "name": "Stream Bot",
+                "role": "Ops",
+                "runtime": "acp",
+                "agent_id": "mock",
+                "model": "mock-default"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let pid = created["id"].as_str().unwrap().to_string();
+
+        while rx.try_recv().is_ok() {}
+
+        let trig_resp: Value = client
+            .post(format!("{base}/api/team/personas/{pid}/trigger"))
+            .bearer_auth("stream-secret")
+            .json(&json!({ "event": "Inspect workspace status", "source": "user" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let trigger_id = trig_resp["trigger_id"].as_str().unwrap().to_string();
+
+        let mut done = false;
+        let mut message_id = None;
+        for _ in 0..80 {
+            let trgs = team_db::list_triggers(&state.db, &pid, 5).unwrap();
+            if trgs.first().map(|t| t.status.as_str()) == Some("done") {
+                message_id = trgs[0].message_id.clone();
+                done = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(done, "expected ACP streaming turn to complete");
+        let msg_id = message_id.expect("expected persisted persona message_id");
+
+        let mut saw_delta = false;
+        let mut saw_tool_call = false;
+        let mut saw_thought = false;
+        while let Ok(ev) = rx.try_recv() {
+            let v: Value = serde_json::from_str(&ev.to_ws_json().unwrap()).unwrap();
+            match v["type"].as_str() {
+                Some("team_stream_delta") => {
+                    assert_eq!(v["persona_id"], pid);
+                    assert_eq!(v["trigger_id"], trigger_id);
+                    assert!(v.get("payload").is_none());
+                    saw_delta = true;
+                }
+                Some("team_stream_tool_call") => {
+                    assert_eq!(v["persona_id"], pid);
+                    assert_eq!(v["trigger_id"], trigger_id);
+                    assert!(v["tool_call"]["id"].is_string());
+                    saw_tool_call = true;
+                }
+                Some("team_stream_thought") => {
+                    assert_eq!(v["persona_id"], pid);
+                    assert_eq!(v["trigger_id"], trigger_id);
+                    assert!(v["thought"].is_string());
+                    saw_thought = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_delta, "expected team_stream_delta WS event");
+        assert!(saw_tool_call, "expected team_stream_tool_call WS event");
+        assert!(saw_thought, "expected team_stream_thought WS event");
+
+        // Verify tool_calls and thoughts persisted on the TeamMessageRecord
+        let msgs = team_db::list_messages(&state.db).unwrap();
+        let saved = msgs
+            .iter()
+            .find(|m| m.id == msg_id)
+            .expect("persisted message should be returned by list_messages");
+        assert!(
+            !saved.tool_calls.is_empty(),
+            "expected persisted tool_calls on persona message"
+        );
+        assert!(
+            !saved.thoughts.is_empty(),
+            "expected persisted thoughts on persona message"
+        );
 
         handle.abort();
     }

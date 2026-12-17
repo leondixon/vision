@@ -2124,6 +2124,36 @@ async fn handle_grok_bot_callback(
         }
     }
 
+    // Also notify any personal bots subscribed to `grok_bot.reply` (excluding an explicit target_persona_id).
+    {
+        let bot_slug_or_name = state
+            .grok_bot
+            .get_bot_by_id(&row.record.bot_id)
+            .ok()
+            .flatten()
+            .map(|b| b.slug)
+            .unwrap_or_else(|| slugify(&row.record.bot_name));
+        let sub_payload = build_bounded_trigger_payload(
+            &request_id,
+            &row.record.bot_id,
+            &row.record.bot_name,
+            &row.record.prompt,
+            &answer,
+            summary.as_deref(),
+            response_data.as_ref(),
+            MAX_TRIGGER_PAYLOAD_BYTES,
+        );
+        state.team.dispatch_subscribed_event(
+            &state,
+            "grok_bot.reply",
+            format!("Grok Bot ({}) replied", row.record.bot_name),
+            format!("grok-bot:{bot_slug_or_name}"),
+            Some(sub_payload),
+            Some(&format!("grok-bot-sub:{request_id}")),
+            row.record.target_persona_id.as_deref(),
+        );
+    }
+
     let updated = state
         .grok_bot
         .get_request(&request_id)
