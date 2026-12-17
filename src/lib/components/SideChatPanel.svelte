@@ -558,7 +558,7 @@
             <article class="sc-msg assistant" aria-label="Assistant side chat response">
               <!-- svelte-ignore a11y_click_events_have_key_events -->
               <!-- svelte-ignore a11y_no_static_element_interactions -->
-              <div class="md-content sc-md selectable" onclick={handleMarkdownClick}>
+              <div class="md-content assistant-content sc-md selectable" onclick={handleMarkdownClick}>
                 {@html renderMarkdown(cleaned)}
               </div>
               {#if cleaned.trim()}
@@ -597,7 +597,7 @@
             {#if streamHtml}
               <!-- svelte-ignore a11y_click_events_have_key_events -->
               <!-- svelte-ignore a11y_no_static_element_interactions -->
-              <div class="md-content sc-md selectable" onclick={handleMarkdownClick}>
+              <div class="md-content assistant-content sc-md selectable" onclick={handleMarkdownClick}>
                 {@html streamHtml}
               </div>
             {/if}
@@ -1104,18 +1104,18 @@
     background: var(--user-bubble-bg);
     border: none;
     color: var(--text-strong);
-    padding: 7px 11px;
+    padding: 7px 12px;
     border-radius: 12px;
-    font-size: 12.5px;
-    line-height: 1.45;
+    font-size: 14px;
+    line-height: 1.5;
     max-width: 90%;
     white-space: pre-wrap;
     word-break: break-word;
   }
 
   .sc-md {
-    font-size: 12.5px;
-    line-height: 1.5;
+    font-size: 14px;
+    line-height: 1.62;
   }
 
   .sc-msg-actions {
