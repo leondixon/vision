@@ -9,6 +9,7 @@
   import SidebarInboxTab from './sidebar/SidebarInboxTab.svelte';
   import SidebarRail from './sidebar/SidebarRail.svelte';
   import SidebarRunningSection from './sidebar/SidebarRunningSection.svelte';
+  import SidebarClaudeDesktopSection from './sidebar/SidebarClaudeDesktopSection.svelte';
   import SidebarTeamTab from './sidebar/SidebarTeamTab.svelte';
   import { Badge, Button, EmptyState, IconButton, SegmentedControl, Tabs, tabId, tabPanelId } from './ui';
   import type { SegmentedOption, TabItem } from './ui';
@@ -766,6 +767,8 @@
       {#if store.runningChats.length > 0 && !showArchived && groupBy !== 'status'}
         <SidebarRunningSection />
       {/if}
+
+      <SidebarClaudeDesktopSection {showArchived} />
 
       {#if !showArchived}
         <div class="sb-list-tools">

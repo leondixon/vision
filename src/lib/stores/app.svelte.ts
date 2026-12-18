@@ -155,7 +155,9 @@ import type {
   ChatGitStatus,
   ChatMarkdownFile,
   ChatMessage,
+  ClaudeDesktopHandoff,
   ContextWindowUsage,
+  CreateClaudeDesktopHandoffInput,
   CreateDocCommentInput,
   DiffTurnFilter,
   DiscoveredMcpServer,
@@ -181,6 +183,7 @@ import type {
   PermissionRequestEvent,
   PlanEntry,
   Project,
+  ProjectArtifactHintResponse,
   ProjectGitBranchesResponse,
   RunningChatEntry,
   SavedApprovalRule,
@@ -193,8 +196,10 @@ import type {
   UpsertAgentRequest,
   UiCommand,
   UiStateSnapshot,
-  UpdateChatInput
+  UpdateChatInput,
+  UpdateClaudeDesktopHandoffInput
 } from '../types';
+import { resolveClaudeDesktopHandoffUrl } from '../claudeDesktop';
 
 export type ToastVariant = 'info' | 'success' | 'error';
 
@@ -407,6 +412,12 @@ class AppStore {
   linearIssuesError = $state<string | null>(null);
   linearIssuesLoadedAt = $state(0);
   private linearIssuesFetchSeq = 0;
+
+  /** Tracked Claude Desktop handoffs shown in the sidebar */
+  claudeDesktopHandoffs = $state<ClaudeDesktopHandoff[]>([]);
+  /** Cached per-project detection of whether repo docs say designs use Claude Artifacts */
+  projectArtifactHints = $state<Record<string, ProjectArtifactHintResponse>>({});
+  private projectArtifactHintInFlight = new Set<string>();
 
   private static loadInitialEffort(): EffortLevel {
     try {
@@ -1363,19 +1374,28 @@ class AppStore {
         wsClient.connect();
 
         const targetChatId = this.activeChatId ?? loadActiveChatId();
-        const [chats, projects, settings, activeSnapshots, restoredMessages, restoredScreenshots] =
-          await Promise.all([
-            api.listChats(),
-            api.listProjects(),
-            api.getSettings(),
-            api.listActiveStreams().catch(() => []),
-            targetChatId ? api.listMessages(targetChatId).catch(() => null) : Promise.resolve(null),
-            targetChatId
-              ? api.listBrowserScreenshots(targetChatId).catch(() => [] as BrowserScreenshot[])
-              : Promise.resolve([] as BrowserScreenshot[])
-          ]);
+        const [
+          chats,
+          projects,
+          settings,
+          activeSnapshots,
+          restoredMessages,
+          restoredScreenshots,
+          claudeHandoffsRes
+        ] = await Promise.all([
+          api.listChats(),
+          api.listProjects(),
+          api.getSettings(),
+          api.listActiveStreams().catch(() => []),
+          targetChatId ? api.listMessages(targetChatId).catch(() => null) : Promise.resolve(null),
+          targetChatId
+            ? api.listBrowserScreenshots(targetChatId).catch(() => [] as BrowserScreenshot[])
+            : Promise.resolve([] as BrowserScreenshot[]),
+          api.listClaudeDesktopHandoffs({ includeArchived: true }).catch(() => ({ handoffs: [] }))
+        ]);
         this.chats = chats;
         this.projects = projects;
+        this.claudeDesktopHandoffs = claudeHandoffsRes.handoffs ?? [];
         this.settings = { ...DEFAULT_SETTINGS, ...settings };
         if (!this.wsConnected && activeSnapshots.length > 0) {
           let nextStreams = this.activeStreams;
@@ -2945,7 +2965,7 @@ class AppStore {
     void this.refreshSkills();
   }
 
-  /** Opens http(s) URLs externally; anything else is refused. */
+  /** Opens http(s) and claude:// URLs externally; anything else is refused. */
   openExternalUrl(raw: string): boolean {
     let url: URL;
     try {
@@ -2954,8 +2974,8 @@ class AppStore {
       this.showErrorToast(`Invalid link: ${raw}`);
       return false;
     }
-    if (url.protocol !== 'http:' && url.protocol !== 'https:') {
-      this.showErrorToast('Only http:// and https:// links can be opened');
+    if (url.protocol !== 'http:' && url.protocol !== 'https:' && url.protocol !== 'claude:') {
+      this.showErrorToast('Only http://, https://, and claude:// links can be opened');
       return false;
     }
     if (window.clankers?.openExternal) {
@@ -2964,6 +2984,87 @@ class AppStore {
       window.open(url.href, '_blank', 'noopener,noreferrer');
     }
     return true;
+  }
+
+  projectUsesClaudeArtifacts(projectId: string | null | undefined): boolean {
+    if (!projectId) return false;
+    return Boolean(this.projectArtifactHints[projectId]?.uses_claude_artifacts);
+  }
+
+  async refreshProjectArtifactHint(projectId: string | null | undefined): Promise<void> {
+    if (!projectId) return;
+    if (this.projectArtifactHints[projectId] || this.projectArtifactHintInFlight.has(projectId)) {
+      return;
+    }
+    this.projectArtifactHintInFlight.add(projectId);
+    try {
+      const hint = await api.getProjectArtifactHint(projectId);
+      this.projectArtifactHints = { ...this.projectArtifactHints, [projectId]: hint };
+    } catch {
+      // Non-fatal: leave unset
+    } finally {
+      this.projectArtifactHintInFlight.delete(projectId);
+    }
+  }
+
+  async refreshClaudeDesktopHandoffs(): Promise<void> {
+    try {
+      const res = await api.listClaudeDesktopHandoffs({ includeArchived: true });
+      this.claudeDesktopHandoffs = res.handoffs ?? [];
+    } catch {
+      // ignore transient error
+    }
+  }
+
+  async sendToClaudeDesktop(
+    input: CreateClaudeDesktopHandoffInput
+  ): Promise<ClaudeDesktopHandoff | null> {
+    try {
+      const created = await api.createClaudeDesktopHandoff(input);
+      this.claudeDesktopHandoffs = [
+        created,
+        ...this.claudeDesktopHandoffs.filter((h) => h.id !== created.id)
+      ];
+      const deepLink = resolveClaudeDesktopHandoffUrl(created);
+      this.openExternalUrl(deepLink);
+      this.showToast(`Opened in Claude Desktop: ${created.title}`, { variant: 'success' });
+      return created;
+    } catch (e: any) {
+      this.showErrorToast(e?.message || 'Failed to create Claude Desktop handoff');
+      return null;
+    }
+  }
+
+  openClaudeDesktopHandoff(handoff: ClaudeDesktopHandoff): boolean {
+    const deepLink = resolveClaudeDesktopHandoffUrl(handoff);
+    return this.openExternalUrl(deepLink);
+  }
+
+  async updateClaudeDesktopHandoff(
+    id: string,
+    patch: UpdateClaudeDesktopHandoffInput
+  ): Promise<ClaudeDesktopHandoff | null> {
+    try {
+      const updated = await api.updateClaudeDesktopHandoff(id, patch);
+      this.claudeDesktopHandoffs = this.claudeDesktopHandoffs.map((h) =>
+        h.id === id ? updated : h
+      );
+      return updated;
+    } catch (e: any) {
+      this.showErrorToast(e?.message || 'Failed to update Claude Desktop handoff');
+      return null;
+    }
+  }
+
+  async deleteClaudeDesktopHandoff(id: string): Promise<boolean> {
+    try {
+      await api.deleteClaudeDesktopHandoff(id);
+      this.claudeDesktopHandoffs = this.claudeDesktopHandoffs.filter((h) => h.id !== id);
+      return true;
+    } catch (e: any) {
+      this.showErrorToast(e?.message || 'Failed to delete Claude Desktop handoff');
+      return false;
+    }
   }
 
   /** Runs a Team card's primary action. `mode: 'edit'` drafts a start_chat card without sending. */

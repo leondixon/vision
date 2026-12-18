@@ -273,6 +273,24 @@ impl Database {
 
             CREATE INDEX IF NOT EXISTS idx_doc_comments_chat_file
                 ON doc_comments(chat_id, file_path, created_at);
+
+            CREATE TABLE IF NOT EXISTS claude_desktop_handoffs (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                prompt TEXT NOT NULL DEFAULT '',
+                ticket_code TEXT,
+                ticket_url TEXT,
+                project_id TEXT,
+                source_chat_id TEXT,
+                claude_chat_url TEXT,
+                artifact_url TEXT,
+                archived INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_claude_desktop_handoffs_archived_updated
+                ON claude_desktop_handoffs(archived, updated_at DESC);
             ",
         )
         .map_err(|e| format!("init schema: {e}"))?;
@@ -2216,6 +2234,174 @@ impl Database {
         }
         Ok(updated)
     }
+
+    fn map_claude_desktop_handoff_row(
+        r: &rusqlite::Row<'_>,
+    ) -> rusqlite::Result<ClaudeDesktopHandoff> {
+        Ok(ClaudeDesktopHandoff {
+            id: r.get(0)?,
+            title: r.get(1)?,
+            prompt: r.get(2)?,
+            ticket_code: r.get(3)?,
+            ticket_url: r.get(4)?,
+            project_id: r.get(5)?,
+            source_chat_id: r.get(6)?,
+            claude_chat_url: r.get(7)?,
+            artifact_url: r.get(8)?,
+            archived: r.get::<_, i64>(9)? != 0,
+            created_at: r.get(10)?,
+            updated_at: r.get(11)?,
+        })
+    }
+
+    pub fn list_claude_desktop_handoffs(
+        &self,
+        include_archived: bool,
+    ) -> Result<Vec<ClaudeDesktopHandoff>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let sql = if include_archived {
+            "SELECT id, title, prompt, ticket_code, ticket_url, project_id, source_chat_id, claude_chat_url, artifact_url, archived, created_at, updated_at
+             FROM claude_desktop_handoffs
+             ORDER BY archived ASC, updated_at DESC"
+        } else {
+            "SELECT id, title, prompt, ticket_code, ticket_url, project_id, source_chat_id, claude_chat_url, artifact_url, archived, created_at, updated_at
+             FROM claude_desktop_handoffs
+             WHERE archived = 0
+             ORDER BY updated_at DESC"
+        };
+        let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], Self::map_claude_desktop_handoff_row)
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    pub fn get_claude_desktop_handoff(
+        &self,
+        id: &str,
+    ) -> Result<Option<ClaudeDesktopHandoff>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT id, title, prompt, ticket_code, ticket_url, project_id, source_chat_id, claude_chat_url, artifact_url, archived, created_at, updated_at
+             FROM claude_desktop_handoffs
+             WHERE id = ?1",
+            params![id],
+            Self::map_claude_desktop_handoff_row,
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn create_claude_desktop_handoff(
+        &self,
+        req: CreateClaudeDesktopHandoffReq,
+    ) -> Result<ClaudeDesktopHandoff, String> {
+        let id = Uuid::new_v4().to_string();
+        let now = Utc::now().to_rfc3339();
+        let title = {
+            let trimmed = req.title.trim();
+            if trimmed.is_empty() {
+                "Claude Desktop handoff".to_string()
+            } else {
+                trimmed.chars().take(180).collect()
+            }
+        };
+        let prompt = req.prompt.trim().to_string();
+        let ticket_code = normalize_optional_text(req.ticket_code.as_deref());
+        let ticket_url = normalize_optional_text(req.ticket_url.as_deref());
+        let project_id = normalize_optional_text(req.project_id.as_deref());
+        let source_chat_id = normalize_optional_text(req.source_chat_id.as_deref());
+        let claude_chat_url = normalize_optional_text(req.claude_chat_url.as_deref());
+        let artifact_url = normalize_optional_text(req.artifact_url.as_deref());
+
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO claude_desktop_handoffs
+             (id, title, prompt, ticket_code, ticket_url, project_id, source_chat_id, claude_chat_url, artifact_url, archived, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, ?11)",
+            params![
+                id,
+                title,
+                prompt,
+                ticket_code,
+                ticket_url,
+                project_id,
+                source_chat_id,
+                claude_chat_url,
+                artifact_url,
+                now,
+                now
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+
+        Ok(ClaudeDesktopHandoff {
+            id,
+            title,
+            prompt,
+            ticket_code,
+            ticket_url,
+            project_id,
+            source_chat_id,
+            claude_chat_url,
+            artifact_url,
+            archived: false,
+            created_at: now.clone(),
+            updated_at: now,
+        })
+    }
+
+    pub fn update_claude_desktop_handoff(
+        &self,
+        id: &str,
+        req: UpdateClaudeDesktopHandoffReq,
+    ) -> Result<Option<ClaudeDesktopHandoff>, String> {
+        let Some(mut existing) = self.get_claude_desktop_handoff(id)? else {
+            return Ok(None);
+        };
+        if let Some(title) = req.title {
+            let trimmed = title.trim();
+            if !trimmed.is_empty() {
+                existing.title = trimmed.chars().take(180).collect();
+            }
+        }
+        if let Some(url_opt) = req.claude_chat_url {
+            existing.claude_chat_url = normalize_optional_text(url_opt.as_deref());
+        }
+        if let Some(artifact_opt) = req.artifact_url {
+            existing.artifact_url = normalize_optional_text(artifact_opt.as_deref());
+        }
+        if let Some(archived) = req.archived {
+            existing.archived = archived;
+        }
+        existing.updated_at = Utc::now().to_rfc3339();
+
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE claude_desktop_handoffs
+             SET title = ?1, claude_chat_url = ?2, artifact_url = ?3, archived = ?4, updated_at = ?5
+             WHERE id = ?6",
+            params![
+                existing.title,
+                existing.claude_chat_url,
+                existing.artifact_url,
+                existing.archived as i64,
+                existing.updated_at,
+                id
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+
+        Ok(Some(existing))
+    }
+
+    pub fn delete_claude_desktop_handoff(&self, id: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let affected = conn
+            .execute("DELETE FROM claude_desktop_handoffs WHERE id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+        Ok(affected > 0)
+    }
 }
 
 #[cfg(test)]
@@ -2918,5 +3104,47 @@ mod tests {
         assert_eq!(cleared.inbox_state.as_deref(), Some("accepted"));
         assert_eq!(cleared.inbox_draft_prompt, None);
         assert!(cleared.inbox_context_items.is_empty());
+    }
+
+    #[test]
+    fn claude_desktop_handoffs_crud_and_archive() {
+        let db = Database::open_in_memory().unwrap();
+        let created = db
+            .create_claude_desktop_handoff(CreateClaudeDesktopHandoffReq {
+                title: "ENG-42: Design new checkout flow".into(),
+                prompt: "Build the checkout prototype artifact".into(),
+                ticket_code: Some("ENG-42".into()),
+                ticket_url: Some("https://linear.app/team/issue/ENG-42".into()),
+                artifact_url: Some("https://claude.ai/artifact/abc123".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(!created.archived);
+        assert_eq!(created.ticket_code.as_deref(), Some("ENG-42"));
+
+        let active = db.list_claude_desktop_handoffs(false).unwrap();
+        assert_eq!(active.len(), 1);
+
+        let updated = db
+            .update_claude_desktop_handoff(
+                &created.id,
+                UpdateClaudeDesktopHandoffReq {
+                    claude_chat_url: Some(Some("https://claude.ai/chat/chat-999".into())),
+                    archived: Some(true),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert!(updated.archived);
+        assert_eq!(
+            updated.claude_chat_url.as_deref(),
+            Some("https://claude.ai/chat/chat-999")
+        );
+
+        assert!(db.list_claude_desktop_handoffs(false).unwrap().is_empty());
+        assert_eq!(db.list_claude_desktop_handoffs(true).unwrap().len(), 1);
+        assert!(db.delete_claude_desktop_handoff(&created.id).unwrap());
+        assert!(db.list_claude_desktop_handoffs(true).unwrap().is_empty());
     }
 }

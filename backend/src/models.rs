@@ -1231,3 +1231,47 @@ pub fn normalize_and_validate_ui_command(mut req: UiCommandReq) -> Result<UiComm
 
     Ok(req)
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClaudeDesktopHandoff {
+    pub id: String,
+    pub title: String,
+    pub prompt: String,
+    pub ticket_code: Option<String>,
+    pub ticket_url: Option<String>,
+    pub project_id: Option<String>,
+    pub source_chat_id: Option<String>,
+    pub claude_chat_url: Option<String>,
+    pub artifact_url: Option<String>,
+    pub archived: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct CreateClaudeDesktopHandoffReq {
+    pub title: String,
+    pub prompt: String,
+    pub ticket_code: Option<String>,
+    pub ticket_url: Option<String>,
+    pub project_id: Option<String>,
+    pub source_chat_id: Option<String>,
+    pub claude_chat_url: Option<String>,
+    pub artifact_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct UpdateClaudeDesktopHandoffReq {
+    pub title: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub claude_chat_url: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub artifact_url: Option<Option<String>>,
+    pub archived: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectArtifactHintResponse {
+    pub uses_claude_artifacts: bool,
+    pub source: Option<String>,
+}

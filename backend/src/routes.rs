@@ -257,6 +257,19 @@ pub fn build_router(state: AppState) -> Router {
             "/api/projects/{id}/git/branches",
             get(get_project_git_branches),
         )
+        .route(
+            "/api/projects/{id}/artifact-hint",
+            get(get_project_artifact_hint),
+        )
+        // Claude Desktop Handoffs
+        .route(
+            "/api/claude-desktop-handoffs",
+            get(list_claude_desktop_handoffs).post(create_claude_desktop_handoff),
+        )
+        .route(
+            "/api/claude-desktop-handoffs/{id}",
+            patch(update_claude_desktop_handoff).delete(delete_claude_desktop_handoff),
+        )
         // Settings, Search & Skills
         .route("/api/settings", get(get_settings).patch(patch_settings))
         .route("/api/search", get(search))
@@ -3454,6 +3467,103 @@ async fn get_project_git_branches(
     }
     let res = git_diff::list_git_branches(std::path::Path::new(trimmed)).await;
     Json(res).into_response()
+}
+
+fn detect_project_claude_artifacts(root: &std::path::Path) -> ProjectArtifactHintResponse {
+    const CANDIDATES: &[&str] = &["AGENTS.md", "CLAUDE.md", ".claude/CLAUDE.md"];
+    for rel in CANDIDATES {
+        let p = root.join(rel);
+        let Ok(content) = std::fs::read_to_string(&p) else {
+            continue;
+        };
+        let lower = content.to_ascii_lowercase();
+        if lower.contains("claude.ai/artifact")
+            || lower.contains("claude design")
+            || lower.contains("claude artifact")
+            || (lower.contains("artifact")
+                && (lower.contains("design")
+                    || lower.contains("prototype")
+                    || lower.contains("mockup")))
+        {
+            return ProjectArtifactHintResponse {
+                uses_claude_artifacts: true,
+                source: Some((*rel).to_string()),
+            };
+        }
+    }
+    ProjectArtifactHintResponse {
+        uses_claude_artifacts: false,
+        source: None,
+    }
+}
+
+async fn get_project_artifact_hint(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    let proj = match state.db.get_project(&id) {
+        Ok(Some(p)) => p,
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Project not found".into()),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let trimmed = proj.path.trim();
+    if trimmed.is_empty() {
+        return Json(ProjectArtifactHintResponse {
+            uses_claude_artifacts: false,
+            source: None,
+        })
+        .into_response();
+    }
+    Json(detect_project_claude_artifacts(std::path::Path::new(trimmed))).into_response()
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ListClaudeDesktopHandoffsQuery {
+    #[serde(default)]
+    include_archived: bool,
+}
+
+async fn list_claude_desktop_handoffs(
+    State(state): State<AppState>,
+    Query(query): Query<ListClaudeDesktopHandoffsQuery>,
+) -> Response {
+    match state.db.list_claude_desktop_handoffs(query.include_archived) {
+        Ok(handoffs) => Json(json!({ "handoffs": handoffs })).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn create_claude_desktop_handoff(
+    State(state): State<AppState>,
+    Json(req): Json<CreateClaudeDesktopHandoffReq>,
+) -> Response {
+    match state.db.create_claude_desktop_handoff(req) {
+        Ok(handoff) => (StatusCode::CREATED, Json(handoff)).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn update_claude_desktop_handoff(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateClaudeDesktopHandoffReq>,
+) -> Response {
+    match state.db.update_claude_desktop_handoff(&id, req) {
+        Ok(Some(handoff)) => Json(handoff).into_response(),
+        Ok(None) => err_resp(StatusCode::NOT_FOUND, "Claude Desktop handoff not found".into()),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn delete_claude_desktop_handoff(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    match state.db.delete_claude_desktop_handoff(&id) {
+        Ok(true) => Json(json!({ "ok": true })).into_response(),
+        Ok(false) => err_resp(StatusCode::NOT_FOUND, "Claude Desktop handoff not found".into()),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
 }
 
 // ============================================================================

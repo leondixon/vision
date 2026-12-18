@@ -1,6 +1,10 @@
 <script lang="ts">
-  import { ExternalLink, Tag, Ticket, User } from 'lucide-svelte';
+  import { ExternalLink, Sparkles, Tag, Ticket, User } from 'lucide-svelte';
   import { Badge } from './ui';
+  import {
+    buildTicketClaudeDesktopPrompt,
+    detectLinearIssueArtifactRequirement
+  } from '../claudeDesktop';
   import {
     truncateMarkdownPreview,
     truncatePreviewText,
@@ -32,11 +36,34 @@
   );
   const visibleLabels = $derived(preview.labels.slice(0, 3));
   const extraLabelCount = $derived(Math.max(0, preview.labels.length - visibleLabels.length));
+  const activeProjectId = $derived(store.activeChat?.project_id ?? store.pendingProjectId ?? null);
+  const artifactDetection = $derived(
+    detectLinearIssueArtifactRequirement(preview, {
+      projectUsesClaudeArtifacts: store.projectUsesClaudeArtifacts(activeProjectId)
+    })
+  );
   const hasFooter = $derived(
     Boolean(preview.assignee) ||
       visibleLabels.length > 0 ||
-      Boolean(showOpenLink && preview.url)
+      Boolean(showOpenLink && preview.url) ||
+      Boolean(showOpenLink)
   );
+
+  function sendTicketToClaudeDesktop() {
+    const project = activeProjectId
+      ? store.projects.find((p) => p.id === activeProjectId) ?? null
+      : null;
+    const prompt = buildTicketClaudeDesktopPrompt(preview, { project });
+    void store.sendToClaudeDesktop({
+      title: `${preview.code}: ${preview.title}`,
+      prompt,
+      ticket_code: preview.code,
+      ticket_url: preview.url ?? null,
+      project_id: activeProjectId,
+      source_chat_id: store.activeChatId ?? null,
+      artifact_url: artifactDetection.artifactUrl
+    });
+  }
 
   function handleDescClick(e: MouseEvent) {
     handleMarkdownClickEvent(e, {
@@ -114,6 +141,20 @@
       {/each}
       {#if extraLabelCount > 0}
         <span class="lip-meta-chip">+{extraLabelCount}</span>
+      {/if}
+      {#if showOpenLink}
+        <button
+          type="button"
+          class="lip-ext-btn"
+          class:accent={artifactDetection.required}
+          title={artifactDetection.required
+            ? `${artifactDetection.reason} — open in Claude Desktop`
+            : 'Open ticket in Claude Desktop'}
+          onclick={sendTicketToClaudeDesktop}
+        >
+          <Sparkles size={10} aria-hidden="true" />
+          <span>Claude Desktop</span>
+        </button>
       {/if}
       {#if showOpenLink && preview.url}
         <button
@@ -364,6 +405,16 @@
 
   .lip-ext-btn:hover {
     background: var(--bg-surface-hover);
+  }
+
+  .lip-ext-btn.accent {
+    background: var(--accent-soft, var(--bg-surface-hover));
+    color: var(--accent-text);
+    font-weight: 600;
+  }
+
+  .lip-ext-btn + .lip-ext-btn {
+    margin-left: 0;
   }
 
   .lip-ext-btn:focus-visible {

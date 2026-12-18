@@ -4,6 +4,7 @@
   import GitDiffView from './GitDiffView.svelte';
   import Modal from './Modal.svelte';
   import { api } from '../api';
+  import { extractClaudeArtifactUrl } from '../claudeDesktop';
   import { store } from '../stores/app.svelte';
   import type { GitDiffResponse, ProviderModelOption } from '../types';
 
@@ -88,8 +89,15 @@
     }
   });
 
+  const isClaudeDesktopTarget = $derived(targetAgentId === 'claude-desktop');
+
   function handleAgentChange(nextId: string) {
     targetAgentId = nextId;
+    if (nextId === 'claude-desktop') {
+      targetModel = '';
+      if (baseline) baseline = { ...baseline, targetModel: '' };
+      return;
+    }
     const found = enabledAgents.find((a) => a.id === nextId);
     if (found?.default_model) {
       targetModel = found.default_model;
@@ -107,6 +115,29 @@
     submitting = true;
     error = null;
     try {
+      if (isClaudeDesktopTarget) {
+        const chat = store.activeChat;
+        const proj = chat?.project_id
+          ? store.projects.find((p) => p.id === chat.project_id) ?? null
+          : null;
+        const parts: string[] = [];
+        if (proj) parts.push(`Repository: ${proj.name} (${proj.path})`);
+        if (summary.trim()) parts.push(`Context:\n${summary.trim()}`);
+        if (instructions.trim()) parts.push(`Instructions:\n${instructions.trim()}`);
+        const prompt = parts.join('\n\n').trim() || title.trim() || 'Continue work in Claude Desktop';
+        const artifactUrl =
+          extractClaudeArtifactUrl(summary) || extractClaudeArtifactUrl(instructions);
+        const created = await store.sendToClaudeDesktop({
+          title: title.trim() || chat?.title || 'Claude Desktop handoff',
+          prompt,
+          project_id: chat?.project_id ?? null,
+          source_chat_id: chat?.id ?? null,
+          artifact_url: artifactUrl
+        });
+        if (created) close();
+        return;
+      }
+
       await store.handoffChat(
         {
           target_agent_id: targetAgentId.trim(),
@@ -165,25 +196,28 @@
               <option value="agy">Antigravity ACP (agy)</option>
               <option value="claude">Claude Code (ACP) (claude)</option>
             {/if}
+            <option value="claude-desktop">Claude Desktop (Artifacts)</option>
           </select>
         </div>
 
-        <div class="field">
-          <label for="handoff-target-model">Target model (optional)</label>
-          <input
-            id="handoff-target-model"
-            type="text"
-            placeholder="Default model"
-            list="handoff-model-options"
-            autocomplete="off"
-            bind:value={targetModel}
-          />
-          <datalist id="handoff-model-options">
-            {#each modelOptions as m (m.id)}
-              <option value={m.id}>{m.name}</option>
-            {/each}
-          </datalist>
-        </div>
+        {#if !isClaudeDesktopTarget}
+          <div class="field">
+            <label for="handoff-target-model">Target model (optional)</label>
+            <input
+              id="handoff-target-model"
+              type="text"
+              placeholder="Default model"
+              list="handoff-model-options"
+              autocomplete="off"
+              bind:value={targetModel}
+            />
+            <datalist id="handoff-model-options">
+              {#each modelOptions as m (m.id)}
+                <option value={m.id}>{m.name}</option>
+              {/each}
+            </datalist>
+          </div>
+        {/if}
       </div>
 
       <div class="field">
@@ -248,22 +282,24 @@
         </details>
       {/if}
 
-      <div class="checkboxes">
-        <label class="check-row" for="handoff-include-diff">
-          <input
-            id="handoff-include-diff"
-            type="checkbox"
-            bind:checked={includeGitDiff}
-            disabled={!gitDiff?.available}
-          />
-          <span>Include current git diff in handoff prompt</span>
-        </label>
+      {#if !isClaudeDesktopTarget}
+        <div class="checkboxes">
+          <label class="check-row" for="handoff-include-diff">
+            <input
+              id="handoff-include-diff"
+              type="checkbox"
+              bind:checked={includeGitDiff}
+              disabled={!gitDiff?.available}
+            />
+            <span>Include current git diff in handoff prompt</span>
+          </label>
 
-        <label class="check-row" for="handoff-auto-send">
-          <input id="handoff-auto-send" type="checkbox" bind:checked={autoSend} />
-          <span>Automatically send opening prompt to the new thread</span>
-        </label>
-      </div>
+          <label class="check-row" for="handoff-auto-send">
+            <input id="handoff-auto-send" type="checkbox" bind:checked={autoSend} />
+            <span>Automatically send opening prompt to the new thread</span>
+          </label>
+        </div>
+      {/if}
     {/if}
   </form>
 

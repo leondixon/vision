@@ -1201,3 +1201,41 @@ export interface CreateTerminalInput {
   cols?: number;
   rows?: number;
 }
+
+export interface ClaudeDesktopHandoff {
+  id: string;
+  title: string;
+  prompt: string;
+  ticket_code: string | null;
+  ticket_url: string | null;
+  project_id: string | null;
+  source_chat_id: string | null;
+  claude_chat_url: string | null;
+  artifact_url: string | null;
+  archived: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateClaudeDesktopHandoffInput {
+  title: string;
+  prompt: string;
+  ticket_code?: string | null;
+  ticket_url?: string | null;
+  project_id?: string | null;
+  source_chat_id?: string | null;
+  claude_chat_url?: string | null;
+  artifact_url?: string | null;
+}
+
+export interface UpdateClaudeDesktopHandoffInput {
+  title?: string;
+  claude_chat_url?: string | null;
+  artifact_url?: string | null;
+  archived?: boolean;
+}
+
+export interface ProjectArtifactHintResponse {
+  uses_claude_artifacts: boolean;
+  source: string | null;
+}

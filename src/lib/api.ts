@@ -12,8 +12,10 @@ import type {
   ChatGitStatus,
   ChatMarkdownFilesResponse,
   ChatMessage,
+  ClaudeDesktopHandoff,
   ContextWindowUsage,
   CreateChatInput,
+  CreateClaudeDesktopHandoffInput,
   CreateDocCommentInput,
   DiscoveredMcpServer,
   ImportMcpServersResponse,
@@ -38,6 +40,7 @@ import type {
   PermissionRequestEvent,
   PlanEntry,
   Project,
+  ProjectArtifactHintResponse,
   ProjectGitBranchesResponse,
   SearchResults,
   SkillsResponse,
@@ -50,6 +53,7 @@ import type {
   UiStateSnapshot,
   UpdateAgentsResponse,
   UpdateChatInput,
+  UpdateClaudeDesktopHandoffInput,
   UpdateDocCommentInput,
   UpdateWorkItemInput,
   UpsertAgentRequest,
@@ -655,6 +659,30 @@ export const api = {
     req<WorkNote>(`/api/work/${encodeURIComponent(id)}/notes`, {
       method: 'POST',
       body: JSON.stringify({ text, author })
+    }),
+
+  // Claude Desktop Handoffs
+  getProjectArtifactHint: (projectId: string) =>
+    req<ProjectArtifactHintResponse>(
+      `/api/projects/${encodeURIComponent(projectId)}/artifact-hint`
+    ),
+  listClaudeDesktopHandoffs: (opts?: { includeArchived?: boolean }) => {
+    const suffix = opts?.includeArchived ? '?include_archived=true' : '';
+    return req<{ handoffs: ClaudeDesktopHandoff[] }>(`/api/claude-desktop-handoffs${suffix}`);
+  },
+  createClaudeDesktopHandoff: (body: CreateClaudeDesktopHandoffInput) =>
+    req<ClaudeDesktopHandoff>('/api/claude-desktop-handoffs', {
+      method: 'POST',
+      body: JSON.stringify(body)
+    }),
+  updateClaudeDesktopHandoff: (id: string, body: UpdateClaudeDesktopHandoffInput) =>
+    req<ClaudeDesktopHandoff>(`/api/claude-desktop-handoffs/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body)
+    }),
+  deleteClaudeDesktopHandoff: (id: string) =>
+    req<{ ok: boolean }>(`/api/claude-desktop-handoffs/${encodeURIComponent(id)}`, {
+      method: 'DELETE'
     }),
 
   // `clankers ui` bridge: lets the CLI see what the user is looking at.

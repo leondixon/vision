@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onDestroy, untrack, type Snippet } from 'svelte';
-  import { ArrowUp, Plus, Square, X, Clock, Users } from 'lucide-svelte';
+  import { ArrowUp, ExternalLink, Plus, Sparkles, Square, X, Clock, Users } from 'lucide-svelte';
   import BranchPickerMenu from './BranchPickerMenu.svelte';
   import ContextWindowPopover from './ContextWindowPopover.svelte';
   import ModelPickerMenu from './ModelPickerMenu.svelte';
@@ -14,6 +14,10 @@
   import type { ComposerAttachment } from './composer/types';
   import { IconButton, Spinner } from './ui';
   import { api } from '../api';
+  import {
+    buildTicketClaudeDesktopPrompt,
+    detectContextArtifactRequirement
+  } from '../claudeDesktop';
   import {
     applyLinearMentionSelection,
     buildLinearContextItem,
@@ -297,6 +301,49 @@
   const hasRichHighlights = $derived(
     draftSegments.some((seg) => Boolean(seg.skill || seg.linear || seg.quote || seg.link))
   );
+
+  const composerProjectId = $derived(
+    isMainChat ? (store.activeChat?.project_id ?? store.pendingProjectId ?? null) : null
+  );
+
+  $effect(() => {
+    if (composerProjectId) {
+      void store.refreshProjectArtifactHint(composerProjectId);
+    }
+  });
+
+  const artifactContextMatch = $derived(
+    isMainChat
+      ? detectContextArtifactRequirement(paneContextItems, {
+          projectUsesClaudeArtifacts: store.projectUsesClaudeArtifacts(composerProjectId)
+        })
+      : null
+  );
+
+  async function sendArtifactContextToClaudeDesktop() {
+    if (!artifactContextMatch) return;
+    const { preview, detection } = artifactContextMatch;
+    const project = composerProjectId
+      ? store.projects.find((p) => p.id === composerProjectId) ?? null
+      : null;
+    const prompt = buildTicketClaudeDesktopPrompt(preview, {
+      project,
+      extraInstructions: draft.trim() || undefined
+    });
+    const created = await store.sendToClaudeDesktop({
+      title: `${preview.code}: ${preview.title}`,
+      prompt,
+      ticket_code: preview.code,
+      ticket_url: preview.url ?? null,
+      project_id: composerProjectId,
+      source_chat_id: store.activeChatId ?? null,
+      artifact_url: detection.artifactUrl
+    });
+    if (created) {
+      draft = '';
+      store.clearContextItems(draftKey);
+    }
+  }
 
   onDestroy(() => {
     if (stopArmTimer) clearTimeout(stopArmTimer);
@@ -1257,6 +1304,23 @@
     />
   {/if}
 
+  {#if artifactContextMatch}
+    <div class="composer-artifact-banner" role="status">
+      <Sparkles size={13} class="artifact-banner-icon" aria-hidden="true" />
+      <span class="artifact-banner-text">
+        <strong>{artifactContextMatch.preview.code}</strong>: {artifactContextMatch.detection.reason}
+      </span>
+      <button
+        type="button"
+        class="artifact-banner-btn"
+        onclick={() => void sendArtifactContextToClaudeDesktop()}
+      >
+        <span>Open in Claude Desktop</span>
+        <ExternalLink size={11} aria-hidden="true" />
+      </button>
+    </div>
+  {/if}
+
   {#if isMainChat}
     <SlashCommandMenu
       open={slashMenuOpen}
@@ -1891,6 +1955,50 @@
     font-size: 11px;
     line-height: 1.3;
     color: var(--text-muted);
+  }
+
+  .composer-artifact-banner {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--bg-surface);
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+
+  .composer-artifact-banner :global(.artifact-banner-icon) {
+    flex-shrink: 0;
+    color: var(--accent-text);
+  }
+
+  .artifact-banner-text {
+    flex: 1;
+    min-width: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .artifact-banner-btn {
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 9px;
+    border-radius: 6px;
+    border: 1px solid var(--accent);
+    background: var(--accent-soft, var(--bg-surface-hover));
+    color: var(--accent-text);
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .artifact-banner-btn:hover {
+    filter: brightness(1.06);
   }
 
   @media (prefers-reduced-motion: reduce) {
