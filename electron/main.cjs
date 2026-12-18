@@ -659,6 +659,7 @@ function buildApplicationMenu() {
               ...(updater.enabled
                 ? [{ label: 'Check for Updates…', click: () => void updater.checkFromMenu() }]
                 : []),
+              { label: 'Setup…', click: () => sendMenuCommand('setup') },
               { type: 'separator' },
               {
                 label: 'Settings…',

@@ -1,6 +1,6 @@
 <script lang="ts">
   import { tick } from 'svelte';
-  import { AlertTriangle, ArrowUpCircle, Bot, ChevronDown, Inbox, Loader2, MessageSquare, PanelLeftClose, Plus, RefreshCw, Search, Settings } from 'lucide-svelte';
+  import { AlertTriangle, ArrowUpCircle, Bot, ChevronDown, Download, Inbox, Loader2, MessageSquare, PanelLeftClose, Plus, RefreshCw, Search, Settings } from 'lucide-svelte';
   import BrandLogo from './BrandLogo.svelte';
   import SidebarChatContextMenu, {
     type ChatContextAction
@@ -30,6 +30,7 @@
   import { ms } from '../motion';
   import { store } from '../stores/app.svelte';
   import { swarmStore } from '../stores/swarm.svelte';
+  import { deriveAppUpdateDisplay } from '../appUpdate';
   import type { Chat } from '../types';
 
   interface Props {
@@ -475,6 +476,8 @@
   const agentUpdate = $derived(
     deriveAgentUpdateDisplay(store.agentUpdates?.agents, store.updatingAgents)
   );
+
+  const appUpdate = $derived(deriveAppUpdateDisplay(store.appUpdate));
 
   const devBackendUpdate = $derived.by(() => {
     const s = store.devBackendStatus;
@@ -986,6 +989,33 @@
   {/if}
 
   <div class="sb-footer">
+    {#if appUpdate}
+      <button
+        type="button"
+        class="sb-update-btn"
+        class:updating={appUpdate.busy}
+        class:sb-update-error={appUpdate.isError}
+        disabled={appUpdate.busy}
+        aria-busy={appUpdate.busy}
+        aria-label={appUpdate.ariaLabel}
+        title={appUpdate.tooltip}
+        onclick={() => void store.runAppUpdateAction()}
+      >
+        <span class="sb-update-icons" aria-hidden="true">
+          {#if appUpdate.isError}
+            <AlertTriangle size={13} class="sb-update-error-icon" />
+          {:else}
+            <Download size={13} />
+          {/if}
+        </span>
+        <span class="sb-update-label">{appUpdate.label}</span>
+        {#if appUpdate.busy}
+          <Loader2 size={13} class="sb-update-spin" aria-hidden="true" />
+        {:else}
+          <ArrowUpCircle size={13} class="sb-update-arrow" aria-hidden="true" />
+        {/if}
+      </button>
+    {/if}
     {#if devBackendUpdate}
       <button
         type="button"

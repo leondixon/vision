@@ -1,6 +1,7 @@
 <script lang="ts">
   import { store } from '../../stores/app.svelte';
   import type { TranscriptDetailMode } from '../../types';
+  import Button from '../ui/Button.svelte';
   import SegmentedControl from '../ui/SegmentedControl.svelte';
   import Switch from '../ui/Switch.svelte';
   import type { SegmentedOption } from '../ui/types';
@@ -51,6 +52,22 @@
   const themeEntry = $derived(search.entry('theme'));
   const accentEntry = $derived(search.entry('accent'));
   const sendEntry = $derived(search.entry('send-shortcut'));
+  const setupEntry = $derived(search.entry('setup-updates'));
+  let checkingUpdate = $state(false);
+
+  function openSetup() {
+    store.settingsOpen = false;
+    store.openSetup();
+  }
+
+  async function checkForUpdate() {
+    checkingUpdate = true;
+    try {
+      await store.checkForAppUpdate();
+    } finally {
+      checkingUpdate = false;
+    }
+  }
   const detailEntry = $derived(search.entry('transcript-detail'));
 </script>
 
@@ -76,6 +93,19 @@
         ariaDescribedBy="setting-accent-label-desc"
         onChange={(v) => void store.patchSettings({ accent: v })}
       />
+    </SettingRow>
+  {/if}
+
+  {#if search.show('setup-updates')}
+    <SettingRow label={setupEntry.label} description={setupEntry.description} {search}>
+      {#if store.appUpdate?.enabled}
+        <Button variant="secondary" size="sm" loading={checkingUpdate} onclick={() => void checkForUpdate()}>
+          <span>Check for updates</span>
+        </Button>
+      {/if}
+      <Button variant="secondary" size="sm" onclick={openSetup}>
+        <span>Open setup</span>
+      </Button>
     </SettingRow>
   {/if}
 

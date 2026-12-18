@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { AlertTriangle, Bot, Inbox, Loader2, PanelLeftOpen, Plus, RefreshCw, Search, Settings } from 'lucide-svelte';
+  import { AlertTriangle, Bot, Download, Inbox, Loader2, PanelLeftOpen, Plus, RefreshCw, Search, Settings } from 'lucide-svelte';
   import BrandLogo from '../BrandLogo.svelte';
   import ChatStatusIcon from '../ChatStatusIcon.svelte';
   import { IconButton } from '../ui';
@@ -8,6 +8,7 @@
   import { swarmStore } from '../../stores/swarm.svelte';
   import { teamStore } from '../../stores/team.svelte';
   import type { ChatSessionStatus } from '../../chatStatus';
+  import { deriveAppUpdateDisplay } from '../../appUpdate';
   import type { Chat } from '../../types';
 
   interface Props {
@@ -43,6 +44,8 @@
   }: Props = $props();
 
   const mod = $derived(isMac ? '⌘' : 'Ctrl+');
+
+  const appUpdate = $derived(deriveAppUpdateDisplay(store.appUpdate));
 
   const devBackendUpdate = $derived.by(() => {
     const s = store.devBackendStatus;
@@ -212,6 +215,26 @@
   {/if}
 
   <div class="rail-group">
+    {#if appUpdate}
+      <IconButton
+        class="rail-btn rail-update-btn"
+        size="md"
+        disabled={appUpdate.busy}
+        ariaLabel={appUpdate.ariaLabel}
+        title=""
+        data-tip={appUpdate.tooltip}
+        onclick={() => void store.runAppUpdateAction()}
+      >
+        {#if appUpdate.busy}
+          <Loader2 size={15} class="rail-update-spin" aria-hidden="true" />
+        {:else if appUpdate.isError}
+          <AlertTriangle size={15} aria-hidden="true" />
+        {:else}
+          <Download size={15} aria-hidden="true" />
+          <span class="rail-update-dot" aria-hidden="true"></span>
+        {/if}
+      </IconButton>
+    {/if}
     {#if devBackendUpdate}
       <IconButton
         class="rail-btn rail-update-btn"

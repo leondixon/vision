@@ -939,7 +939,8 @@ export type MenuCommand =
   | 'search'
   | 'toggle-sidebar'
   | 'toggle-panel'
-  | 'stop-generation';
+  | 'stop-generation'
+  | 'setup';
 
 declare global {
   interface Window {
@@ -965,10 +966,64 @@ declare global {
       getDevBackendStatus?: () => Promise<DevBackendStatus>;
       reloadDevBackend?: () => Promise<DevBackendReloadResult>;
       onDevBackendStatus?: (callback: (status: DevBackendStatus) => void) => () => void;
+      getAppUpdateStatus?: () => Promise<AppUpdateStatus>;
+      checkForAppUpdate?: () => Promise<AppUpdateStatus>;
+      downloadAppUpdate?: () => Promise<AppUpdateStatus>;
+      installAppUpdate?: () => Promise<void>;
+      onAppUpdateStatus?: (callback: (status: AppUpdateStatus) => void) => () => void;
       platform: string;
     } & ElectronNotificationBridge &
       ElectronQuickEntryBridge;
   }
+}
+
+export type AppUpdateState =
+  | 'idle'
+  | 'checking'
+  | 'up-to-date'
+  | 'available'
+  | 'downloading'
+  | 'ready'
+  | 'error';
+
+export interface AppUpdateStatus {
+  enabled: boolean;
+  state: AppUpdateState;
+  currentVersion: string;
+  latestVersion: string | null;
+  /** 0–1 while downloading. */
+  progress: number;
+  error: string | null;
+  releaseUrl: string | null;
+  checkedAt: number | null;
+}
+
+/** `agent`: at least one tool in this group must be ready. */
+export type SetupGroup = 'required' | 'agent' | 'optional';
+
+export type SetupInstallAction =
+  | { kind: 'auto'; label: string }
+  | { kind: 'link'; label: string; url: string };
+
+export interface SetupTool {
+  id: string;
+  name: string;
+  purpose: string;
+  group: SetupGroup;
+  installed: boolean;
+  ready: boolean;
+  version: string | null;
+  detail: string;
+  install: SetupInstallAction | null;
+  can_sign_in: boolean;
+  installing: boolean;
+  last_error: string | null;
+}
+
+export interface SetupStatus {
+  ready: boolean;
+  homebrew: boolean;
+  tools: SetupTool[];
 }
 
 export type DevBackendState = 'clean' | 'stale' | 'building' | 'reloading' | 'error';

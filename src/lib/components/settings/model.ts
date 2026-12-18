@@ -84,6 +84,13 @@ export const BASE_ENTRIES: SettingEntry[] = [
     keywords: 'appearance colour indigo blue graphite highlight'
   },
   {
+    id: 'setup-updates',
+    section: 'general',
+    label: 'Setup & updates',
+    description: 'Check the tools Roger needs on this computer, and look for a new version of Roger.',
+    keywords: 'install prerequisites dependencies git node claude antigravity gh version upgrade release'
+  },
+  {
     id: 'send-shortcut',
     section: 'general',
     label: `Send with ${IS_MAC ? '⌘' : 'Ctrl'} + Enter`,

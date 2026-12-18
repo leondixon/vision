@@ -193,6 +193,8 @@ import type {
   ToolCallRecord,
   TranscriptDetailMode,
   DevBackendStatus,
+  AppUpdateStatus,
+  SetupStatus,
   UpdateDocCommentInput,
   UpsertAgentRequest,
   UiCommand,
@@ -326,6 +328,11 @@ class AppStore {
   updatingAgents = $state(false);
   devBackendStatus = $state<DevBackendStatus | null>(null);
   private devBackendUnsub: (() => void) | null = null;
+  appUpdate = $state<AppUpdateStatus | null>(null);
+  private appUpdateUnsub: (() => void) | null = null;
+  setupOpen = $state(false);
+  setupStatus = $state<SetupStatus | null>(null);
+  private setupPollTimer: ReturnType<typeof setTimeout> | null = null;
   private agentUpdatesPollTimer: ReturnType<typeof setInterval> | null = null;
   activeStreams = $state<ChatStreamMap>({});
   queuedMessagesByChat = $state<MessageQueueMap>({});
@@ -1463,6 +1470,8 @@ class AppStore {
         void this.refreshAgentUpdates(false);
         this.startAgentUpdatesPolling();
         this.bindDevBackendStatus();
+        this.bindAppUpdateStatus();
+        void this.openSetupIfFirstRun();
         void this.refreshChatGitStatuses();
         this.startChatGitStatusPolling();
         void this.refreshPermissions();
@@ -3739,6 +3748,103 @@ class AppStore {
       }
     } catch (e: any) {
       this.showToast(e?.message || 'Failed to reload backend', { variant: 'error' });
+    }
+  }
+
+  private bindAppUpdateStatus() {
+    const bridge = typeof window !== 'undefined' ? window.clankers : undefined;
+    if (!bridge?.getAppUpdateStatus) return;
+    void bridge.getAppUpdateStatus().then((status) => {
+      this.appUpdate = status;
+    });
+    if (bridge.onAppUpdateStatus && !this.appUpdateUnsub) {
+      this.appUpdateUnsub = bridge.onAppUpdateStatus((status) => {
+        this.appUpdate = status;
+      });
+    }
+  }
+
+  async checkForAppUpdate() {
+    const bridge = typeof window !== 'undefined' ? window.clankers : undefined;
+    if (!bridge?.checkForAppUpdate) return;
+    this.appUpdate = await bridge.checkForAppUpdate();
+    if (this.appUpdate.state === 'up-to-date') {
+      this.showToast(`Roger ${this.appUpdate.currentVersion} is up to date`, { variant: 'success' });
+    } else if (this.appUpdate.state === 'error') {
+      this.showToast(this.appUpdate.error || 'Update check failed', { variant: 'error' });
+    }
+  }
+
+  async runAppUpdateAction() {
+    const bridge = typeof window !== 'undefined' ? window.clankers : undefined;
+    const state = this.appUpdate?.state;
+    if (!bridge) return;
+    try {
+      if (state === 'available' && bridge.downloadAppUpdate) {
+        this.appUpdate = await bridge.downloadAppUpdate();
+        if (this.appUpdate.error) this.showToast(this.appUpdate.error, { variant: 'error' });
+      } else if (state === 'ready' && bridge.installAppUpdate) {
+        await bridge.installAppUpdate();
+      }
+    } catch (e: any) {
+      this.showToast(e?.message || 'Update failed', { variant: 'error' });
+    }
+  }
+
+  private static readonly SETUP_SEEN_KEY = 'roger.setup.seen';
+
+  private async openSetupIfFirstRun() {
+    if (typeof localStorage === 'undefined' || localStorage.getItem(AppStore.SETUP_SEEN_KEY)) return;
+    await this.refreshSetupStatus();
+    if (this.setupStatus && !this.setupStatus.ready) {
+      this.setupOpen = true;
+    } else {
+      localStorage.setItem(AppStore.SETUP_SEEN_KEY, '1');
+    }
+  }
+
+  openSetup() {
+    this.setupOpen = true;
+    void this.refreshSetupStatus();
+  }
+
+  closeSetup() {
+    this.setupOpen = false;
+    if (typeof localStorage !== 'undefined') localStorage.setItem(AppStore.SETUP_SEEN_KEY, '1');
+  }
+
+  async refreshSetupStatus() {
+    this.setupStatus = await api.getSetupStatus();
+    this.scheduleSetupPoll();
+  }
+
+  private scheduleSetupPoll() {
+    if (this.setupPollTimer) clearTimeout(this.setupPollTimer);
+    this.setupPollTimer = null;
+    const installing = this.setupStatus?.tools.some((t) => t.installing);
+    // Keep polling while the panel is open so sign-ins done in Terminal show up without a manual re-check.
+    if (!installing && !this.setupOpen) return;
+    this.setupPollTimer = setTimeout(() => void this.refreshSetupStatus(), installing ? 2000 : 5000);
+  }
+
+  async installSetupTool(id: string) {
+    try {
+      this.setupStatus = await api.installSetupTool(id);
+      if (id === 'git') {
+        this.showToast('Follow the macOS installer window, then come back here.', { variant: 'info' });
+      }
+      this.scheduleSetupPoll();
+    } catch (e: any) {
+      this.showToast(e?.message || `Failed to install ${id}`, { variant: 'error' });
+    }
+  }
+
+  async signInSetupTool(id: string) {
+    try {
+      await api.signInSetupTool(id);
+      this.showToast('Finish signing in in the Terminal window that opened.', { variant: 'info' });
+    } catch (e: any) {
+      this.showToast(e?.message || 'Failed to start sign-in', { variant: 'error' });
     }
   }
 

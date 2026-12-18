@@ -92,6 +92,7 @@
   const settingsModal = lingerAfterClose(() => store.settingsOpen);
   const projectModal = lingerAfterClose(() => store.projectModalOpen);
   const handoffModal = lingerAfterClose(() => store.handoffModalOpen);
+  const setupModal = lingerAfterClose(() => store.setupOpen);
 
   function readSidebarCollapsed(): boolean {
     try {
@@ -496,6 +497,7 @@
       store.searchOpen ||
       store.projectModalOpen ||
       store.handoffModalOpen ||
+      store.setupOpen ||
       store.lightboxAttachment !== null ||
       document.querySelector('[aria-modal="true"]') !== null
     );
@@ -533,6 +535,9 @@
       case 'new-chat':
         clankWorkspaceId = null;
         store.newChat();
+        break;
+      case 'setup':
+        store.openSetup();
         break;
       case 'settings':
         // Open-only: closing goes through Modal so its unsaved-changes guard applies.
@@ -771,6 +776,12 @@
 {#if settingsModal.mounted}
   {#await import('./lib/components/SettingsModal.svelte') then { default: SettingsModal }}
     <SettingsModal />
+  {/await}
+{/if}
+
+{#if setupModal.mounted}
+  {#await import('./lib/components/SetupModal.svelte') then { default: SetupModal }}
+    <SetupModal />
   {/await}
 {/if}
 

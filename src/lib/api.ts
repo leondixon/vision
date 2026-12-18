@@ -43,6 +43,7 @@ import type {
   ProjectArtifactHintResponse,
   ProjectGitBranchesResponse,
   SearchResults,
+  SetupStatus,
   SkillsResponse,
   SlackChannelsResponse,
   SlackHistoryResponse,
@@ -598,6 +599,11 @@ export const api = {
     const suffix = chatId ? `?chat_id=${encodeURIComponent(chatId)}` : '';
     return req<BrowserScreenshot[]>(`/api/integrations/browser/screenshots${suffix}`);
   },
+  getSetupStatus: () => req<SetupStatus>('/api/setup/status'),
+  installSetupTool: (id: string) =>
+    req<SetupStatus>(`/api/setup/${encodeURIComponent(id)}/install`, { method: 'POST' }),
+  signInSetupTool: (id: string) =>
+    req<{ ok: boolean }>(`/api/setup/${encodeURIComponent(id)}/sign-in`, { method: 'POST' }),
   installPlaywright: () =>
     req<ExternalIntegrationsStatus>('/api/integrations/browser/install', {
       method: 'POST'
