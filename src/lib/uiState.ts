@@ -39,6 +39,7 @@ export type SidebarTab = 'chats' | 'inbox' | 'team';
 export interface ChatDrawerState {
   open: boolean;
   tab: ContextDrawerTab;
+  activeDocPath?: string | null;
 }
 
 export const DEFAULT_CHAT_DRAWER_STATE: ChatDrawerState = {
@@ -270,13 +271,24 @@ export function clearComposerDraft(
   saveComposerDraft(chatId, '', storageKey);
 }
 
+function normalizeDocPath(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
 function normalizeDrawerState(value: unknown): ChatDrawerState | null {
   if (!value || typeof value !== 'object') return null;
   const obj = value as Record<string, unknown>;
-  return {
+  const activeDocPath = normalizeDocPath(obj.activeDocPath);
+  const normalized: ChatDrawerState = {
     open: Boolean(obj.open),
     tab: isContextDrawerTab(obj.tab) ? obj.tab : DEFAULT_CHAT_DRAWER_STATE.tab
   };
+  if (activeDocPath) {
+    normalized.activeDocPath = activeDocPath;
+  }
+  return normalized;
 }
 
 function loadChatDrawerStateMap(storageKey: string): Record<string, ChatDrawerState> {
@@ -331,12 +343,16 @@ export function saveChatDrawerState(
   storageKey = CHAT_DRAWER_STATES_STORAGE_KEY
 ): void {
   const key = getComposerDraftKey(chatId);
+  const activeDocPath = normalizeDocPath(state.activeDocPath);
   const normalized: ChatDrawerState = {
     open: Boolean(state.open),
     tab: isContextDrawerTab(state.tab) ? state.tab : DEFAULT_CHAT_DRAWER_STATE.tab
   };
+  if (activeDocPath) {
+    normalized.activeDocPath = activeDocPath;
+  }
   const map = loadChatDrawerStateMap(storageKey);
-  if (!normalized.open && normalized.tab === DEFAULT_CHAT_DRAWER_STATE.tab) {
+  if (!normalized.open && normalized.tab === DEFAULT_CHAT_DRAWER_STATE.tab && !activeDocPath) {
     if (!(key in map)) return;
     delete map[key];
   } else {

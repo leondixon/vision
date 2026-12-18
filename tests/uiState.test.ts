@@ -215,4 +215,36 @@ describe('uiState persistence helpers', () => {
     expect(loadChatDrawerState('chat-a')).toEqual(DEFAULT_CHAT_DRAWER_STATE);
     expect(localStorage.getItem(CHAT_DRAWER_STATES_STORAGE_KEY)).toBeNull();
   });
+
+  test('persists and isolates activeDocPath per chat drawer state', () => {
+    saveChatDrawerState('chat-a', { open: true, tab: 'docs', activeDocPath: 'docs/plan.md' });
+    saveChatDrawerState('chat-b', { open: true, tab: 'docs', activeDocPath: 'README.md' });
+
+    expect(loadChatDrawerState('chat-a')).toEqual({
+      open: true,
+      tab: 'docs',
+      activeDocPath: 'docs/plan.md'
+    });
+    expect(loadChatDrawerState('chat-b')).toEqual({
+      open: true,
+      tab: 'docs',
+      activeDocPath: 'README.md'
+    });
+
+    // Closing the drawer still keeps the remembered document for that chat
+    saveChatDrawerState('chat-a', { open: false, tab: 'home', activeDocPath: 'docs/plan.md' });
+    expect(loadChatDrawerState('chat-a')).toEqual({
+      open: false,
+      tab: 'home',
+      activeDocPath: 'docs/plan.md'
+    });
+
+    // Closing the document clears activeDocPath and removes default-only entries
+    saveChatDrawerState('chat-a', { open: false, tab: 'home', activeDocPath: null });
+    expect(loadChatDrawerState('chat-a')).toEqual(DEFAULT_CHAT_DRAWER_STATE);
+
+    // Whitespace-only paths are ignored
+    saveChatDrawerState('chat-b', { open: true, tab: 'docs', activeDocPath: '   ' });
+    expect(loadChatDrawerState('chat-b')).toEqual({ open: true, tab: 'docs' });
+  });
 });

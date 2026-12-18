@@ -471,13 +471,23 @@ class AppStore {
   composerPrefill = $state<ComposerPrefill | null>(null);
   private composerPrefillSeq = 0;
 
+  private static initialActiveChatId =
+    getInitialThreadIdFromLocation() ?? AppStore.initialUiState.activeChatId;
+  private static initialDrawerState = loadChatDrawerState(
+    AppStore.initialActiveChatId,
+    {
+      open: AppStore.initialUiState.contextDrawerOpen,
+      tab: AppStore.initialUiState.contextDrawerTab
+    }
+  );
+
   // Markdown docs, universal file viewer & inline comments
   chatMarkdownFiles = $state<ChatMarkdownFile[]>([]);
   chatMarkdownFilesLoading = $state(false);
   recentViewerFiles = $state<
     Array<{ path: string; display_path: string; name: string; viewer_kind: FileViewerKind }>
   >([]);
-  activeDocPath = $state<string | null>(null);
+  activeDocPath = $state<string | null>(AppStore.initialDrawerState.activeDocPath ?? null);
   activeDocFile = $state<FileViewerContent | null>(null);
   activeDocLoading = $state(false);
   activeDocError = $state<string | null>(null);
@@ -498,15 +508,6 @@ class AppStore {
     this.activeDocComments.filter((c) => c.status === 'open').length
   );
   totalOpenDocCommentCount = $derived(this.docComments.filter((c) => c.status === 'open').length);
-  private static initialActiveChatId =
-    getInitialThreadIdFromLocation() ?? AppStore.initialUiState.activeChatId;
-  private static initialDrawerState = loadChatDrawerState(
-    AppStore.initialActiveChatId,
-    {
-      open: AppStore.initialUiState.contextDrawerOpen,
-      tab: AppStore.initialUiState.contextDrawerTab
-    }
-  );
   contextDrawerOpen = $state(AppStore.initialDrawerState.open);
   contextDrawerTab = $state<ContextDrawerTab>(AppStore.initialDrawerState.tab);
   browserUrl = $state('');
@@ -628,16 +629,14 @@ class AppStore {
       workspaceView: this.workspaceView,
       sidebarTab: this.sidebarTab
     });
-    saveChatDrawerState(this.activeChatId, {
-      open: this.contextDrawerOpen,
-      tab: this.contextDrawerTab
-    });
+    this.saveCurrentDrawerState();
   }
 
   private saveCurrentDrawerState() {
     saveChatDrawerState(this.activeChatId, {
       open: this.contextDrawerOpen,
-      tab: this.contextDrawerTab
+      tab: this.contextDrawerTab,
+      activeDocPath: this.activeDocPath
     });
   }
 
@@ -1425,16 +1424,21 @@ class AppStore {
           const restoredChatId = resolveRestoredActiveChatId(targetChatId, mainChats);
           if (restoredChatId) {
             this.activeChatId = restoredChatId;
-            this.applyDrawerState(
-              loadChatDrawerState(restoredChatId, {
-                open: this.contextDrawerOpen,
-                tab: this.contextDrawerTab
-              })
-            );
+            const restoredDrawerState = loadChatDrawerState(restoredChatId, {
+              open: this.contextDrawerOpen,
+              tab: this.contextDrawerTab
+            });
+            this.applyDrawerState(restoredDrawerState);
             void swarmStore.syncForChat(this.activeChatId);
             if (restoredMessages !== null) {
               this.messages = mergeLoadedMessages(restoredMessages, this.messages, restoredChatId);
               this.screenshots = restoredScreenshots;
+              if (restoredDrawerState.activeDocPath) {
+                this.activeDocPath = restoredDrawerState.activeDocPath;
+                void this.loadActiveDoc(restoredChatId, restoredDrawerState.activeDocPath, false);
+              } else {
+                this.activeDocPath = null;
+              }
               void this.refreshActiveDiff();
               void this.refreshChatMarkdownFiles(restoredChatId);
             } else {
@@ -1443,6 +1447,7 @@ class AppStore {
             this.persistUiState();
           } else if (targetChatId) {
             this.activeChatId = null;
+            this.resetDocState();
             this.resetNewChatDrawerState();
             void swarmStore.syncForChat(this.activeChatId);
             this.messages = [];
@@ -1556,11 +1561,11 @@ class AppStore {
     this.resetNewChatDrawerState();
     this.syncSideChatForActiveChat();
     void swarmStore.syncForChat(this.activeChatId);
-    this.persistUiState();
     this.messages = [];
     this.activeGitDiff = null;
     this.resetChangeGuideState();
     this.resetDocState();
+    this.persistUiState();
     this.applyPendingDefaults(next);
     this.persistLastChatDefaults();
     if (next.projectId) {
@@ -1746,18 +1751,24 @@ class AppStore {
     if (targetChat?.inbox_state === 'pending') {
       this.hydrateInboxDraftForChat(targetChat);
     }
+    const drawerState = loadChatDrawerState(chatId);
+    const restoredDocPath = drawerState.activeDocPath ?? null;
     if (switchingChat) {
-      this.applyDrawerState(loadChatDrawerState(chatId));
+      this.applyDrawerState(drawerState);
       this.syncSideChatForActiveChat();
     }
     void swarmStore.syncForChat(this.activeChatId);
-    this.persistUiState();
     if (switchingChat) {
       this.messages = swappedFromSplit ?? [];
     }
     this.activeGitDiff = null;
     this.resetChangeGuideState();
     this.resetDocState();
+    if (restoredDocPath) {
+      this.activeDocPath = restoredDocPath;
+      void this.loadActiveDoc(chatId, restoredDocPath, false);
+    }
+    this.persistUiState();
     void this.refreshSkills();
     try {
       const [msgs, shots] = await Promise.all([
@@ -2036,11 +2047,11 @@ class AppStore {
         this.resetNewChatComposerState();
         this.resetNewChatDrawerState();
         void swarmStore.syncForChat(this.activeChatId);
-        this.persistUiState();
         this.messages = [];
         this.activeGitDiff = null;
         this.resetChangeGuideState();
         this.resetDocState();
+        this.persistUiState();
         this.persistLastChatDefaults();
         if (this.pendingProjectId) {
           void this.refreshProjectBranches(this.pendingProjectId);
@@ -2283,11 +2294,11 @@ class AppStore {
         this.resetNewChatComposerState();
         this.resetNewChatDrawerState();
         void swarmStore.syncForChat(this.activeChatId);
-        this.persistUiState();
         this.messages = [];
         this.activeGitDiff = null;
         this.resetChangeGuideState();
         this.resetDocState();
+        this.persistUiState();
         this.persistLastChatDefaults();
         if (this.pendingProjectId) {
           void this.refreshProjectBranches(this.pendingProjectId);
@@ -3973,7 +3984,11 @@ class AppStore {
       const previous = this.activeDocFile;
       this.activeDocFile = file;
       // Link aliases (./a.md, absolute paths) collapse to the canonical path the backend reports.
+      const canonicalChanged = this.activeDocPath !== file.path;
       this.activeDocPath = file.path;
+      if (canonicalChanged) {
+        this.saveCurrentDrawerState();
+      }
       this.activeDocError = null;
       this.rememberRecentViewerFile(file);
       const changed =
@@ -4015,7 +4030,6 @@ class AppStore {
       this.showChatWorkspace();
     }
     this.docOpenSeq++;
-    this.openContextDrawer('docs');
     const alreadyOpen =
       this.activeDocFile !== null && docFileKeys(this.activeDocFile).includes(filePath);
     if (!alreadyOpen) {
@@ -4025,6 +4039,7 @@ class AppStore {
     this.activeDocUpdatedAt = null;
     this.activeDocHighlightRange =
       lineStart !== undefined ? { start: lineStart, end: lineEnd } : null;
+    this.openContextDrawer('docs');
     await this.loadActiveDoc(chatId, filePath, false);
   }
 
@@ -4036,6 +4051,7 @@ class AppStore {
     this.activeDocError = null;
     this.activeDocHighlightRange = null;
     this.activeDocUpdatedAt = null;
+    this.saveCurrentDrawerState();
   }
 
   async reloadActiveDoc() {
