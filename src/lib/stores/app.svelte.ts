@@ -422,6 +422,7 @@ class AppStore {
   linearIssuesError = $state<string | null>(null);
   linearIssuesLoadedAt = $state(0);
   private linearIssuesFetchSeq = 0;
+  private linearSearchCache = new Map<string, { issues: LinearIssue[]; loadedAt: number }>();
 
   /** Tracked Claude Desktop handoffs shown in the sidebar */
   claudeDesktopHandoffs = $state<ClaudeDesktopHandoff[]>([]);
@@ -4583,6 +4584,7 @@ class AppStore {
         if (patch.linear_api_key !== undefined) {
           this.linearIssuesLoadedAt = 0;
           this.linearIssuesError = null;
+          this.linearSearchCache.clear();
           if (!patch.linear_api_key.trim()) {
             this.linearIssues = [];
           }
@@ -4613,6 +4615,9 @@ class AppStore {
   async refreshLinearIssues(opts?: { force?: boolean }) {
     const force = Boolean(opts?.force);
     const STALE_MS = 60_000;
+    if (force) {
+      this.linearSearchCache.clear();
+    }
     if (
       !force &&
       this.linearIssuesLoadedAt > 0 &&
@@ -4642,6 +4647,48 @@ class AppStore {
       if (seq === this.linearIssuesFetchSeq) {
         this.linearIssuesLoading = false;
       }
+    }
+  }
+
+  getCachedLinearSearch(query: string): LinearIssue[] | null {
+    const key = query.trim().toLowerCase();
+    if (!key) return null;
+    const entry = this.linearSearchCache.get(key);
+    if (!entry) return null;
+    if (Date.now() - entry.loadedAt >= 60_000) {
+      this.linearSearchCache.delete(key);
+      return null;
+    }
+    return entry.issues;
+  }
+
+  async searchLinearIssues(
+    query: string,
+    opts?: { force?: boolean }
+  ): Promise<{ issues: LinearIssue[]; error: string | null }> {
+    const trimmed = query.trim();
+    const key = trimmed.toLowerCase();
+    if (!key) {
+      return { issues: this.linearIssues, error: this.linearIssuesError };
+    }
+    if (this.externalStatus && !this.externalStatus.linear.configured) {
+      return { issues: [], error: null };
+    }
+    if (!opts?.force) {
+      const cached = this.getCachedLinearSearch(key);
+      if (cached) return { issues: cached, error: null };
+    }
+    try {
+      const res = await api.listLinearIssues({ q: trimmed });
+      const issues = res.issues ?? [];
+      this.linearSearchCache.set(key, { issues, loadedAt: Date.now() });
+      if (this.linearSearchCache.size > 40) {
+        const oldestKey = this.linearSearchCache.keys().next().value;
+        if (oldestKey !== undefined) this.linearSearchCache.delete(oldestKey);
+      }
+      return { issues, error: null };
+    } catch (e: any) {
+      return { issues: [], error: e?.message || 'Failed to search Linear issues' };
     }
   }
 

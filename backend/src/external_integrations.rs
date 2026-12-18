@@ -515,42 +515,17 @@ impl ExternalIntegrations {
     ) -> Result<(Option<LinearViewer>, Vec<LinearIssue>), String> {
         let api_key = Self::linear_api_key(settings)
             .ok_or("Linear API key is not configured. Add a Linear API key in Settings → Integrations or set LINEAR_API_KEY.")?;
-        let gql = r#"
-            query ListIssues {
-                viewer {
-                    id
-                    name
-                    email
-                }
-                issues(first: 50, orderBy: updatedAt) {
-                    nodes {
-                        id
-                        identifier
-                        title
-                        description
-                        priorityLabel
-                        url
-                        updatedAt
-                        state { name }
-                        assignee { id name email }
-                        labels { nodes { name } }
-                        comments(first: 10) {
-                            nodes {
-                                id
-                                body
-                                createdAt
-                                user { name }
-                            }
-                        }
-                    }
-                }
-            }
-        "#;
+        let (gql, variables) = build_linear_issues_graphql(query, status);
+        let payload = if variables.as_object().is_some_and(|m| !m.is_empty()) {
+            json!({ "query": gql, "variables": variables })
+        } else {
+            json!({ "query": gql })
+        };
         let resp = self
             .http
             .post(&self.linear_graphql_url)
             .header("Authorization", api_key)
-            .json(&json!({ "query": gql }))
+            .json(&payload)
             .send()
             .await
             .map_err(|e| format!("Linear request failed: {e}"))?;
@@ -582,25 +557,33 @@ impl ExternalIntegrations {
                     .map(str::to_string),
             })
         });
-        let nodes = body
-            .pointer("/data/issues/nodes")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let q = query.unwrap_or("").trim().to_ascii_lowercase();
         let st = status.unwrap_or("").trim().to_ascii_lowercase();
-        let issues: Vec<LinearIssue> = nodes
-            .iter()
-            .map(parse_linear_issue_node)
-            .filter(|issue| {
-                let matches_q = q.is_empty()
-                    || issue.identifier.to_ascii_lowercase().contains(&q)
-                    || issue.title.to_ascii_lowercase().contains(&q)
-                    || issue.description.to_ascii_lowercase().contains(&q);
-                let matches_st = st.is_empty() || issue.status.to_ascii_lowercase().contains(&st);
-                matches_q && matches_st
-            })
-            .collect();
+        let mut seen_ids = std::collections::HashSet::new();
+        let mut issues = Vec::new();
+        for pointer in [
+            "/data/exactIssues/nodes",
+            "/data/filteredIssues/nodes",
+            "/data/searchIssues/nodes",
+            "/data/issues/nodes",
+        ] {
+            if let Some(nodes) = body.pointer(pointer).and_then(Value::as_array) {
+                for node in nodes {
+                    let issue = parse_linear_issue_node(node);
+                    let dedup_key = if !issue.id.is_empty() {
+                        issue.id.clone()
+                    } else {
+                        issue.identifier.clone()
+                    };
+                    if !dedup_key.is_empty() && !seen_ids.insert(dedup_key) {
+                        continue;
+                    }
+                    if !st.is_empty() && !issue.status.to_ascii_lowercase().contains(&st) {
+                        continue;
+                    }
+                    issues.push(issue);
+                }
+            }
+        }
         Ok((viewer, issues))
     }
 
@@ -1416,6 +1399,342 @@ fn parse_linear_issue_node(node: &Value) -> LinearIssue {
     }
 }
 
+const LINEAR_ISSUE_FIELDS: &str = r#"
+    id
+    identifier
+    title
+    description
+    priorityLabel
+    url
+    updatedAt
+    state { name }
+    assignee { id name email }
+    labels(first: 10) { nodes { name } }
+    comments(first: 10) {
+        nodes {
+            id
+            body
+            createdAt
+            user { name }
+        }
+    }
+"#;
+
+#[derive(Debug, PartialEq, Eq)]
+enum LinearQueryShape<'a> {
+    Empty,
+    Identifier { team_key: &'a str, number: u64 },
+    TeamPrefix { team_key: &'a str },
+    Number(u64),
+    WordOrTeam(&'a str),
+    Text(&'a str),
+}
+
+fn is_linear_team_key_candidate(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 10
+        && s.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+        && s.chars().all(|c| c.is_ascii_alphanumeric())
+}
+
+fn classify_linear_query(q: &str) -> LinearQueryShape<'_> {
+    let trimmed = q.trim();
+    if trimmed.is_empty() {
+        return LinearQueryShape::Empty;
+    }
+    if let Some((prefix, suffix)) = trimmed.split_once('-') {
+        if !suffix.contains('-') && is_linear_team_key_candidate(prefix) {
+            if suffix.is_empty() {
+                return LinearQueryShape::TeamPrefix { team_key: prefix };
+            }
+            if suffix.chars().all(|c| c.is_ascii_digit()) {
+                if let Ok(number) = suffix.parse::<u64>() {
+                    return LinearQueryShape::Identifier {
+                        team_key: prefix,
+                        number,
+                    };
+                }
+            }
+        }
+    }
+    if trimmed.chars().all(|c| c.is_ascii_digit()) {
+        if let Ok(number) = trimmed.parse::<u64>() {
+            return LinearQueryShape::Number(number);
+        }
+    }
+    if is_linear_team_key_candidate(trimmed) {
+        return LinearQueryShape::WordOrTeam(trimmed);
+    }
+    LinearQueryShape::Text(trimmed)
+}
+
+fn combine_linear_filters(a: Option<Value>, b: Option<Value>) -> Option<Value> {
+    match (a, b) {
+        (None, None) => None,
+        (Some(f), None) | (None, Some(f)) => Some(f),
+        (Some(fa), Some(fb)) => Some(json!({ "and": [fa, fb] })),
+    }
+}
+
+fn number_prefix_clauses(num: u64) -> Vec<Value> {
+    let mut clauses = vec![json!({ "number": { "eq": num } })];
+    if num == 0 {
+        return clauses;
+    }
+    // Match numeric prefixes up to 5-digit issue numbers (e.g. `64` -> 64, 640..649, 6400..6499, 64000..64999).
+    let mut pow10: u64 = 10;
+    while let (Some(lo), Some(hi)) = (num.checked_mul(pow10), num.checked_add(1).and_then(|n| n.checked_mul(pow10))) {
+        if lo > 99_999 {
+            break;
+        }
+        clauses.push(json!({ "number": { "gte": lo, "lt": hi } }));
+        match pow10.checked_mul(10) {
+            Some(next) => pow10 = next,
+            None => break,
+        }
+    }
+    clauses
+}
+
+fn build_linear_issues_graphql(query: Option<&str>, status: Option<&str>) -> (String, Value) {
+    let q = query.unwrap_or("").trim();
+    let st = status.unwrap_or("").trim();
+    let status_filter = if st.is_empty() {
+        None
+    } else {
+        Some(json!({ "state": { "name": { "containsIgnoreCase": st } } }))
+    };
+
+    match classify_linear_query(q) {
+        LinearQueryShape::Empty => {
+            if let Some(filter) = status_filter {
+                let gql = format!(
+                    r#"
+                    query ListIssues($filter: IssueFilter) {{
+                        viewer {{ id name email }}
+                        issues(first: 50, orderBy: updatedAt, filter: $filter) {{
+                            nodes {{ {LINEAR_ISSUE_FIELDS} }}
+                        }}
+                    }}
+                    "#
+                );
+                (gql, json!({ "filter": filter }))
+            } else {
+                let gql = format!(
+                    r#"
+                    query ListIssues {{
+                        viewer {{ id name email }}
+                        issues(first: 50, orderBy: updatedAt) {{
+                            nodes {{ {LINEAR_ISSUE_FIELDS} }}
+                        }}
+                    }}
+                    "#
+                );
+                (gql, json!({}))
+            }
+        }
+        LinearQueryShape::TeamPrefix { team_key } => {
+            let team_filter = json!({ "team": { "key": { "eqIgnoreCase": team_key } } });
+            let filter = combine_linear_filters(Some(team_filter), status_filter).unwrap();
+            let gql = format!(
+                r#"
+                query ListIssues($filter: IssueFilter) {{
+                    viewer {{ id name email }}
+                    issues(first: 50, orderBy: updatedAt, filter: $filter) {{
+                        nodes {{ {LINEAR_ISSUE_FIELDS} }}
+                    }}
+                }}
+                "#
+            );
+            (gql, json!({ "filter": filter }))
+        }
+        LinearQueryShape::Identifier { team_key, number } => {
+            let team_clause = json!({ "team": { "key": { "eqIgnoreCase": team_key } } });
+            let exact_filter = combine_linear_filters(
+                combine_linear_filters(Some(team_clause.clone()), Some(json!({ "number": { "eq": number } }))),
+                status_filter.clone(),
+            )
+            .unwrap();
+            let prefix_clauses = number_prefix_clauses(number);
+            let mut vars = serde_json::Map::new();
+            vars.insert("term".into(), json!(q));
+            vars.insert("exactFilter".into(), exact_filter);
+
+            let (status_decl, status_arg) = if let Some(sf) = status_filter.clone() {
+                vars.insert("statusFilter".into(), sf);
+                (", $statusFilter: IssueFilter", ", filter: $statusFilter")
+            } else {
+                ("", "")
+            };
+
+            if prefix_clauses.len() > 1 {
+                let prefix_filter = combine_linear_filters(
+                    combine_linear_filters(Some(team_clause), Some(json!({ "or": prefix_clauses }))),
+                    status_filter,
+                )
+                .unwrap();
+                vars.insert("filteredFilter".into(), prefix_filter);
+                let gql = format!(
+                    r#"
+                    query SearchIssues($term: String!, $exactFilter: IssueFilter, $filteredFilter: IssueFilter{status_decl}) {{
+                        viewer {{ id name email }}
+                        exactIssues: issues(first: 5, filter: $exactFilter) {{
+                            nodes {{ {LINEAR_ISSUE_FIELDS} }}
+                        }}
+                        filteredIssues: issues(first: 50, orderBy: updatedAt, filter: $filteredFilter) {{
+                            nodes {{ {LINEAR_ISSUE_FIELDS} }}
+                        }}
+                        searchIssues(term: $term, first: 25{status_arg}) {{
+                            nodes {{ {LINEAR_ISSUE_FIELDS} }}
+                        }}
+                    }}
+                    "#
+                );
+                (gql, Value::Object(vars))
+            } else {
+                let gql = format!(
+                    r#"
+                    query SearchIssues($term: String!, $exactFilter: IssueFilter{status_decl}) {{
+                        viewer {{ id name email }}
+                        exactIssues: issues(first: 5, filter: $exactFilter) {{
+                            nodes {{ {LINEAR_ISSUE_FIELDS} }}
+                        }}
+                        searchIssues(term: $term, first: 25{status_arg}) {{
+                            nodes {{ {LINEAR_ISSUE_FIELDS} }}
+                        }}
+                    }}
+                    "#
+                );
+                (gql, Value::Object(vars))
+            }
+        }
+        LinearQueryShape::Number(number) => {
+            let exact_filter = combine_linear_filters(
+                Some(json!({ "number": { "eq": number } })),
+                status_filter.clone(),
+            )
+            .unwrap();
+            let prefix_clauses = number_prefix_clauses(number);
+            let mut vars = serde_json::Map::new();
+            vars.insert("term".into(), json!(q));
+            vars.insert("exactFilter".into(), exact_filter);
+
+            let (status_decl, status_arg) = if let Some(sf) = status_filter.clone() {
+                vars.insert("statusFilter".into(), sf);
+                (", $statusFilter: IssueFilter", ", filter: $statusFilter")
+            } else {
+                ("", "")
+            };
+
+            if prefix_clauses.len() > 1 {
+                let prefix_filter = combine_linear_filters(
+                    Some(json!({ "or": prefix_clauses })),
+                    status_filter,
+                )
+                .unwrap();
+                vars.insert("filteredFilter".into(), prefix_filter);
+                let gql = format!(
+                    r#"
+                    query SearchIssues($term: String!, $exactFilter: IssueFilter, $filteredFilter: IssueFilter{status_decl}) {{
+                        viewer {{ id name email }}
+                        exactIssues: issues(first: 10, orderBy: updatedAt, filter: $exactFilter) {{
+                            nodes {{ {LINEAR_ISSUE_FIELDS} }}
+                        }}
+                        filteredIssues: issues(first: 50, orderBy: updatedAt, filter: $filteredFilter) {{
+                            nodes {{ {LINEAR_ISSUE_FIELDS} }}
+                        }}
+                        searchIssues(term: $term, first: 25{status_arg}) {{
+                            nodes {{ {LINEAR_ISSUE_FIELDS} }}
+                        }}
+                    }}
+                    "#
+                );
+                (gql, Value::Object(vars))
+            } else {
+                let gql = format!(
+                    r#"
+                    query SearchIssues($term: String!, $exactFilter: IssueFilter{status_decl}) {{
+                        viewer {{ id name email }}
+                        exactIssues: issues(first: 10, orderBy: updatedAt, filter: $exactFilter) {{
+                            nodes {{ {LINEAR_ISSUE_FIELDS} }}
+                        }}
+                        searchIssues(term: $term, first: 25{status_arg}) {{
+                            nodes {{ {LINEAR_ISSUE_FIELDS} }}
+                        }}
+                    }}
+                    "#
+                );
+                (gql, Value::Object(vars))
+            }
+        }
+        LinearQueryShape::WordOrTeam(word) => {
+            let filtered_filter = combine_linear_filters(
+                Some(json!({
+                    "or": [
+                        { "team": { "key": { "eqIgnoreCase": word } } },
+                        { "title": { "containsIgnoreCase": word } }
+                    ]
+                })),
+                status_filter.clone(),
+            )
+            .unwrap();
+            let mut vars = serde_json::Map::new();
+            vars.insert("term".into(), json!(word));
+            vars.insert("filteredFilter".into(), filtered_filter);
+            let (status_decl, status_arg) = if let Some(sf) = status_filter {
+                vars.insert("statusFilter".into(), sf);
+                (", $statusFilter: IssueFilter", ", filter: $statusFilter")
+            } else {
+                ("", "")
+            };
+            let gql = format!(
+                r#"
+                query SearchIssues($term: String!, $filteredFilter: IssueFilter{status_decl}) {{
+                    viewer {{ id name email }}
+                    filteredIssues: issues(first: 25, orderBy: updatedAt, filter: $filteredFilter) {{
+                        nodes {{ {LINEAR_ISSUE_FIELDS} }}
+                    }}
+                    searchIssues(term: $term, first: 50{status_arg}) {{
+                        nodes {{ {LINEAR_ISSUE_FIELDS} }}
+                    }}
+                }}
+                "#
+            );
+            (gql, Value::Object(vars))
+        }
+        LinearQueryShape::Text(text) => {
+            let filtered_filter = combine_linear_filters(
+                Some(json!({ "title": { "containsIgnoreCase": text } })),
+                status_filter.clone(),
+            )
+            .unwrap();
+            let mut vars = serde_json::Map::new();
+            vars.insert("term".into(), json!(text));
+            vars.insert("filteredFilter".into(), filtered_filter);
+            let (status_decl, status_arg) = if let Some(sf) = status_filter {
+                vars.insert("statusFilter".into(), sf);
+                (", $statusFilter: IssueFilter", ", filter: $statusFilter")
+            } else {
+                ("", "")
+            };
+            let gql = format!(
+                r#"
+                query SearchIssues($term: String!, $filteredFilter: IssueFilter{status_decl}) {{
+                    viewer {{ id name email }}
+                    filteredIssues: issues(first: 25, orderBy: updatedAt, filter: $filteredFilter) {{
+                        nodes {{ {LINEAR_ISSUE_FIELDS} }}
+                    }}
+                    searchIssues(term: $term, first: 50{status_arg}) {{
+                        nodes {{ {LINEAR_ISSUE_FIELDS} }}
+                    }}
+                }}
+                "#
+            );
+            (gql, Value::Object(vars))
+        }
+    }
+}
+
 #[cfg(test)]
 pub mod test_stub {
     use super::*;
@@ -1480,15 +1799,190 @@ pub mod test_stub {
             "labels": { "nodes": [{ "name": "backend" }] },
             "comments": { "nodes": comments }
         });
+        let ca_644 = json!({
+            "id": "lin-ca-644",
+            "identifier": "CA-644",
+            "title": "Let visitors submit contact requests and receive confirmation",
+            "description": "Visitors must be able to submit a contact request from the site.",
+            "priorityLabel": "No priority",
+            "url": "https://linear.app/test/issue/CA-644",
+            "updatedAt": "2026-04-10T10:00:00Z",
+            "state": { "name": "In Progress" },
+            "assignee": { "name": "Leon" },
+            "labels": { "nodes": [{ "name": "website" }] },
+            "comments": { "nodes": [] }
+        });
+        let ca_642 = json!({
+            "id": "lin-ca-642",
+            "identifier": "CA-642",
+            "title": "Add FAQ accordion section",
+            "description": "Show expandable answers on landing page.",
+            "priorityLabel": "Medium",
+            "url": "https://linear.app/test/issue/CA-642",
+            "updatedAt": "2026-04-11T10:00:00Z",
+            "state": { "name": "Done" },
+            "assignee": { "name": "Leon" },
+            "labels": { "nodes": [{ "name": "website" }] },
+            "comments": { "nodes": [] }
+        });
+        let all_issues = vec![issue.clone(), ca_642.clone(), ca_644.clone()];
+
+        fn issue_matches_filter(node: &Value, filter: &Value) -> bool {
+            let Some(obj) = filter.as_object() else {
+                return true;
+            };
+            if let Some(and_list) = obj.get("and").and_then(Value::as_array) {
+                if !and_list.iter().all(|sub| issue_matches_filter(node, sub)) {
+                    return false;
+                }
+            }
+            if let Some(or_list) = obj.get("or").and_then(Value::as_array) {
+                if !or_list.iter().any(|sub| issue_matches_filter(node, sub)) {
+                    return false;
+                }
+            }
+            let ident = node.get("identifier").and_then(Value::as_str).unwrap_or("");
+            let (team_key, num_val) = ident
+                .split_once('-')
+                .map(|(t, n)| (t, n.parse::<u64>().ok()))
+                .unwrap_or(("", None));
+            if let Some(want_team) = filter
+                .pointer("/team/key/eqIgnoreCase")
+                .and_then(Value::as_str)
+            {
+                if !team_key.eq_ignore_ascii_case(want_team) {
+                    return false;
+                }
+            }
+            if let Some(num_cmp) = obj.get("number").and_then(Value::as_object) {
+                let Some(n) = num_val else { return false };
+                if let Some(eq) = num_cmp.get("eq").and_then(Value::as_u64) {
+                    if n != eq {
+                        return false;
+                    }
+                }
+                if let Some(gte) = num_cmp.get("gte").and_then(Value::as_u64) {
+                    if n < gte {
+                        return false;
+                    }
+                }
+                if let Some(lt) = num_cmp.get("lt").and_then(Value::as_u64) {
+                    if n >= lt {
+                        return false;
+                    }
+                }
+            }
+            if let Some(want_title) = filter
+                .pointer("/title/containsIgnoreCase")
+                .and_then(Value::as_str)
+            {
+                let title = node.get("title").and_then(Value::as_str).unwrap_or("");
+                if !title
+                    .to_ascii_lowercase()
+                    .contains(&want_title.to_ascii_lowercase())
+                {
+                    return false;
+                }
+            }
+            if let Some(want_state) = filter
+                .pointer("/state/name/containsIgnoreCase")
+                .and_then(Value::as_str)
+            {
+                let state_name = node
+                    .pointer("/state/name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if !state_name
+                    .to_ascii_lowercase()
+                    .contains(&want_state.to_ascii_lowercase())
+                {
+                    return false;
+                }
+            }
+            true
+        }
 
         if query.contains("query GetIssue") {
             let id = vars.get("id").and_then(Value::as_str).unwrap_or("");
-            if id.eq_ignore_ascii_case("ENG-101") || id.eq_ignore_ascii_case("lin-eng-101") {
-                return Json(json!({ "data": { "issue": issue } }));
+            if let Some(found) = all_issues.iter().find(|it| {
+                it.get("identifier")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.eq_ignore_ascii_case(id))
+                    || it
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| s.eq_ignore_ascii_case(id))
+            }) {
+                return Json(json!({ "data": { "issue": found } }));
             }
             return Json(json!({ "data": { "issue": Value::Null } }));
         }
 
+        if query.contains("query SearchIssues") {
+            let mut data = serde_json::Map::new();
+            if let Some(ef) = vars.get("exactFilter") {
+                let matched: Vec<Value> = all_issues
+                    .iter()
+                    .filter(|it| issue_matches_filter(it, ef))
+                    .cloned()
+                    .collect();
+                data.insert("exactIssues".into(), json!({ "nodes": matched }));
+            }
+            if let Some(ff) = vars.get("filteredFilter") {
+                let matched: Vec<Value> = all_issues
+                    .iter()
+                    .filter(|it| issue_matches_filter(it, ff))
+                    .cloned()
+                    .collect();
+                data.insert("filteredIssues".into(), json!({ "nodes": matched }));
+            }
+            let term = vars
+                .get("term")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let status_filter = vars.get("statusFilter");
+            let search_matched: Vec<Value> = all_issues
+                .iter()
+                .filter(|it| {
+                    if let Some(sf) = status_filter {
+                        if !issue_matches_filter(it, sf) {
+                            return false;
+                        }
+                    }
+                    let ident = it
+                        .get("identifier")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let title = it
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let desc = it
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    ident.contains(&term) || title.contains(&term) || desc.contains(&term)
+                })
+                .cloned()
+                .collect();
+            data.insert("searchIssues".into(), json!({ "nodes": search_matched }));
+            return Json(json!({ "data": Value::Object(data) }));
+        }
+
+        if let Some(filter) = vars.get("filter") {
+            let matched: Vec<Value> = all_issues
+                .iter()
+                .filter(|it| issue_matches_filter(it, filter))
+                .cloned()
+                .collect();
+            return Json(json!({ "data": { "issues": { "nodes": matched } } }));
+        }
+
+        // Default unfiltered page returns only the most recently updated issue (simulating top-50 window).
         Json(json!({ "data": { "issues": { "nodes": [issue] } } }))
     }
 
@@ -1816,5 +2310,107 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp_data);
+    }
+
+    #[test]
+    fn test_classify_linear_query_and_prefix_ranges() {
+        assert_eq!(classify_linear_query("  "), LinearQueryShape::Empty);
+        assert_eq!(
+            classify_linear_query("ca-644"),
+            LinearQueryShape::Identifier {
+                team_key: "ca",
+                number: 644
+            }
+        );
+        assert_eq!(
+            classify_linear_query("CA-"),
+            LinearQueryShape::TeamPrefix { team_key: "CA" }
+        );
+        assert_eq!(classify_linear_query("644"), LinearQueryShape::Number(644));
+        assert_eq!(
+            classify_linear_query("ca"),
+            LinearQueryShape::WordOrTeam("ca")
+        );
+        assert_eq!(
+            classify_linear_query("contact requests"),
+            LinearQueryShape::Text("contact requests")
+        );
+
+        let clauses_64 = number_prefix_clauses(64);
+        assert_eq!(clauses_64.len(), 4);
+        assert_eq!(clauses_64[0], json!({ "number": { "eq": 64 } }));
+        assert_eq!(clauses_64[1], json!({ "number": { "gte": 640, "lt": 650 } }));
+        assert_eq!(clauses_64[2], json!({ "number": { "gte": 6400, "lt": 6500 } }));
+        assert_eq!(
+            clauses_64[3],
+            json!({ "number": { "gte": 64000, "lt": 65000 } })
+        );
+    }
+
+    #[tokio::test]
+    async fn test_linear_filtered_and_narrowed_queries() {
+        let (ext, stub_handle) = test_stub::spawn_external_api_stub().await;
+        let settings = AppSettings {
+            linear_api_key: "lin_test_key".into(),
+            ..Default::default()
+        };
+
+        // Unfiltered default window only includes ENG-101, not older CA-644 / CA-642.
+        let recent = ext.list_linear_issues(None, None, &settings).await.unwrap();
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].identifier, "ENG-101");
+
+        // Team prefix `ca-` narrows server-side to CA issues outside the default window.
+        let ca_team = ext
+            .list_linear_issues(Some("ca-"), None, &settings)
+            .await
+            .unwrap();
+        let ca_ids: Vec<&str> = ca_team.iter().map(|i| i.identifier.as_str()).collect();
+        assert!(ca_ids.contains(&"CA-644"));
+        assert!(ca_ids.contains(&"CA-642"));
+        assert!(!ca_ids.contains(&"ENG-101"));
+
+        // Partial identifier prefix `ca-64` matches CA-642 and CA-644 via numeric range filter.
+        let ca_64 = ext
+            .list_linear_issues(Some("ca-64"), None, &settings)
+            .await
+            .unwrap();
+        let ca_64_ids: Vec<&str> = ca_64.iter().map(|i| i.identifier.as_str()).collect();
+        assert!(ca_64_ids.contains(&"CA-644"));
+        assert!(ca_64_ids.contains(&"CA-642"));
+
+        // Exact identifier `ca-644` narrows directly to CA-644.
+        let ca_644 = ext
+            .list_linear_issues(Some("ca-644"), None, &settings)
+            .await
+            .unwrap();
+        assert_eq!(ca_644.len(), 1);
+        assert_eq!(ca_644[0].identifier, "CA-644");
+
+        // Pure number `644` also finds CA-644.
+        let by_num = ext
+            .list_linear_issues(Some("644"), None, &settings)
+            .await
+            .unwrap();
+        assert_eq!(by_num.len(), 1);
+        assert_eq!(by_num[0].identifier, "CA-644");
+
+        // Keyword search finds CA-644 by title/description outside the default window.
+        let by_word = ext
+            .list_linear_issues(Some("contact"), None, &settings)
+            .await
+            .unwrap();
+        assert_eq!(by_word.len(), 1);
+        assert_eq!(by_word[0].identifier, "CA-644");
+
+        // Combining query + status filter narrows cleanly.
+        let ca_done = ext
+            .list_linear_issues(Some("ca-64"), Some("Done"), &settings)
+            .await
+            .unwrap();
+        assert_eq!(ca_done.len(), 1);
+        assert_eq!(ca_done[0].identifier, "CA-642");
+
+        stub_handle.abort();
     }
 }

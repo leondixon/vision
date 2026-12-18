@@ -8,6 +8,7 @@ import {
   findRichUrlAtOffset,
   issueToPreviewData,
   matchAtTrigger,
+  mergeAndRankLinearIssues,
   parseLinearIssueUrl,
   replaceLinearIssueUrlsInText,
   tokenizeComposerRichText,
@@ -98,6 +99,66 @@ describe('filterLinearIssues', () => {
     expect(filterLinearIssues(SAMPLE_ISSUES, 'in review').map((i) => i.identifier)).toEqual([
       'DES-14'
     ]);
+  });
+
+  test('deduplicates repeated issues across combined candidate pools', () => {
+    const combined = [SAMPLE_ISSUES[0], ...SAMPLE_ISSUES];
+    expect(filterLinearIssues(combined, 'eng').map((i) => i.identifier)).toEqual([
+      'ENG-101',
+      'ENG-204'
+    ]);
+    expect(filterLinearIssues(combined, '').map((i) => i.identifier)).toEqual([
+      'ENG-101',
+      'ENG-204',
+      'DES-14'
+    ]);
+  });
+});
+
+describe('mergeAndRankLinearIssues', () => {
+  const REMOTE_CA_644: LinearIssue = {
+    id: 'uuid-ca-644',
+    identifier: 'CA-644',
+    title: 'Let visitors submit contact requests and receive confirmation',
+    description: 'Visitors must be able to submit a contact request.',
+    status: 'In Progress'
+  };
+
+  const REMOTE_COMMENT_MATCH: LinearIssue = {
+    id: 'uuid-ca-700',
+    identifier: 'CA-700',
+    title: 'Update marketing footer links',
+    description: 'Footer link cleanup',
+    status: 'Todo'
+  };
+
+  test('includes server-filtered issues missing from local top-50 cache and ranks exact code first', () => {
+    const merged = mergeAndRankLinearIssues(
+      SAMPLE_ISSUES,
+      [REMOTE_COMMENT_MATCH, REMOTE_CA_644],
+      'ca-644'
+    );
+    expect(merged.map((i) => i.identifier)).toEqual(['CA-644', 'CA-700']);
+  });
+
+  test('deduplicates issues returned by both local cache and remote search, preferring remote data', () => {
+    const fresherEng101: LinearIssue = {
+      ...SAMPLE_ISSUES[0],
+      status: 'Done'
+    };
+    const merged = mergeAndRankLinearIssues(SAMPLE_ISSUES, [fresherEng101], 'eng-101');
+    expect(merged).toHaveLength(1);
+    expect(merged[0].identifier).toBe('ENG-101');
+    expect(merged[0].status).toBe('Done');
+  });
+
+  test('preserves server-matched issues (e.g. comment/stemmed hits) after direct matches while excluding unrelated local issues', () => {
+    const merged = mergeAndRankLinearIssues(
+      SAMPLE_ISSUES,
+      [REMOTE_COMMENT_MATCH, REMOTE_CA_644],
+      'contact'
+    );
+    expect(merged.map((i) => i.identifier)).toEqual(['CA-644', 'CA-700']);
   });
 });
 

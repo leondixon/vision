@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte';
   import { ExternalLink, Paperclip, RefreshCw, Settings } from 'lucide-svelte';
   import { handleMarkdownClickEvent, renderMarkdown } from '../../markdown';
   import { store } from '../../stores/app.svelte';
@@ -11,6 +12,31 @@
   }
 
   let { linear }: Props = $props();
+
+  const SEARCH_DEBOUNCE_MS = 250;
+  let searchTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function clearSearchTimer() {
+    if (searchTimer) {
+      clearTimeout(searchTimer);
+      searchTimer = null;
+    }
+  }
+
+  function scheduleSearch() {
+    clearSearchTimer();
+    searchTimer = setTimeout(() => {
+      searchTimer = null;
+      void linear.load();
+    }, SEARCH_DEBOUNCE_MS);
+  }
+
+  function loadNow() {
+    clearSearchTimer();
+    void linear.load();
+  }
+
+  onDestroy(clearSearchTimer);
 
   async function saveKey(key: string) {
     await store.patchSettings({ linear_api_key: key });
@@ -33,7 +59,7 @@
   class="search-bar"
   onsubmit={(e) => {
     e.preventDefault();
-    void linear.load();
+    loadNow();
   }}
 >
   <SearchInput
@@ -42,11 +68,13 @@
     placeholder="Search Linear issues…"
     ariaLabel="Search Linear issues"
     bind:value={linear.query}
+    oninput={scheduleSearch}
+    onClear={loadNow}
   />
   <select
     aria-label="Filter by Linear status"
     bind:value={linear.status}
-    onchange={() => void linear.load()}
+    onchange={loadNow}
   >
     <option value="">All</option>
     <option value="Todo">Todo</option>
@@ -58,7 +86,7 @@
     ariaLabel="Refresh Linear issues"
     title="Refresh"
     size="xs"
-    onclick={() => void linear.load()}
+    onclick={loadNow}
     disabled={linear.loading}
   >
     <RefreshCw size={13} aria-hidden="true" />

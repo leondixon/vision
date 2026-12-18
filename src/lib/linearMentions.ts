@@ -264,42 +264,111 @@ export function matchAtTrigger(text: string, cursorPos: number): AtTriggerMatch 
   };
 }
 
+function scoreLinearIssue(issue: LinearIssue, q: string): number {
+  const code = issueCode(issue).toLowerCase();
+  const numSuffix = code.includes('-') ? code.slice(code.lastIndexOf('-') + 1) : '';
+  const title = (issue.title || '').toLowerCase();
+  const desc = (issue.description || '').toLowerCase();
+  const status = issueStateText(issue).toLowerCase();
+  const assignee = issueAssigneeText(issue).toLowerCase();
+  const labels = (issue.labels ?? []).join(' ').toLowerCase();
+
+  if (code === q || (numSuffix && numSuffix === q)) {
+    return 0;
+  }
+  if (code.startsWith(q) || (numSuffix && numSuffix.startsWith(q))) {
+    return 1;
+  }
+  if (code.includes(q)) {
+    return 2;
+  }
+  if (title.startsWith(q)) {
+    return 3;
+  }
+  if (title.includes(q)) {
+    return 4;
+  }
+  if (status.includes(q) || labels.includes(q) || assignee.includes(q) || desc.includes(q)) {
+    return 5;
+  }
+  return -1;
+}
+
+function linearIssueKey(issue: LinearIssue): string {
+  const code = issueCode(issue).trim().toLowerCase();
+  return code || (issue.id || '').trim().toLowerCase();
+}
+
 /**
  * Filter and rank Linear issues for an `@` mention query.
- * Preserves the server's recency order within equal match ranks.
+ * Preserves the server's recency order within equal match ranks and deduplicates by issue code/id.
  */
 export function filterLinearIssues(issues: LinearIssue[], query: string): LinearIssue[] {
   const q = query.trim().toLowerCase();
-  if (!q) return issues;
+  const seen = new Set<string>();
+  if (!q) {
+    return issues.filter((issue) => {
+      const key = linearIssueKey(issue);
+      if (!key) return true;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+  }
 
   const scored: { issue: LinearIssue; rank: number; index: number }[] = [];
   for (let index = 0; index < issues.length; index++) {
     const issue = issues[index];
-    const code = issueCode(issue).toLowerCase();
-    const numSuffix = code.includes('-') ? code.slice(code.lastIndexOf('-') + 1) : '';
-    const title = (issue.title || '').toLowerCase();
-    const desc = (issue.description || '').toLowerCase();
-    const status = issueStateText(issue).toLowerCase();
-    const assignee = issueAssigneeText(issue).toLowerCase();
-    const labels = (issue.labels ?? []).join(' ').toLowerCase();
-
-    let rank = -1;
-    if (code === q || (numSuffix && numSuffix === q)) {
-      rank = 0;
-    } else if (code.startsWith(q) || (numSuffix && numSuffix.startsWith(q))) {
-      rank = 1;
-    } else if (code.includes(q)) {
-      rank = 2;
-    } else if (title.startsWith(q)) {
-      rank = 3;
-    } else if (title.includes(q)) {
-      rank = 4;
-    } else if (status.includes(q) || labels.includes(q) || assignee.includes(q) || desc.includes(q)) {
-      rank = 5;
-    }
-
+    const key = linearIssueKey(issue);
+    if (key && seen.has(key)) continue;
+    const rank = scoreLinearIssue(issue, q);
     if (rank >= 0) {
+      if (key) seen.add(key);
       scored.push({ issue, rank, index });
+    }
+  }
+
+  scored.sort((a, b) => (a.rank !== b.rank ? a.rank - b.rank : a.index - b.index));
+  return scored.map((entry) => entry.issue);
+}
+
+/**
+ * Merge locally cached issues with server-filtered issues returned for `query`.
+ * Remote hits are kept even when Linear matched them via comments or stemming
+ * (ranked after direct code/title/description matches), while local issues are
+ * only included when they directly match `query`.
+ */
+export function mergeAndRankLinearIssues(
+  localIssues: LinearIssue[],
+  remoteIssues: LinearIssue[],
+  query: string
+): LinearIssue[] {
+  const q = query.trim().toLowerCase();
+  if (!q) return filterLinearIssues(localIssues, '');
+
+  const seen = new Set<string>();
+  const scored: { issue: LinearIssue; rank: number; index: number }[] = [];
+  let order = 0;
+
+  for (const issue of remoteIssues) {
+    const key = linearIssueKey(issue);
+    if (key && seen.has(key)) continue;
+    if (key) seen.add(key);
+    const literalRank = scoreLinearIssue(issue, q);
+    scored.push({
+      issue,
+      rank: literalRank >= 0 ? literalRank : 6,
+      index: order++
+    });
+  }
+
+  for (const issue of localIssues) {
+    const key = linearIssueKey(issue);
+    if (key && seen.has(key)) continue;
+    const rank = scoreLinearIssue(issue, q);
+    if (rank >= 0) {
+      if (key) seen.add(key);
+      scored.push({ issue, rank, index: order++ });
     }
   }
 

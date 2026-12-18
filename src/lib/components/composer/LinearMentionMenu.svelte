@@ -20,6 +20,7 @@
     issues: LinearIssue[];
     query: string;
     loading: boolean;
+    searching?: boolean;
     error: string | null;
     needsSetup: boolean;
     selectedIndex: number;
@@ -39,6 +40,7 @@
     issues,
     query,
     loading,
+    searching = false,
     error,
     needsSetup,
     selectedIndex,
@@ -95,6 +97,8 @@
         <span class="mention-count">
           {#if loading}
             Loading…
+          {:else if searching}
+            Searching…
           {:else if !needsSetup && !error}
             {issues.length} {issues.length === 1 ? 'issue' : 'issues'}
           {/if}
@@ -104,7 +108,7 @@
             size="xs"
             ariaLabel="Refresh Linear issues"
             title="Refresh Linear issues"
-            disabled={loading}
+            disabled={loading || searching}
             onclick={onRefresh}
           >
             <RefreshCw size={11} aria-hidden="true" />
@@ -140,10 +144,16 @@
           </Button>
         </div>
       </div>
-    {:else if loading && issues.length === 0}
+    {:else if (loading || searching) && issues.length === 0}
       <div class="mention-empty" role="status">
         <Spinner size={12} />
-        <span>Loading Linear issues…</span>
+        <span>
+          {#if query.trim()}
+            Searching Linear for "@{query.trim()}"…
+          {:else}
+            Loading Linear issues…
+          {/if}
+        </span>
       </div>
     {:else if issues.length === 0}
       <div class="mention-empty" role="status">

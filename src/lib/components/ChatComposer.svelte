@@ -28,6 +28,7 @@
     issueCode,
     issueToPreviewData,
     matchAtTrigger,
+    mergeAndRankLinearIssues,
     replaceLinearIssueUrlsInText,
     tokenizeComposerRichText,
     type LinearIssuePreviewData
@@ -175,6 +176,15 @@
 
   const STOP_CONFIRM_MS = 2000;
   const LARGE_PASTE_CHARS = 2000;
+  const LINEAR_SEARCH_DEBOUNCE_MS = 220;
+
+  let linearSearchQuery = $state('');
+  let linearSearchIssues = $state<LinearIssue[]>([]);
+  let linearSearchPool = $state<LinearIssue[]>([]);
+  let linearSearchPending = $state(false);
+  let linearSearchLoading = $state(false);
+  let linearSearchError = $state<string | null>(null);
+  let linearSearchSeq = 0;
   // In Electron the native menu owns ⌘. (Stop Generation); only the web build handles it here.
   const handlesStopShortcut = typeof window !== 'undefined' && !window.clankers?.onMenuCommand;
   const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform);
@@ -262,11 +272,27 @@
   const linearNeedsSetup = $derived(
     Boolean(
       (store.externalStatus && !store.externalStatus.linear.configured) ||
-        (store.linearIssuesError && /not configured|LINEAR_API_KEY/i.test(store.linearIssuesError))
+        (store.linearIssuesError && /not configured|LINEAR_API_KEY/i.test(store.linearIssuesError)) ||
+        (linearSearchError && /not configured|LINEAR_API_KEY/i.test(linearSearchError))
     )
   );
-  const filteredLinearIssues = $derived(
-    atMatch ? filterLinearIssues(store.linearIssues, atMatch.query) : []
+  const atQueryTrimmed = $derived(atMatch?.query.trim() ?? '');
+  const filteredLinearIssues = $derived.by(() => {
+    if (!atMatch) return [];
+    if (!atQueryTrimmed) return store.linearIssues;
+    if (linearSearchQuery === atQueryTrimmed.toLowerCase()) {
+      return mergeAndRankLinearIssues(store.linearIssues, linearSearchIssues, atQueryTrimmed);
+    }
+    if (linearSearchPool.length > 0) {
+      return filterLinearIssues([...linearSearchPool, ...store.linearIssues], atQueryTrimmed);
+    }
+    return filterLinearIssues(store.linearIssues, atQueryTrimmed);
+  });
+  const linearMentionSearching = $derived(
+    Boolean(atQueryTrimmed && (linearSearchPending || linearSearchLoading))
+  );
+  const linearMentionError = $derived(
+    atQueryTrimmed ? (linearSearchError ?? store.linearIssuesError) : store.linearIssuesError
   );
   const activeLinearIssue = $derived(
     filteredLinearIssues[atSelectedIndex] ?? filteredLinearIssues[0] ?? null
@@ -439,6 +465,84 @@
     }
     wasAtMenuOpen = atMenuOpen;
   });
+
+  $effect(() => {
+    void store.externalConfigVersion;
+    const active = atMenuOpen && !linearNeedsSetup;
+    const query = atQueryTrimmed;
+    const key = query.toLowerCase();
+
+    if (!active || !key) {
+      linearSearchSeq += 1;
+      linearSearchPending = false;
+      linearSearchLoading = false;
+      linearSearchError = null;
+      linearSearchQuery = '';
+      linearSearchIssues = [];
+      if (!active) {
+        linearSearchPool = [];
+      }
+      return;
+    }
+
+    const cached = store.getCachedLinearSearch(key);
+    if (cached) {
+      linearSearchSeq += 1;
+      linearSearchPending = false;
+      linearSearchLoading = false;
+      linearSearchError = null;
+      linearSearchQuery = key;
+      linearSearchIssues = cached;
+      linearSearchPool = cached;
+      return;
+    }
+
+    const seq = ++linearSearchSeq;
+    linearSearchPending = true;
+    linearSearchLoading = false;
+    linearSearchError = null;
+
+    const timer = setTimeout(() => {
+      if (seq !== linearSearchSeq) return;
+      linearSearchPending = false;
+      linearSearchLoading = true;
+      void store.searchLinearIssues(query).then((res) => {
+        if (seq !== linearSearchSeq) return;
+        linearSearchLoading = false;
+        linearSearchError = res.error;
+        if (!res.error) {
+          linearSearchQuery = key;
+          linearSearchIssues = res.issues;
+          linearSearchPool = res.issues;
+        }
+      });
+    }, LINEAR_SEARCH_DEBOUNCE_MS);
+
+    return () => {
+      clearTimeout(timer);
+    };
+  });
+
+  function refreshActiveLinearMentions() {
+    void store.refreshLinearIssues({ force: true });
+    const query = atQueryTrimmed;
+    const key = query.toLowerCase();
+    if (!atMenuOpen || linearNeedsSetup || !key) return;
+    const seq = ++linearSearchSeq;
+    linearSearchPending = false;
+    linearSearchLoading = true;
+    linearSearchError = null;
+    void store.searchLinearIssues(query, { force: true }).then((res) => {
+      if (seq !== linearSearchSeq) return;
+      linearSearchLoading = false;
+      linearSearchError = res.error;
+      if (!res.error) {
+        linearSearchQuery = key;
+        linearSearchIssues = res.issues;
+        linearSearchPool = res.issues;
+      }
+    });
+  }
 
   $effect(() => {
     void atMatch?.query;
@@ -649,6 +753,7 @@
     saveComposerDraft(targetChatId, draft);
 
     const ctxItem = buildLinearContextItem(issue);
+    store.cacheLinearIssue(issue);
     store.attachContextItem(ctxItem, { silent: true, chatId: targetChatId });
 
     requestAnimationFrame(() => {
@@ -1347,13 +1452,14 @@
       issues={filteredLinearIssues}
       query={atMatch?.query ?? ''}
       loading={store.linearIssuesLoading}
-      error={store.linearIssuesError}
+      searching={linearMentionSearching}
+      error={linearMentionError}
       needsSetup={linearNeedsSetup}
       selectedIndex={atSelectedIndex}
       optionId={atOptionId}
       onSelect={selectLinearIssue}
       onHighlight={(idx) => (atSelectedIndex = idx)}
-      onRefresh={() => void store.refreshLinearIssues({ force: true })}
+      onRefresh={refreshActiveLinearMentions}
       onDismiss={dismissAtMenu}
     />
   {/if}
