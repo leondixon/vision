@@ -216,6 +216,8 @@ pub struct WorkOverlapSuggestion {
 
 pub const MAX_INBOX_BADGE_CHARS: usize = 40;
 pub const MAX_INBOX_SUMMARY_CHARS: usize = 500;
+pub const MAX_INBOX_DRAFT_PROMPT_CHARS: usize = 8000;
+pub const MAX_INBOX_CONTEXT_ITEMS: usize = 12;
 pub const MAX_UI_COMMAND_MESSAGE_CHARS: usize = 500;
 
 pub fn normalize_optional_text(raw: Option<&str>) -> Option<String> {
@@ -241,6 +243,14 @@ pub fn normalize_inbox_badge(raw: Option<&str>) -> Option<String> {
 
 pub fn normalize_inbox_summary(raw: Option<&str>) -> Option<String> {
     normalize_capped_text(raw, MAX_INBOX_SUMMARY_CHARS)
+}
+
+pub fn normalize_inbox_draft_prompt(raw: Option<&str>) -> Option<String> {
+    normalize_capped_text(raw, MAX_INBOX_DRAFT_PROMPT_CHARS)
+}
+
+pub fn normalize_inbox_context_items(items: Vec<AttachedContextItem>) -> Vec<AttachedContextItem> {
+    items.into_iter().take(MAX_INBOX_CONTEXT_ITEMS).collect()
 }
 
 pub fn normalize_and_validate_inbox_state(raw: Option<&str>) -> Result<Option<String>, String> {
@@ -292,6 +302,10 @@ pub struct Chat {
     pub inbox_badge: Option<String>,
     #[serde(default)]
     pub inbox_summary: Option<String>,
+    #[serde(default)]
+    pub inbox_draft_prompt: Option<String>,
+    #[serde(default)]
+    pub inbox_context_items: Vec<AttachedContextItem>,
     pub last_message_preview: String,
     pub last_message_at: String,
     pub created_at: String,
@@ -320,6 +334,10 @@ pub struct CreateChatReq {
     pub inbox_badge: Option<String>,
     #[serde(default)]
     pub inbox_summary: Option<String>,
+    #[serde(default)]
+    pub inbox_draft_prompt: Option<String>,
+    #[serde(default)]
+    pub inbox_context_items: Vec<AttachedContextItem>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -359,6 +377,12 @@ pub struct UpdateChatReq {
     /// Omit to leave unchanged; pass `null` or `""` to clear to `None`.
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub inbox_summary: Option<Option<String>>,
+    /// Omit to leave unchanged; pass `null` or `""` to clear to `None`.
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub inbox_draft_prompt: Option<Option<String>>,
+    /// Omit to leave unchanged; pass `[]` to clear.
+    #[serde(default)]
+    pub inbox_context_items: Option<Vec<AttachedContextItem>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

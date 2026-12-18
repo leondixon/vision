@@ -51,6 +51,7 @@ pub fn team_router() -> Router<AppState> {
         .route("/api/team/messages", post(create_team_message))
         .route("/api/team/cards/{id}/status", post(update_card_status))
         .route("/api/team/chat-outcomes", post(upsert_chat_outcome))
+        .route("/api/team/linear/scan", post(scan_linear_for_team))
         .route("/api/team/reset", post(reset_team))
 }
 
@@ -889,6 +890,27 @@ async fn reset_team(State(state): State<AppState>) -> Response {
     match load_state_response(&state).await {
         Ok(resp) => Json(resp).into_response(),
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn scan_linear_for_team(
+    State(state): State<AppState>,
+    auth_ext: Option<Extension<AuthContext>>,
+) -> Response {
+    let principal = team_auth::principal(auth_ext);
+    if !matches!(principal, TeamPrincipal::Ui) {
+        return err_resp(
+            StatusCode::FORBIDDEN,
+            "Only UI clients can trigger a manual Linear scan".into(),
+        );
+    }
+    match state.team.poll_linear_issue_changes(&state, true).await {
+        Ok(dispatched) => Json(json!({
+            "ok": true,
+            "dispatched": dispatched,
+        }))
+        .into_response(),
+        Err(msg) => err_resp(StatusCode::BAD_GATEWAY, msg),
     }
 }
 

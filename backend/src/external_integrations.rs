@@ -39,6 +39,14 @@ pub struct LinearComment {
     pub created_at: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct LinearViewer {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub email: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LinearIssue {
     pub id: String,
@@ -48,6 +56,10 @@ pub struct LinearIssue {
     pub status: String,
     pub priority: String,
     pub assignee: String,
+    #[serde(default)]
+    pub assignee_id: Option<String>,
+    #[serde(default)]
+    pub assignee_email: Option<String>,
     pub labels: Vec<String>,
     pub url: String,
     pub comments: Vec<LinearComment>,
@@ -489,10 +501,27 @@ impl ExternalIntegrations {
         status: Option<&str>,
         settings: &AppSettings,
     ) -> Result<Vec<LinearIssue>, String> {
+        let (_, issues) = self
+            .list_linear_issues_with_viewer(query, status, settings)
+            .await?;
+        Ok(issues)
+    }
+
+    pub async fn list_linear_issues_with_viewer(
+        &self,
+        query: Option<&str>,
+        status: Option<&str>,
+        settings: &AppSettings,
+    ) -> Result<(Option<LinearViewer>, Vec<LinearIssue>), String> {
         let api_key = Self::linear_api_key(settings)
             .ok_or("Linear API key is not configured. Add a Linear API key in Settings → Integrations or set LINEAR_API_KEY.")?;
         let gql = r#"
             query ListIssues {
+                viewer {
+                    id
+                    name
+                    email
+                }
                 issues(first: 50, orderBy: updatedAt) {
                     nodes {
                         id
@@ -503,7 +532,7 @@ impl ExternalIntegrations {
                         url
                         updatedAt
                         state { name }
-                        assignee { name }
+                        assignee { id name email }
                         labels { nodes { name } }
                         comments(first: 10) {
                             nodes {
@@ -532,6 +561,27 @@ impl ExternalIntegrations {
         if let Some(errs) = body.get("errors") {
             return Err(format!("Linear GraphQL error: {errs}"));
         }
+        let viewer = body.pointer("/data/viewer").and_then(|v| {
+            let id = v.get("id").and_then(Value::as_str)?.trim().to_string();
+            if id.is_empty() {
+                return None;
+            }
+            Some(LinearViewer {
+                id,
+                name: v
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string(),
+                email: v
+                    .get("email")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+            })
+        });
         let nodes = body
             .pointer("/data/issues/nodes")
             .and_then(Value::as_array)
@@ -551,7 +601,7 @@ impl ExternalIntegrations {
                 matches_q && matches_st
             })
             .collect();
-        Ok(issues)
+        Ok((viewer, issues))
     }
 
     pub async fn get_linear_issue(
@@ -1343,6 +1393,18 @@ fn parse_linear_issue_node(node: &Value) -> LinearIssue {
             .and_then(Value::as_str)
             .unwrap_or("Unassigned")
             .into(),
+        assignee_id: node
+            .pointer("/assignee/id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        assignee_email: node
+            .pointer("/assignee/email")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
         labels,
         url: node.get("url").and_then(Value::as_str).unwrap_or("").into(),
         comments,

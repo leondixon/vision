@@ -34,7 +34,7 @@ export type ContextDrawerTab =
   | 'browser';
 export type SettingsTab = 'general' | 'shortcuts' | 'approvals' | 'agents' | 'mcp' | 'providers' | 'integrations' | 'brain';
 export type WorkspaceView = 'chat' | 'team';
-export type SidebarTab = 'chats' | 'team';
+export type SidebarTab = 'chats' | 'inbox' | 'team';
 
 export interface ChatDrawerState {
   open: boolean;
@@ -100,7 +100,7 @@ function isWorkspaceView(value: unknown): value is WorkspaceView {
 }
 
 function isSidebarTab(value: unknown): value is SidebarTab {
-  return value === 'chats' || value === 'team';
+  return value === 'chats' || value === 'inbox' || value === 'team';
 }
 
 function normalizeChatId(value: unknown): string | null {

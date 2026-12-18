@@ -171,6 +171,10 @@ export interface Chat {
   /** Short status pill such as "Prepping" or "Spec ready". */
   inbox_badge?: string | null;
   inbox_summary?: string | null;
+  /** Optional pre-filled starting prompt for lightweight bot-staged drafts. */
+  inbox_draft_prompt?: string | null;
+  /** Optional attached context items (e.g. Linear ticket) staged with an Inbox draft. */
+  inbox_context_items?: AttachedContextItem[];
   last_message_preview: string;
   last_message_at: string;
   created_at: string;
@@ -194,6 +198,8 @@ export interface CreateChatInput {
   inbox_state?: InboxState | null;
   inbox_badge?: string | null;
   inbox_summary?: string | null;
+  inbox_draft_prompt?: string | null;
+  inbox_context_items?: AttachedContextItem[];
 }
 
 /** Omitted fields are left unchanged; `null` clears the inbox fields. */
@@ -214,6 +220,8 @@ export interface UpdateChatInput {
   inbox_state?: InboxState | null;
   inbox_badge?: string | null;
   inbox_summary?: string | null;
+  inbox_draft_prompt?: string | null;
+  inbox_context_items?: AttachedContextItem[];
 }
 
 /** Mirrors the backend `UiStateSnapshot` reported via `POST /api/ui/state`. */

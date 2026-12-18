@@ -172,6 +172,8 @@ impl Database {
                 inbox_state TEXT,
                 inbox_badge TEXT,
                 inbox_summary TEXT,
+                inbox_draft_prompt TEXT,
+                inbox_context_json TEXT,
                 last_message_preview TEXT NOT NULL DEFAULT '',
                 last_message_at TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL,
@@ -299,6 +301,8 @@ impl Database {
         Self::ensure_column(&conn, "chats", "inbox_state", "TEXT")?;
         Self::ensure_column(&conn, "chats", "inbox_badge", "TEXT")?;
         Self::ensure_column(&conn, "chats", "inbox_summary", "TEXT")?;
+        Self::ensure_column(&conn, "chats", "inbox_draft_prompt", "TEXT")?;
+        Self::ensure_column(&conn, "chats", "inbox_context_json", "TEXT")?;
         Self::ensure_column(
             &conn,
             "chat_messages",
@@ -368,7 +372,7 @@ impl Database {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, title, title_locked, topic_divergence_json, model, agent_id, project_id, branch, worktree_path, handoff_from_chat_id, parent_chat_id, quoted_text, pinned, archived, context_usage_json, created_by, inbox_state, inbox_badge, inbox_summary, last_message_preview, last_message_at, created_at, updated_at, work_overlap_json
+                "SELECT id, title, title_locked, topic_divergence_json, model, agent_id, project_id, branch, worktree_path, handoff_from_chat_id, parent_chat_id, quoted_text, pinned, archived, context_usage_json, created_by, inbox_state, inbox_badge, inbox_summary, last_message_preview, last_message_at, created_at, updated_at, work_overlap_json, inbox_draft_prompt, inbox_context_json
                  FROM chats
                  ORDER BY pinned DESC, COALESCE(NULLIF(last_message_at, ''), updated_at) DESC",
             )
@@ -387,6 +391,11 @@ impl Database {
                 let work_overlap = overlap_json
                     .as_deref()
                     .and_then(|s| serde_json::from_str::<WorkOverlapSuggestion>(s).ok());
+                let inbox_context_json: Option<String> = r.get(25)?;
+                let inbox_context_items = inbox_context_json
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<Vec<AttachedContextItem>>(s).ok())
+                    .unwrap_or_default();
                 Ok(Chat {
                     id: r.get(0)?,
                     title: r.get(1)?,
@@ -408,6 +417,8 @@ impl Database {
                     inbox_state: r.get(16)?,
                     inbox_badge: r.get(17)?,
                     inbox_summary: r.get(18)?,
+                    inbox_draft_prompt: r.get(24)?,
+                    inbox_context_items,
                     last_message_preview: r.get(19)?,
                     last_message_at: r.get(20)?,
                     created_at: r.get(21)?,
@@ -425,7 +436,7 @@ impl Database {
     pub fn get_chat(&self, id: &str) -> Result<Option<Chat>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.query_row(
-            "SELECT id, title, title_locked, topic_divergence_json, model, agent_id, project_id, branch, worktree_path, handoff_from_chat_id, parent_chat_id, quoted_text, pinned, archived, context_usage_json, created_by, inbox_state, inbox_badge, inbox_summary, last_message_preview, last_message_at, created_at, updated_at, work_overlap_json
+            "SELECT id, title, title_locked, topic_divergence_json, model, agent_id, project_id, branch, worktree_path, handoff_from_chat_id, parent_chat_id, quoted_text, pinned, archived, context_usage_json, created_by, inbox_state, inbox_badge, inbox_summary, last_message_preview, last_message_at, created_at, updated_at, work_overlap_json, inbox_draft_prompt, inbox_context_json
              FROM chats WHERE id = ?1",
             params![id],
             |r| {
@@ -441,6 +452,11 @@ impl Database {
                 let work_overlap = overlap_json
                     .as_deref()
                     .and_then(|s| serde_json::from_str::<WorkOverlapSuggestion>(s).ok());
+                let inbox_context_json: Option<String> = r.get(25)?;
+                let inbox_context_items = inbox_context_json
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<Vec<AttachedContextItem>>(s).ok())
+                    .unwrap_or_default();
                 Ok(Chat {
                     id: r.get(0)?,
                     title: r.get(1)?,
@@ -462,6 +478,8 @@ impl Database {
                     inbox_state: r.get(16)?,
                     inbox_badge: r.get(17)?,
                     inbox_summary: r.get(18)?,
+                    inbox_draft_prompt: r.get(24)?,
+                    inbox_context_items,
                     last_message_preview: r.get(19)?,
                     last_message_at: r.get(20)?,
                     created_at: r.get(21)?,
@@ -542,11 +560,18 @@ impl Database {
         let inbox_state = normalize_and_validate_inbox_state(req.inbox_state.as_deref())?;
         let inbox_badge = normalize_inbox_badge(req.inbox_badge.as_deref());
         let inbox_summary = normalize_inbox_summary(req.inbox_summary.as_deref());
+        let inbox_draft_prompt = normalize_inbox_draft_prompt(req.inbox_draft_prompt.as_deref());
+        let inbox_context_items = normalize_inbox_context_items(req.inbox_context_items);
+        let inbox_context_json = if inbox_context_items.is_empty() {
+            None
+        } else {
+            serde_json::to_string(&inbox_context_items).ok()
+        };
 
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.execute(
-            "INSERT INTO chats (id, title, model, agent_id, project_id, branch, worktree_path, handoff_from_chat_id, parent_chat_id, quoted_text, created_by, inbox_state, inbox_badge, inbox_summary, pinned, archived, last_message_preview, last_message_at, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 0, 0, '', '', ?15, ?15)",
+            "INSERT INTO chats (id, title, model, agent_id, project_id, branch, worktree_path, handoff_from_chat_id, parent_chat_id, quoted_text, created_by, inbox_state, inbox_badge, inbox_summary, inbox_draft_prompt, inbox_context_json, pinned, archived, last_message_preview, last_message_at, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 0, 0, '', '', ?17, ?17)",
             params![
                 id,
                 title,
@@ -562,6 +587,8 @@ impl Database {
                 inbox_state,
                 inbox_badge,
                 inbox_summary,
+                inbox_draft_prompt,
+                inbox_context_json,
                 now
             ],
         )
@@ -588,6 +615,8 @@ impl Database {
             inbox_state,
             inbox_badge,
             inbox_summary,
+            inbox_draft_prompt,
+            inbox_context_items,
             last_message_preview: String::new(),
             last_message_at: String::new(),
             created_at: now.clone(),
@@ -611,7 +640,9 @@ impl Database {
             && req.archived.is_none()
             && req.inbox_state.is_none()
             && req.inbox_badge.is_none()
-            && req.inbox_summary.is_none();
+            && req.inbox_summary.is_none()
+            && req.inbox_draft_prompt.is_none()
+            && req.inbox_context_items.is_none();
         if let Some(title) = req.title {
             let t = title.trim();
             if !t.is_empty() {
@@ -700,6 +731,13 @@ impl Database {
         if let Some(next_inbox_summary) = req.inbox_summary {
             chat.inbox_summary = normalize_inbox_summary(next_inbox_summary.as_deref());
         }
+        if let Some(next_inbox_draft_prompt) = req.inbox_draft_prompt {
+            chat.inbox_draft_prompt =
+                normalize_inbox_draft_prompt(next_inbox_draft_prompt.as_deref());
+        }
+        if let Some(next_inbox_context_items) = req.inbox_context_items {
+            chat.inbox_context_items = normalize_inbox_context_items(next_inbox_context_items);
+        }
         if !only_dismiss {
             chat.updated_at = Utc::now().to_rfc3339();
         } else {
@@ -714,12 +752,17 @@ impl Database {
             .work_overlap
             .as_ref()
             .and_then(|o| serde_json::to_string(o).ok());
+        let inbox_context_json = if chat.inbox_context_items.is_empty() {
+            None
+        } else {
+            serde_json::to_string(&chat.inbox_context_items).ok()
+        };
 
         {
             let conn = self.conn.lock().map_err(|e| e.to_string())?;
             if let Some(ref dismissed_id) = dismissed_msg_id {
                 conn.execute(
-                    "UPDATE chats SET title = ?1, title_locked = ?2, topic_divergence_json = ?3, dismissed_divergence_message_id = ?4, work_overlap_json = ?5, model = ?6, agent_id = ?7, project_id = ?8, branch = ?9, worktree_path = ?10, pinned = ?11, archived = ?12, inbox_state = ?13, inbox_badge = ?14, inbox_summary = ?15, updated_at = ?16 WHERE id = ?17",
+                    "UPDATE chats SET title = ?1, title_locked = ?2, topic_divergence_json = ?3, dismissed_divergence_message_id = ?4, work_overlap_json = ?5, model = ?6, agent_id = ?7, project_id = ?8, branch = ?9, worktree_path = ?10, pinned = ?11, archived = ?12, inbox_state = ?13, inbox_badge = ?14, inbox_summary = ?15, inbox_draft_prompt = ?16, inbox_context_json = ?17, updated_at = ?18 WHERE id = ?19",
                     params![
                         chat.title,
                         if chat.title_locked { 1 } else { 0 },
@@ -736,6 +779,8 @@ impl Database {
                         chat.inbox_state,
                         chat.inbox_badge,
                         chat.inbox_summary,
+                        chat.inbox_draft_prompt,
+                        inbox_context_json,
                         chat.updated_at,
                         chat.id
                     ],
@@ -744,7 +789,7 @@ impl Database {
             } else {
                 let _ = only_dismiss;
                 conn.execute(
-                    "UPDATE chats SET title = ?1, title_locked = ?2, topic_divergence_json = ?3, work_overlap_json = ?4, model = ?5, agent_id = ?6, project_id = ?7, branch = ?8, worktree_path = ?9, pinned = ?10, archived = ?11, inbox_state = ?12, inbox_badge = ?13, inbox_summary = ?14, updated_at = ?15 WHERE id = ?16",
+                    "UPDATE chats SET title = ?1, title_locked = ?2, topic_divergence_json = ?3, work_overlap_json = ?4, model = ?5, agent_id = ?6, project_id = ?7, branch = ?8, worktree_path = ?9, pinned = ?10, archived = ?11, inbox_state = ?12, inbox_badge = ?13, inbox_summary = ?14, inbox_draft_prompt = ?15, inbox_context_json = ?16, updated_at = ?17 WHERE id = ?18",
                     params![
                         chat.title,
                         if chat.title_locked { 1 } else { 0 },
@@ -760,6 +805,8 @@ impl Database {
                         chat.inbox_state,
                         chat.inbox_badge,
                         chat.inbox_summary,
+                        chat.inbox_draft_prompt,
+                        inbox_context_json,
                         chat.updated_at,
                         chat.id
                     ],
@@ -2823,5 +2870,53 @@ mod tests {
             capped.inbox_summary.as_deref().unwrap().chars().count(),
             MAX_INBOX_SUMMARY_CHARS
         );
+
+        // Verify inbox_draft_prompt and inbox_context_items persist, update, and clear
+        let draft_ctx = AttachedContextItem {
+            id: "linear-ENG-99".into(),
+            kind: "linear".into(),
+            ref_id: "ENG-99".into(),
+            title: "ENG-99: Fix retry backoff".into(),
+            subtitle: "In Progress".into(),
+            url: Some("https://linear.app/acme/issue/ENG-99".into()),
+            snippet: "Retry backoff should cap at 30s".into(),
+            metadata: None,
+        };
+        let drafted = db
+            .create_chat(CreateChatReq {
+                title: Some("ENG-99 Draft".into()),
+                inbox_state: Some("pending".into()),
+                inbox_badge: Some("Suggested".into()),
+                inbox_draft_prompt: Some("Investigate ENG-99 and cap retry backoff at 30s.".into()),
+                inbox_context_items: vec![draft_ctx.clone()],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            drafted.inbox_draft_prompt.as_deref(),
+            Some("Investigate ENG-99 and cap retry backoff at 30s.")
+        );
+        assert_eq!(drafted.inbox_context_items.len(), 1);
+        assert_eq!(drafted.inbox_context_items[0].ref_id, "ENG-99");
+
+        let reloaded = db.get_chat(&drafted.id).unwrap().unwrap();
+        assert_eq!(reloaded.inbox_draft_prompt, drafted.inbox_draft_prompt);
+        assert_eq!(reloaded.inbox_context_items.len(), 1);
+
+        let cleared = db
+            .update_chat(
+                &drafted.id,
+                UpdateChatReq {
+                    inbox_state: Some(Some("accepted".into())),
+                    inbox_draft_prompt: Some(None),
+                    inbox_context_items: Some(vec![]),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(cleared.inbox_state.as_deref(), Some("accepted"));
+        assert_eq!(cleared.inbox_draft_prompt, None);
+        assert!(cleared.inbox_context_items.is_empty());
     }
 }

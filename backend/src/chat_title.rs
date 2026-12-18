@@ -1079,6 +1079,8 @@ mod tests {
             inbox_state: None,
             inbox_badge: None,
             inbox_summary: None,
+            inbox_draft_prompt: None,
+            inbox_context_items: Vec::new(),
             last_message_preview: String::new(),
             last_message_at: String::new(),
             created_at: String::new(),

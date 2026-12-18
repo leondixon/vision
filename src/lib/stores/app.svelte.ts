@@ -1692,13 +1692,21 @@ class AppStore {
     }
   }
 
-  async selectChat(chatId: string) {
+  async selectChat(chatId: string, opts?: { keepSidebarTab?: boolean }) {
     this.workspaceView = 'chat';
-    this.sidebarTab = 'chats';
+    if (!opts?.keepSidebarTab) {
+      this.sidebarTab = 'chats';
+    }
     this.pendingTeamCardLink = null;
     this.composerPrefill = null;
     this.markChatRead(chatId);
-    if (this.activeChatId === chatId && this.messages.length > 0) return;
+    const targetChat = this.chats.find((c) => c.id === chatId);
+    if (this.activeChatId === chatId && this.messages.length > 0) {
+      if (targetChat?.inbox_state === 'pending') {
+        this.hydrateInboxDraftForChat(targetChat);
+      }
+      return;
+    }
     const seq = ++this.selectChatSeq;
     const switchingChat = this.activeChatId !== chatId;
     if (switchingChat) {
@@ -1711,6 +1719,9 @@ class AppStore {
     const swappedFromSplit =
       switchingChat && this.splitChatId === chatId ? this.swapActiveIntoSplit(chatId) : null;
     this.activeChatId = chatId;
+    if (targetChat?.inbox_state === 'pending') {
+      this.hydrateInboxDraftForChat(targetChat);
+    }
     if (switchingChat) {
       this.applyDrawerState(loadChatDrawerState(chatId));
       this.syncSideChatForActiveChat();
@@ -2039,19 +2050,64 @@ class AppStore {
     );
   }
 
+  private hydrateInboxDraftForChat(chat: Chat) {
+    const draftPrompt = chat.inbox_draft_prompt?.trim();
+    if (draftPrompt && !loadComposerDraft(chat.id).trim()) {
+      saveComposerDraft(chat.id, draftPrompt);
+      this.composerPrefill = { text: draftPrompt, version: ++this.composerPrefillSeq };
+    }
+    for (const item of chat.inbox_context_items ?? []) {
+      this.attachContextItem(item, { silent: true, chatId: chat.id });
+    }
+  }
+
   /** Moves a bot-prepared chat out of Bot Inbox into the regular chat list. */
   async acceptInboxChat(chatId: string, opts: { quiet?: boolean } = {}) {
     const existing = this.chats.find((c) => c.id === chatId);
     if (!existing || existing.inbox_state !== 'pending') return;
-    this.upsertChat({ ...existing, inbox_state: 'accepted' });
+    this.upsertChat({ ...existing, inbox_state: 'accepted', inbox_draft_prompt: null });
     try {
-      const updated = await api.updateChat(chatId, { inbox_state: 'accepted' });
+      const updated = await api.updateChat(chatId, {
+        inbox_state: 'accepted',
+        inbox_draft_prompt: null
+      });
       this.upsertChat(updated);
-      if (!opts.quiet) this.showToast('Picked up from Bot Inbox', { variant: 'success' });
+      if (!opts.quiet) this.showToast('Picked up from Inbox', { variant: 'success' });
     } catch (e: any) {
       const current = this.chats.find((c) => c.id === chatId);
-      if (current) this.upsertChat({ ...current, inbox_state: existing.inbox_state });
+      if (current) {
+        this.upsertChat({
+          ...current,
+          inbox_state: existing.inbox_state,
+          inbox_draft_prompt: existing.inbox_draft_prompt
+        });
+      }
       this.showErrorToast(e?.message || 'Failed to pick up chat');
+    }
+  }
+
+  /** Accepts an Inbox draft, opens it in Chats, and kicks off the draft prompt if present. */
+  async startInboxChat(chatId: string) {
+    const chat = this.chats.find((c) => c.id === chatId);
+    if (!chat) return;
+    const editedDraft = loadComposerDraft(chatId).trim();
+    const promptToSend = editedDraft || chat.inbox_draft_prompt?.trim() || '';
+    const stagedContext = [...(chat.inbox_context_items ?? [])];
+    const pendingContext = [...this.getPendingContextItems(chatId)];
+    const mergedContext = [...pendingContext];
+    for (const item of stagedContext) {
+      if (!mergedContext.some((existing) => existing.id === item.id)) {
+        mergedContext.push(item);
+      }
+    }
+
+    await this.selectChat(chatId);
+    await this.acceptInboxChat(chatId, { quiet: Boolean(promptToSend) });
+
+    if (promptToSend) {
+      saveComposerDraft(chatId, '');
+      this.composerPrefill = { text: '', version: ++this.composerPrefillSeq };
+      await this.sendMessage(promptToSend, [], mergedContext);
     }
   }
 
@@ -2831,6 +2887,12 @@ class AppStore {
     this.workspaceView = 'chat';
     this.sidebarTab = 'chats';
     this.markChatRead(this.activeChatId);
+    this.persistUiState();
+  }
+
+  showInboxTab() {
+    this.workspaceView = 'chat';
+    this.sidebarTab = 'inbox';
     this.persistUiState();
   }
 

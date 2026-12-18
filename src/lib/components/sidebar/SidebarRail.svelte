@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Loader2, PanelLeftOpen, Plus, Search, Settings, Users } from 'lucide-svelte';
+  import { Bot, Inbox, Loader2, PanelLeftOpen, Plus, Search, Settings } from 'lucide-svelte';
   import BrandLogo from '../BrandLogo.svelte';
   import ChatStatusIcon from '../ChatStatusIcon.svelte';
   import { IconButton } from '../ui';
@@ -13,6 +13,8 @@
   interface Props {
     collapsed: boolean;
     pinnedChats: Chat[];
+    inboxCount: number;
+    inboxTabLabel: string;
     teamView: boolean;
     teamUnread: boolean;
     teamTabLabel: string;
@@ -21,11 +23,14 @@
     isMac: boolean;
     getChatStatus: (chatId: string) => ChatSessionStatus;
     onToggleCollapsed: () => void;
+    onOpenInbox: () => void;
   }
 
   let {
     collapsed,
     pinnedChats,
+    inboxCount,
+    inboxTabLabel,
     teamView,
     teamUnread,
     teamTabLabel,
@@ -33,7 +38,8 @@
     agentUpdate,
     isMac,
     getChatStatus,
-    onToggleCollapsed
+    onToggleCollapsed,
+    onOpenInbox
   }: Props = $props();
 
   const mod = $derived(isMac ? '⌘' : 'Ctrl+');
@@ -117,6 +123,20 @@
     <IconButton
       class="rail-btn"
       size="md"
+      active={!teamView && store.sidebarTab === 'inbox'}
+      ariaLabel={inboxTabLabel}
+      title=""
+      data-tip={inboxTabLabel}
+      onclick={onOpenInbox}
+    >
+      <Inbox size={16} aria-hidden="true" />
+      {#if inboxCount > 0}
+        <span class="rail-badge" aria-hidden="true">{inboxCount}</span>
+      {/if}
+    </IconButton>
+    <IconButton
+      class="rail-btn"
+      size="md"
       active={teamView}
       ariaLabel={teamTabLabel}
       title=""
@@ -124,7 +144,7 @@
       data-tip={teamView ? 'Back to chat' : 'Bots'}
       onclick={() => (teamView ? store.showChatWorkspace() : store.showTeamWorkspace())}
     >
-      <Users size={16} aria-hidden="true" />
+      <Bot size={16} aria-hidden="true" />
       {#if teamStore.pendingCount > 0}
         <span class="rail-badge" aria-hidden="true">{teamStore.pendingCount}</span>
       {:else if teamUnread}

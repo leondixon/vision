@@ -1,5 +1,5 @@
 use crate::db::Database;
-use crate::external_integrations::{ExternalIntegrations, LinearIssue};
+use crate::external_integrations::{ExternalIntegrations, LinearIssue, LinearViewer};
 use crate::models::{AttachedContextItem, Chat};
 use crate::routes::AppState;
 use crate::swarm::backends::RunningProcesses;
@@ -33,7 +33,17 @@ pub const PERSONAL_BOT_CLI_GUIDANCE: &str = r#"### Bot Inbox, Grok Bots & UI Con
   clankers grok-bot list
   clankers grok-bot ask <bot> "<prompt>"
   ```
-- Stage proactive work directly in the user's **Bot Inbox** (isolated worktree + initial prep turn):
+- Stage a **lightweight draft work item** in the user's **Inbox** (preferred when reacting to `linear.issue` or `grok_bot.reply` updates — pre-fills the prompt & Linear context without running a coding agent until the user clicks **Start working**):
+  First check `clankers chats list --inbox --json` and `clankers work list --json` so you don't duplicate an already-staged or in-flight ticket. Then stage the draft:
+  ```sh
+  clankers chats create --inbox --inbox-badge "Suggested" \
+    --title "ENG-123: Short ticket title" \
+    --inbox-summary "Assigned to you · 1-sentence why/context" \
+    --draft-prompt "Concrete starting prompt for this work item..." \
+    --context-json '[{"id":"linear-ENG-123","kind":"linear","ref_id":"ENG-123","title":"...","url":"https://linear.app/...","snippet":"..."}]' \
+    --project <id> --worktree
+  ```
+- Or stage proactive work with an immediate prep turn (isolated worktree + initial prep turn):
   ```sh
   clankers chats create --inbox --inbox-badge "Prepping" --inbox-summary "..." \
     --project <id> --worktree --prompt "..." --wait
@@ -1069,6 +1079,172 @@ impl TeamRunner {
             );
         }
     }
+
+    /// Polls Linear for open issues assigned to the current viewer that were newly assigned or updated,
+    /// persisting snapshots in SQLite and waking enabled personas subscribed to `linear.issue`.
+    /// When `force_surface_assigned` is true (e.g. manual "Scan Linear now" from Inbox), surfaces up to
+    /// 5 open issues assigned to the viewer even if they were already baselined.
+    pub async fn poll_linear_issue_changes(
+        &self,
+        state: &AppState,
+        force_surface_assigned: bool,
+    ) -> Result<usize, String> {
+        let personas = team_db::list_personas(&state.db)?;
+        let has_subscriber = personas.iter().any(|p| {
+            p.enabled
+                && p.event_subscriptions
+                    .iter()
+                    .any(|s| s.eq_ignore_ascii_case("linear.issue"))
+        });
+        if !has_subscriber {
+            return Ok(0);
+        }
+
+        let settings = state.db.get_settings().unwrap_or_default();
+        if ExternalIntegrations::linear_api_key(&settings).is_none() {
+            return Ok(0);
+        }
+
+        let (viewer, issues) = state
+            .external
+            .list_linear_issues_with_viewer(None, None, &settings)
+            .await?;
+
+        let seen = team_db::list_linear_issue_snapshots(&state.db)?;
+        let is_first_sync = seen.is_empty();
+
+        let mut snapshots = Vec::with_capacity(issues.len());
+        let mut events_to_dispatch: Vec<(String, String, Value, String)> = Vec::new();
+        let scan_nonce = if force_surface_assigned {
+            Some(Utc::now().timestamp())
+        } else {
+            None
+        };
+
+        for issue in &issues {
+            snapshots.push(team_db::LinearIssueSnapshot {
+                issue_id: issue.id.clone(),
+                identifier: issue.identifier.clone(),
+                updated_at: issue.updated_at.clone(),
+                status: issue.status.clone(),
+                assignee_id: issue.assignee_id.clone(),
+            });
+
+            if !is_linear_issue_open(issue) {
+                continue;
+            }
+            let assigned_to_me = is_linear_issue_assigned_to_viewer(issue, viewer.as_ref());
+            if !assigned_to_me {
+                continue;
+            }
+
+            let change_type = if force_surface_assigned {
+                Some("assigned_to_me")
+            } else if is_first_sync {
+                // Baseline on first background sync so startup does not flood old tickets.
+                None
+            } else {
+                match seen.get(&issue.id) {
+                    None => Some("assigned_to_me"),
+                    Some(prev) if prev.assignee_id != issue.assignee_id => Some("assigned_to_me"),
+                    Some(prev)
+                        if prev.updated_at != issue.updated_at || prev.status != issue.status =>
+                    {
+                        Some("updated")
+                    }
+                    Some(_) => None,
+                }
+            };
+
+            let Some(change) = change_type else {
+                continue;
+            };
+
+            let desc_excerpt: String = issue.description.chars().take(1200).collect();
+            let latest_comment = issue.comments.last().map(|c| {
+                json!({
+                    "author": c.author,
+                    "body": c.body.chars().take(500).collect::<String>(),
+                    "created_at": c.created_at,
+                })
+            });
+            let payload = json!({
+                "id": issue.id,
+                "identifier": issue.identifier,
+                "title": issue.title,
+                "status": issue.status,
+                "priority": issue.priority,
+                "assignee": issue.assignee,
+                "assigned_to_me": assigned_to_me,
+                "change_type": change,
+                "url": issue.url,
+                "updated_at": issue.updated_at,
+                "labels": issue.labels,
+                "description": desc_excerpt,
+                "latest_comment": latest_comment,
+            });
+            let summary = format!(
+                "Linear {} ({}) — {} [{}]",
+                issue.identifier, change, issue.title, issue.status
+            );
+            let dedupe_prefix = match scan_nonce {
+                Some(ts) => format!("linear-scan:{}:{ts}", issue.id),
+                None => format!("linear-issue:{}:{}", issue.id, issue.updated_at),
+            };
+            events_to_dispatch.push((summary, "linear".to_string(), payload, dedupe_prefix));
+
+            if force_surface_assigned && events_to_dispatch.len() >= 5 {
+                break;
+            }
+        }
+
+        team_db::upsert_linear_issue_snapshots(&state.db, &snapshots)?;
+
+        let dispatched = events_to_dispatch.len();
+        for (summary, source, payload, dedupe_prefix) in events_to_dispatch {
+            self.dispatch_subscribed_event(
+                state,
+                "linear.issue",
+                summary,
+                source,
+                Some(payload),
+                Some(&dedupe_prefix),
+                None,
+            );
+        }
+
+        Ok(dispatched)
+    }
+}
+
+fn is_linear_issue_open(issue: &LinearIssue) -> bool {
+    let lower = issue.status.to_ascii_lowercase();
+    !(lower.contains("done")
+        || lower.contains("completed")
+        || lower.contains("canceled")
+        || lower.contains("cancelled")
+        || lower.contains("duplicate"))
+}
+
+fn is_linear_issue_assigned_to_viewer(
+    issue: &LinearIssue,
+    viewer: Option<&LinearViewer>,
+) -> bool {
+    let Some(v) = viewer else {
+        return !issue.assignee.trim().is_empty()
+            && !issue.assignee.eq_ignore_ascii_case("unassigned");
+    };
+    if let Some(ref aid) = issue.assignee_id {
+        if !v.id.is_empty() && aid == &v.id {
+            return true;
+        }
+    }
+    if let (Some(ref a_email), Some(ref v_email)) = (&issue.assignee_email, &v.email) {
+        if !v_email.is_empty() && a_email.eq_ignore_ascii_case(v_email) {
+            return true;
+        }
+    }
+    !v.name.is_empty() && issue.assignee.trim().eq_ignore_ascii_case(v.name.trim())
 }
 
 pub fn is_persona_due(persona: &TeamPersonaRecord, now: DateTime<Utc>) -> bool {
@@ -1114,8 +1290,10 @@ pub fn spawn_scheduler(state: AppState) -> tokio::task::JoinHandle<()> {
         let mut ticker = tokio::time::interval(Duration::from_secs(30));
         // Consume the immediate first tick so startup does not stampede checks at t=0.
         ticker.tick().await;
+        let mut tick_count: u64 = 0;
         loop {
             ticker.tick().await;
+            tick_count = tick_count.wrapping_add(1);
             state.team.set_last_tick_now().await;
             let now = Utc::now();
             if let Ok(personas) = team_db::list_personas(&state.db) {
@@ -1126,6 +1304,12 @@ pub fn spawn_scheduler(state: AppState) -> tokio::task::JoinHandle<()> {
                             .trigger_persona_check(state.clone(), persona.id, false)
                             .await;
                     }
+                }
+            }
+            // Poll Linear for issue changes on tick 1 (baseline) and every 2 minutes thereafter.
+            if tick_count == 1 || tick_count % 4 == 0 {
+                if let Err(e) = state.team.poll_linear_issue_changes(&state, false).await {
+                    eprintln!("Warning: Linear issue poll failed: {e}");
                 }
             }
         }
@@ -2534,5 +2718,92 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[tokio::test]
+    async fn test_poll_linear_issue_changes_baselines_then_dispatches_updates_and_manual_scan() {
+        let db = Database::open_in_memory().unwrap();
+        let mut settings = db.get_settings().unwrap();
+        settings.linear_api_key = "lin_test_key".into();
+        db.save_settings(&settings).unwrap();
+
+        let agents = AgentRegistry::open_in_temp().unwrap();
+        let (ext, stub_handle) =
+            crate::external_integrations::test_stub::spawn_external_api_stub().await;
+        let mut state = AppState::new(db, agents, 0);
+        state.external = ext;
+
+        // Create a Scout persona subscribed to `linear.issue`
+        let scout = team_db::create_persona(
+            &state.db,
+            crate::team::models::CreatePersonaReq {
+                name: "Scout".into(),
+                role: "Work Scout".into(),
+                initials: Some("SC".into()),
+                accent: Some("#5e6ad2".into()),
+                avatar: None,
+                system_prompt: "Watch Linear and stage Inbox drafts.".into(),
+                enabled: Some(true),
+                schedule_minutes: Some(0),
+                cron_expr: None,
+                sources: Some(vec!["linear".into()]),
+                event_subscriptions: Some(vec!["linear.issue".into()]),
+                runtime: Some("llm".into()),
+                agent_id: None,
+                model: None,
+                routing_mode: None,
+            },
+        )
+        .unwrap();
+
+        // Hold Scout's running slot so triggers stay queued and inspectable deterministically
+        let _stop_rx = state
+            .team
+            .test_hold_running_slot(&scout.id)
+            .expect("acquire slot");
+
+        // 1. First background poll baselines issues without dispatching spam
+        let first = state
+            .team
+            .poll_linear_issue_changes(&state, false)
+            .await
+            .unwrap();
+        assert_eq!(first, 0, "first poll should baseline without spamming");
+        let snaps = team_db::list_linear_issue_snapshots(&state.db).unwrap();
+        assert!(!snaps.is_empty(), "snapshots should be persisted after first poll");
+
+        // 2. Second background poll with unchanged issues dispatches 0
+        let second = state
+            .team
+            .poll_linear_issue_changes(&state, false)
+            .await
+            .unwrap();
+        assert_eq!(second, 0, "unchanged issues should not dispatch");
+
+        // 3. Simulate an issue's updated_at advancing by rewinding one persisted snapshot
+        let mut stale = snaps.values().next().unwrap().clone();
+        stale.updated_at = "2020-01-01T00:00:00Z".into();
+        team_db::upsert_linear_issue_snapshots(&state.db, &[stale]).unwrap();
+
+        let third = state
+            .team
+            .poll_linear_issue_changes(&state, false)
+            .await
+            .unwrap();
+        assert_eq!(third, 1, "changed open assigned issue should dispatch once");
+        let triggers = team_db::list_triggers(&state.db, &scout.id, 20).unwrap();
+        assert_eq!(triggers.len(), 1);
+        assert_eq!(triggers[0].source, "linear");
+        assert!(triggers[0].event.contains("updated"));
+
+        // 4. Manual scan (`force_surface_assigned = true`) surfaces assigned open issues even if seen
+        let manual = state
+            .team
+            .poll_linear_issue_changes(&state, true)
+            .await
+            .unwrap();
+        assert!(manual >= 1, "manual scan should surface open assigned issues");
+
+        stub_handle.abort();
     }
 }

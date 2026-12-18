@@ -17,6 +17,8 @@
     preserveFocus?: boolean;
     /** Override `aria-controls` when every tab controls the same shared panel element. */
     controlsId?: string;
+    /** Render only the tab icon (plus optional badge/dot) and keep the label screen-reader-only. */
+    iconOnly?: boolean;
     variant?: 'segmented' | 'pill' | 'underline';
     el?: HTMLDivElement | null;
   }
@@ -33,6 +35,7 @@
     scrollable = false,
     preserveFocus = false,
     controlsId,
+    iconOnly = false,
     variant = 'segmented',
     el = $bindable(null)
   }: Props = $props();
@@ -93,7 +96,7 @@
       aria-selected={selected}
       aria-controls={controlsId ?? (selected ? tabPanelId(idPrefix, tab.id) : undefined)}
       tabindex={index === tabStopIndex ? 0 : -1}
-      title={tab.title}
+      title={tab.title ?? (iconOnly ? tab.label : undefined)}
       onmousedown={preserveFocus ? (e) => e.preventDefault() : undefined}
       onclick={() => {
         if (!selected) onSelect(tab.id);
@@ -103,7 +106,7 @@
       {#if tab.icon}
         <span class="ui-tab-icon" aria-hidden="true">{@render tab.icon()}</span>
       {/if}
-      <span class="ui-tab-label">{tab.label}</span>
+      <span class={iconOnly ? 'sr-only' : 'ui-tab-label'}>{tab.label}</span>
       {#if tab.badge !== undefined && tab.badge !== ''}
         {@const tone = tab.badgeTone ?? 'neutral'}
         <Badge size="xs" pill tone={BADGE_TONE[tone]} dot={tone === 'live'} pulse={tone === 'live'}>

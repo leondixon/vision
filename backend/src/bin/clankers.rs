@@ -141,8 +141,8 @@ USAGE:
 SUBCOMMANDS:
   list           List chats [--project <id>] [--inbox] [--archived] [--limit 30] [--json]
   get            Get chat details <chat-id> [--json]
-  create         Create a chat [--title t] [--project <id>] [--branch b] [--worktree] [--agent <id>] [--model m] [--inbox] [--inbox-badge <text>] [--inbox-summary <text>] [--prompt <t>|--prompt-file <p|->] [--context-json <json>] [--wait [--timeout 600]] [--json]
-  update         Update a chat <chat-id> [--title <t>] [--pin|--unpin] [--archive|--unarchive] [--model <m>] [--agent <id>] [--branch <b>] [--inbox-state <pending|accepted|dismissed|none>] [--inbox-badge <text>] [--inbox-summary <text>] [--json]
+  create         Create a chat [--title t] [--project <id>] [--branch b] [--worktree] [--agent <id>] [--model m] [--inbox] [--inbox-badge <text>] [--inbox-summary <text>] [--draft-prompt <t>|--draft-prompt-file <p|->] [--prompt <t>|--prompt-file <p|->] [--context-json <json>] [--wait [--timeout 600]] [--json]
+  update         Update a chat <chat-id> [--title <t>] [--pin|--unpin] [--archive|--unarchive] [--model <m>] [--agent <id>] [--branch <b>] [--inbox-state <pending|accepted|dismissed|none>] [--inbox-badge <text>] [--inbox-summary <text>] [--draft-prompt <text>] [--json]
   delete         Delete a chat <chat-id> [--json]
   send           Send a message to a chat <chat-id> (--text <t>|--file <p|->) [--model m] [--agent id] [--context-json <json>] [--wait [--timeout 600]] [--json]
   messages       List messages in a chat <chat-id> [--limit 20] [--json]
@@ -802,6 +802,8 @@ enum Command {
         inbox: bool,
         inbox_badge: Option<String>,
         inbox_summary: Option<String>,
+        draft_prompt: Option<String>,
+        draft_prompt_file: Option<String>,
         prompt: Option<String>,
         prompt_file: Option<String>,
         context_json: Option<String>,
@@ -820,6 +822,7 @@ enum Command {
         inbox_state: Option<Option<String>>,
         inbox_badge: Option<String>,
         inbox_summary: Option<String>,
+        draft_prompt: Option<String>,
         json: bool,
     },
     ChatsDelete {
@@ -3470,6 +3473,7 @@ fn parse_chats(args: &[String]) -> Result<Action, String> {
             let mut inbox_state: Option<Option<String>> = None;
             let mut inbox_badge: Option<String> = None;
             let mut inbox_summary: Option<String> = None;
+            let mut draft_prompt: Option<String> = None;
             let mut json = false;
             let mut after_dd = false;
             let mut i = 0;
@@ -3544,6 +3548,10 @@ fn parse_chats(args: &[String]) -> Result<Action, String> {
                             inbox_summary =
                                 Some(next_flag_value(rest, &mut i, "--inbox-summary", inline)?);
                         }
+                        "--draft-prompt" => {
+                            draft_prompt =
+                                Some(next_flag_value(rest, &mut i, "--draft-prompt", inline)?);
+                        }
                         "--json" if inline.is_none() => json = true,
                         other => {
                             return Err(format!(
@@ -3574,7 +3582,8 @@ fn parse_chats(args: &[String]) -> Result<Action, String> {
                 || branch.is_some()
                 || inbox_state.is_some()
                 || inbox_badge.is_some()
-                || inbox_summary.is_some();
+                || inbox_summary.is_some()
+                || draft_prompt.is_some();
             if !has_any {
                 return Err(
                     "At least one field to update is required for `clankers chats update`.".into(),
@@ -3591,6 +3600,7 @@ fn parse_chats(args: &[String]) -> Result<Action, String> {
                 inbox_state,
                 inbox_badge,
                 inbox_summary,
+                draft_prompt,
                 json,
             }))
         }
@@ -3903,6 +3913,8 @@ fn parse_chats(args: &[String]) -> Result<Action, String> {
             let mut inbox = false;
             let mut inbox_badge: Option<String> = None;
             let mut inbox_summary: Option<String> = None;
+            let mut draft_prompt: Option<String> = None;
+            let mut draft_prompt_file: Option<String> = None;
             let mut prompt: Option<String> = None;
             let mut prompt_file: Option<String> = None;
             let mut context_json: Option<String> = None;
@@ -3930,6 +3942,14 @@ fn parse_chats(args: &[String]) -> Result<Action, String> {
                         inbox_summary =
                             Some(next_flag_value(rest, &mut i, "--inbox-summary", inline)?);
                     }
+                    "--draft-prompt" => {
+                        draft_prompt =
+                            Some(next_flag_value(rest, &mut i, "--draft-prompt", inline)?);
+                    }
+                    "--draft-prompt-file" => {
+                        draft_prompt_file =
+                            Some(next_flag_value(rest, &mut i, "--draft-prompt-file", inline)?);
+                    }
                     "--prompt" => prompt = Some(next_flag_value(rest, &mut i, "--prompt", inline)?),
                     "--prompt-file" => {
                         prompt_file = Some(next_flag_value(rest, &mut i, "--prompt-file", inline)?);
@@ -3955,6 +3975,9 @@ fn parse_chats(args: &[String]) -> Result<Action, String> {
             if prompt.is_some() && prompt_file.is_some() {
                 return Err("Cannot specify both --prompt and --prompt-file.".into());
             }
+            if draft_prompt.is_some() && draft_prompt_file.is_some() {
+                return Err("Cannot specify both --draft-prompt and --draft-prompt-file.".into());
+            }
             if wait && prompt.is_none() && prompt_file.is_none() {
                 return Err("--wait requires --prompt or --prompt-file.".into());
             }
@@ -3968,6 +3991,8 @@ fn parse_chats(args: &[String]) -> Result<Action, String> {
                 inbox,
                 inbox_badge,
                 inbox_summary,
+                draft_prompt,
+                draft_prompt_file,
                 prompt,
                 prompt_file,
                 context_json,
@@ -7176,6 +7201,8 @@ async fn execute(cmd: Command) -> Result<String, CliError> {
             inbox,
             inbox_badge,
             inbox_summary,
+            draft_prompt,
+            draft_prompt_file,
             prompt,
             prompt_file,
             context_json,
@@ -7187,6 +7214,13 @@ async fn execute(cmd: Command) -> Result<String, CliError> {
                 Some(p.clone())
             } else if let Some(pf) = prompt_file {
                 Some(read_text_source(pf, "prompt file")?)
+            } else {
+                None
+            };
+            let draft_prompt_text = if let Some(dp) = draft_prompt {
+                Some(dp.clone())
+            } else if let Some(dpf) = draft_prompt_file {
+                Some(read_text_source(dpf, "draft prompt file")?)
             } else {
                 None
             };
@@ -7215,7 +7249,7 @@ async fn execute(cmd: Command) -> Result<String, CliError> {
             if let Some(m) = model {
                 create_body.insert("model".into(), Value::String(m.clone()));
             }
-            if *inbox {
+            if *inbox || draft_prompt_text.is_some() {
                 create_body.insert("inbox_state".into(), Value::String("pending".to_string()));
             }
             if let Some(badge) = inbox_badge {
@@ -7223,6 +7257,14 @@ async fn execute(cmd: Command) -> Result<String, CliError> {
             }
             if let Some(summary) = inbox_summary {
                 create_body.insert("inbox_summary".into(), Value::String(summary.clone()));
+            }
+            if let Some(dp) = draft_prompt_text {
+                create_body.insert("inbox_draft_prompt".into(), Value::String(dp));
+            }
+            if prompt_text.is_none() {
+                if let Some(items) = ctx_items.clone() {
+                    create_body.insert("inbox_context_items".into(), Value::Array(items));
+                }
             }
 
             let created = send_json_request(
@@ -8363,6 +8405,7 @@ async fn execute(cmd: Command) -> Result<String, CliError> {
             inbox_state,
             inbox_badge,
             inbox_summary,
+            draft_prompt,
             json,
         } => {
             let enc = encode_path_segment(chat_id);
@@ -8400,6 +8443,9 @@ async fn execute(cmd: Command) -> Result<String, CliError> {
             }
             if let Some(summary) = inbox_summary {
                 body.insert("inbox_summary".into(), Value::String(summary.clone()));
+            }
+            if let Some(dp) = draft_prompt {
+                body.insert("inbox_draft_prompt".into(), Value::String(dp.clone()));
             }
             (
                 *json,
@@ -9434,6 +9480,8 @@ mod tests {
                 inbox: false,
                 inbox_badge: None,
                 inbox_summary: None,
+                draft_prompt: None,
+                draft_prompt_file: None,
                 prompt: Some("Do work".into()),
                 prompt_file: None,
                 context_json: None,
@@ -9907,6 +9955,8 @@ mod tests {
                 inbox: true,
                 inbox_badge: Some("Prepping".into()),
                 inbox_summary: Some("Drafting API spec".into()),
+                draft_prompt: None,
+                draft_prompt_file: None,
                 prompt: None,
                 prompt_file: None,
                 context_json: None,
@@ -9954,6 +10004,7 @@ mod tests {
                 inbox_state: Some(Some("accepted".into())),
                 inbox_badge: Some("Spec ready".into()),
                 inbox_summary: Some("Ready for review".into()),
+                draft_prompt: None,
                 json: true,
             })
         );
@@ -9971,6 +10022,7 @@ mod tests {
                 inbox_state: Some(None),
                 inbox_badge: None,
                 inbox_summary: None,
+                draft_prompt: None,
                 json: false,
             })
         );

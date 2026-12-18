@@ -530,6 +530,16 @@ export async function apiResetTeam(target: TeamApiTarget): Promise<TeamState> {
   return mapState(await teamReq<any>(target, '/api/team/reset', { method: 'POST' }));
 }
 
+export async function apiScanLinearForTeam(
+  target: TeamApiTarget
+): Promise<{ ok: boolean; dispatched: number }> {
+  const res = await teamReq<any>(target, '/api/team/linear/scan', { method: 'POST' });
+  return {
+    ok: Boolean(res?.ok),
+    dispatched: typeof res?.dispatched === 'number' ? res.dispatched : 0
+  };
+}
+
 export async function apiTestConnection(
   config: TeamBrainConfig
 ): Promise<TeamConnectionTestResult> {

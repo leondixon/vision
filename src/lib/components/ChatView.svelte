@@ -20,6 +20,7 @@
     Check,
     Inbox,
     Layers,
+    Play,
     X
   } from 'lucide-svelte';
   import { tick, untrack } from 'svelte';
@@ -928,10 +929,17 @@
                 {/if}
               </div>
               <div class="inbox-banner-actions">
-                <Button size="sm" variant="primary" onclick={() => void store.acceptInboxChat(inboxChatId)}>
-                  <Check size={13} aria-hidden="true" />
-                  <span>Pick up</span>
-                </Button>
+                {#if chat.inbox_draft_prompt?.trim() && messages.length === 0}
+                  <Button size="sm" variant="primary" onclick={() => void store.startInboxChat(inboxChatId)}>
+                    <Play size={13} aria-hidden="true" />
+                    <span>Start working</span>
+                  </Button>
+                {:else}
+                  <Button size="sm" variant="primary" onclick={() => void store.acceptInboxChat(inboxChatId)}>
+                    <Check size={13} aria-hidden="true" />
+                    <span>Pick up</span>
+                  </Button>
+                {/if}
                 <Button size="sm" variant="ghost" onclick={() => void store.dismissInboxChat(inboxChatId)}>
                   Dismiss
                 </Button>

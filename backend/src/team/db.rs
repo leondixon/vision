@@ -123,6 +123,15 @@ pub fn init_team_tables(conn: &Connection) -> Result<(), String> {
             finished_at TEXT
         );
 
+        CREATE TABLE IF NOT EXISTS team_linear_issue_state (
+            issue_id TEXT PRIMARY KEY,
+            identifier TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT '',
+            assignee_id TEXT,
+            seen_at TEXT NOT NULL
+        );
+
         CREATE INDEX IF NOT EXISTS idx_team_messages_created
             ON team_messages(created_at);
         CREATE INDEX IF NOT EXISTS idx_team_cards_ref_code
@@ -1555,6 +1564,81 @@ pub fn insert_trigger_if_not_deduped(
         .map_err(|e| format!("prune team triggers: {e}"))?;
 
         Ok(None)
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinearIssueSnapshot {
+    pub issue_id: String,
+    pub identifier: String,
+    pub updated_at: String,
+    pub status: String,
+    pub assignee_id: Option<String>,
+}
+
+pub fn list_linear_issue_snapshots(
+    db: &Database,
+) -> Result<std::collections::HashMap<String, LinearIssueSnapshot>, String> {
+    db.with_conn(|conn| {
+        let mut stmt = conn
+            .prepare(
+                "SELECT issue_id, identifier, updated_at, status, assignee_id
+                 FROM team_linear_issue_state",
+            )
+            .map_err(|e| format!("prepare list linear snapshots: {e}"))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(LinearIssueSnapshot {
+                    issue_id: r.get(0)?,
+                    identifier: r.get(1)?,
+                    updated_at: r.get(2)?,
+                    status: r.get(3)?,
+                    assignee_id: r.get(4)?,
+                })
+            })
+            .map_err(|e| format!("query linear snapshots: {e}"))?;
+        let mut map = std::collections::HashMap::new();
+        for row in rows {
+            let snap = row.map_err(|e| format!("read linear snapshot: {e}"))?;
+            map.insert(snap.issue_id.clone(), snap);
+        }
+        Ok(map)
+    })
+}
+
+pub fn upsert_linear_issue_snapshots(
+    db: &Database,
+    snapshots: &[LinearIssueSnapshot],
+) -> Result<(), String> {
+    if snapshots.is_empty() {
+        return Ok(());
+    }
+    let now = Utc::now().to_rfc3339();
+    db.with_conn(|conn| {
+        let mut stmt = conn
+            .prepare(
+                "INSERT INTO team_linear_issue_state (issue_id, identifier, updated_at, status, assignee_id, seen_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(issue_id) DO UPDATE SET
+                    identifier = excluded.identifier,
+                    updated_at = excluded.updated_at,
+                    status = excluded.status,
+                    assignee_id = excluded.assignee_id,
+                    seen_at = excluded.seen_at",
+            )
+            .map_err(|e| format!("prepare upsert linear snapshot: {e}"))?;
+        for snap in snapshots {
+            stmt.execute(params![
+                snap.issue_id,
+                snap.identifier,
+                snap.updated_at,
+                snap.status,
+                snap.assignee_id,
+                now,
+            ])
+            .map_err(|e| format!("upsert linear snapshot: {e}"))?;
+        }
+        Ok(())
     })
 }
 

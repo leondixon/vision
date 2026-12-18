@@ -1,11 +1,12 @@
 <script lang="ts">
   import { tick } from 'svelte';
-  import { ArrowUpCircle, ChevronDown, Inbox, Loader2, PanelLeftClose, Plus, Search, Settings } from 'lucide-svelte';
+  import { ArrowUpCircle, Bot, ChevronDown, Inbox, Loader2, MessageSquare, PanelLeftClose, Plus, Search, Settings } from 'lucide-svelte';
   import BrandLogo from './BrandLogo.svelte';
   import SidebarChatContextMenu, {
     type ChatContextAction
   } from './sidebar/SidebarChatContextMenu.svelte';
   import SidebarChatRow from './sidebar/SidebarChatRow.svelte';
+  import SidebarInboxTab from './sidebar/SidebarInboxTab.svelte';
   import SidebarRail from './sidebar/SidebarRail.svelte';
   import SidebarRunningSection from './sidebar/SidebarRunningSection.svelte';
   import SidebarTeamTab from './sidebar/SidebarTeamTab.svelte';
@@ -147,12 +148,27 @@
     return parts.join(', ');
   });
 
+  const inboxTabLabel = $derived(
+    store.inboxChats.length > 0
+      ? `Inbox (${store.inboxChats.length} ${store.inboxChats.length === 1 ? 'draft' : 'drafts'} waiting)`
+      : 'Inbox'
+  );
+
   const sidebarTabs = $derived<TabItem<SidebarTab>[]>([
-    { id: 'chats', label: 'Chats' },
+    { id: 'chats', label: 'Chats', title: 'Chats', icon: chatsTabIcon },
+    {
+      id: 'inbox',
+      label: 'Inbox',
+      title: inboxTabLabel,
+      icon: inboxTabIcon,
+      badge: store.inboxChats.length > 0 ? store.inboxChats.length : undefined,
+      badgeTone: 'accent'
+    },
     {
       id: 'team',
       label: 'Bots',
       title: teamTabLabel,
+      icon: teamTabIcon,
       badge: teamStore.pendingCount > 0 ? teamStore.pendingCount : undefined,
       badgeTone: 'accent',
       dot: teamUnread
@@ -162,6 +178,10 @@
   function selectSidebarTab(tab: SidebarTab) {
     if (tab === 'team') {
       store.showTeamWorkspace();
+      return;
+    }
+    if (tab === 'inbox') {
+      store.showInboxTab();
       return;
     }
     store.sidebarTab = 'chats';
@@ -370,11 +390,7 @@
     if (showArchived) {
       return [{ key: 'archived', label: `Archived (${archivedChats.length})`, chats: archivedChats }];
     }
-    const inboxGroup: ChatGroup[] =
-      inboxChats.length > 0
-        ? [{ key: 'inbox', label: 'Bot Inbox', chats: inboxChats, count: inboxChats.length }]
-        : [];
-    return [...inboxGroup, ...regularGroups()];
+    return regularGroups();
   });
 
   function regularGroups(): ChatGroup[] {
@@ -663,9 +679,23 @@
   }
 </script>
 
+{#snippet chatsTabIcon()}
+  <MessageSquare size={15} aria-hidden="true" />
+{/snippet}
+
+{#snippet inboxTabIcon()}
+  <Inbox size={15} aria-hidden="true" />
+{/snippet}
+
+{#snippet teamTabIcon()}
+  <Bot size={15} aria-hidden="true" />
+{/snippet}
+
 <SidebarRail
   {collapsed}
   {pinnedChats}
+  inboxCount={inboxChats.length}
+  {inboxTabLabel}
   {teamView}
   {teamUnread}
   {teamTabLabel}
@@ -674,6 +704,10 @@
   isMac={IS_MAC}
   {getChatStatus}
   onToggleCollapsed={() => void toggleCollapsedFromButton()}
+  onOpenInbox={() => {
+    store.showInboxTab();
+    if (collapsed) void toggleCollapsedFromButton();
+  }}
 />
 
 <aside class="sidebar full" class:layer-hidden={collapsed} inert={collapsed} aria-label="Sidebar">
@@ -686,6 +720,7 @@
         ariaLabel="Sidebar sections"
         idPrefix={TABS_ID_PREFIX}
         variant="segmented"
+        iconOnly
         fill
       />
     </div>
@@ -906,6 +941,11 @@
         : ''}
     </div>
   </div>
+  {:else if store.sidebarTab === 'inbox'}
+    <SidebarInboxTab
+      id={tabPanelId(TABS_ID_PREFIX, 'inbox')}
+      labelledBy={tabId(TABS_ID_PREFIX, 'inbox')}
+    />
   {:else}
     <SidebarTeamTab
       id={tabPanelId(TABS_ID_PREFIX, 'team')}

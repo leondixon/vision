@@ -766,6 +766,8 @@ async fn create_chat(
     }
     req.inbox_badge = normalize_inbox_badge(req.inbox_badge.as_deref());
     req.inbox_summary = normalize_inbox_summary(req.inbox_summary.as_deref());
+    req.inbox_draft_prompt = normalize_inbox_draft_prompt(req.inbox_draft_prompt.as_deref());
+    req.inbox_context_items = normalize_inbox_context_items(req.inbox_context_items);
     if is_agent {
         // Prevent agent sessions from pointing chats at arbitrary directories or
         // forging parent/handoff metadata, and never allow switching a repo's
