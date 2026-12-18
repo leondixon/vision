@@ -239,13 +239,26 @@
       : null
   );
 
-  const dismissedSuggestionCount = $derived(
-    lastQuestionOptions &&
-      dismissedOptionMsgIds[lastQuestionOptions.messageId] &&
-      !submittedOptionMsgIds[lastQuestionOptions.messageId]
-      ? lastQuestionOptions.questions.reduce((n, q) => n + q.options.length, 0)
-      : 0
-  );
+  const dismissedSuggestionInfo = $derived.by(() => {
+    if (
+      !lastQuestionOptions ||
+      !dismissedOptionMsgIds[lastQuestionOptions.messageId] ||
+      submittedOptionMsgIds[lastQuestionOptions.messageId]
+    ) {
+      return null;
+    }
+    const presetCount = lastQuestionOptions.questions.reduce((n, q) => n + q.options.length, 0);
+    if (presetCount > 0) {
+      return {
+        label: `${presetCount} suggested ${presetCount === 1 ? 'answer' : 'answers'}`
+      };
+    }
+    const questionCount = lastQuestionOptions.questions.length;
+    if (questionCount === 0) return null;
+    return {
+      label: `${questionCount} open ${questionCount === 1 ? 'question' : 'questions'}`
+    };
+  });
 
   function getMessageContentOverride(msgId: string): string | null {
     const extracted = questionOptionsById.get(msgId);
@@ -1143,16 +1156,16 @@
                 </div>
               </div>
             {/if}
-            {#if !activeQuestionOptions && dismissedSuggestionCount > 0 && lastQuestionOptions}
+            {#if !activeQuestionOptions && dismissedSuggestionInfo && lastQuestionOptions}
               {@const restoreId = lastQuestionOptions.messageId}
               <button
                 type="button"
                 class="suggestions-restore-chip"
                 onclick={() => restoreQuestionOptions(restoreId)}
-                aria-label={`Show ${dismissedSuggestionCount} suggested answers again`}
+                aria-label={`Show ${dismissedSuggestionInfo.label} again`}
               >
                 <Sparkles size={12} aria-hidden="true" />
-                <span>{dismissedSuggestionCount} suggested {dismissedSuggestionCount === 1 ? 'answer' : 'answers'}</span>
+                <span>{dismissedSuggestionInfo.label}</span>
               </button>
             {/if}
             {#if activeQuestionOptions}

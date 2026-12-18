@@ -6,6 +6,7 @@ export interface ExtractedOption {
 export interface ExtractedQuestion {
   id: string;
   question: string;
+  description?: string;
   options: ExtractedOption[];
 }
 
@@ -49,6 +50,8 @@ const BRACKETED_ITEM_RE = /^([ \t]*)(\*\*)?\[(\d+|[A-Ha-h])\](?:[.):])?(\*\*)?\s
 const BULLET_ITEM_RE = /^([ \t]*)[-*+]\s+(.+)$/;
 const HEADING_RE = /^#{1,6}\s+(.+?)\s*#*$/;
 const FENCE_RE = /^[ \t]*```/;
+const OPEN_QUESTIONS_HEADING_RE =
+  /^(?:open\s+questions|questions(?:\s+(?:to\s+(?:settle|answer|resolve|clarify|decide)|for\s+you))?|unresolved\s+questions|clarifying\s+questions)\s*:?$/i;
 
 function getIndentWidth(ws: string): number {
   let w = 0;
@@ -91,6 +94,42 @@ function normalizeQuestionTitle(rawLine: string): string {
   const headingMatch = trimmed.match(HEADING_RE);
   const plain = cleanInlineMarkdown(headingMatch ? headingMatch[1] : trimmed);
   return stripQuestionPrefix(plain).replace(/:$/, '').trim();
+}
+
+function isOpenQuestionsHeading(rawLine: string): boolean {
+  const trimmed = rawLine.trim();
+  if (!trimmed) return false;
+  const headingMatch = trimmed.match(HEADING_RE);
+  const plain = cleanInlineMarkdown(headingMatch ? headingMatch[1] : trimmed);
+  if (!plain || plain.length > 80) return false;
+  return OPEN_QUESTIONS_HEADING_RE.test(plain);
+}
+
+function parseOpenQuestionBody(
+  rawBody: string
+): { question: string; description?: string } | null {
+  const trimmed = rawBody.trim();
+  if (!trimmed) return null;
+
+  const boldDouble = trimmed.match(/^\*\*((?:(?!\*\*).)+\?)\*\*(?:\s+([\s\S]+))?$/);
+  const boldUnder = !boldDouble ? trimmed.match(/^__((?:(?!__).)+\?)__(?:\s+([\s\S]+))?$/) : null;
+  const boldMatch = boldDouble ?? boldUnder;
+  if (boldMatch) {
+    const question = normalizeQuestionTitle(boldMatch[1]);
+    if (question.length < 4 || question.length > 260) return null;
+    const description = boldMatch[2]?.trim();
+    return description ? { question, description } : { question };
+  }
+
+  const plainMatch = trimmed.match(/^([^?\n]{4,240}\?)(?:\s+([\s\S]+))?$/);
+  if (plainMatch && !plainMatch[1].includes('://')) {
+    const question = normalizeQuestionTitle(plainMatch[1]);
+    if (question.length < 4 || question.length > 260 || !question.endsWith('?')) return null;
+    const description = plainMatch[2]?.trim();
+    return description ? { question, description } : { question };
+  }
+
+  return null;
 }
 
 function stripOptionIndexPrefix(text: string): string {
@@ -170,6 +209,22 @@ export function extractQuestionOptionsWithRemainder(markdown: string): QuestionE
   let inFence = false;
   let lastNonEmptyLine: string | null = null;
   let lastNonEmptyLineIdx = -1;
+  let openQuestionsHeadingIdx = -1;
+  let openQuestionsExtracted = false;
+  let openQuestionsHadUnextracted = false;
+
+  const finalizeOpenQuestionsHeading = () => {
+    if (
+      openQuestionsHeadingIdx >= 0 &&
+      openQuestionsExtracted &&
+      !openQuestionsHadUnextracted
+    ) {
+      removedLines.add(openQuestionsHeadingIdx);
+    }
+    openQuestionsHeadingIdx = -1;
+    openQuestionsExtracted = false;
+    openQuestionsHadUnextracted = false;
+  };
 
   while (i < lines.length) {
     const line = lines[i];
@@ -177,6 +232,7 @@ export function extractQuestionOptionsWithRemainder(markdown: string): QuestionE
 
     if (FENCE_RE.test(line)) {
       inFence = !inFence;
+      finalizeOpenQuestionsHeading();
       lastNonEmptyLine = null;
       lastNonEmptyLineIdx = -1;
       i += 1;
@@ -239,6 +295,9 @@ export function extractQuestionOptionsWithRemainder(markdown: string): QuestionE
             options: subOptions
           });
           markRangeRemoved(removedLines, i, j);
+          if (openQuestionsHeadingIdx >= 0) {
+            openQuestionsExtracted = true;
+          }
           lastNonEmptyLine = null;
           lastNonEmptyLineIdx = -1;
           i = j;
@@ -335,16 +394,134 @@ export function extractQuestionOptionsWithRemainder(markdown: string): QuestionE
         }
       }
 
+      // Case 3: Open questions list (each item is a question with optional prose/recommendation,
+      // or a nested multiple-choice question within the same list) under an "Open questions" heading
+      // or as an ordered list of 2+ questions.
+      const inOpenSection = openQuestionsHeadingIdx >= 0;
+      if (inOpenSection || listKind === 'ordered') {
+        const openItems: Array<{
+          question: string;
+          description?: string;
+          options: ExtractedOption[];
+        }> = [];
+        let allItemsMatched = true;
+        let k = i;
+
+        while (k < lines.length) {
+          if (FENCE_RE.test(lines[k])) break;
+          if (!lines[k].trim()) {
+            let peekIdx = k + 1;
+            while (peekIdx < lines.length && !lines[peekIdx].trim()) peekIdx += 1;
+            if (peekIdx < lines.length && !FENCE_RE.test(lines[peekIdx])) {
+              const peekItem = matchListItem(lines[peekIdx]);
+              if (peekItem && peekItem.indent === baseIndent && peekItem.kind === listKind) {
+                k = peekIdx;
+                continue;
+              }
+            }
+            break;
+          }
+
+          const item = matchListItem(lines[k]);
+          if (!item || item.indent !== baseIndent || item.kind !== listKind) break;
+
+          const bodyParts: string[] = [item.body];
+          const subOptions: ExtractedOption[] = [];
+          let m = k + 1;
+
+          while (m < lines.length) {
+            if (FENCE_RE.test(lines[m])) break;
+            if (!lines[m].trim()) {
+              let nextIdx = m + 1;
+              while (nextIdx < lines.length && !lines[nextIdx].trim()) nextIdx += 1;
+              if (nextIdx < lines.length && !FENCE_RE.test(lines[nextIdx])) {
+                const nextSub = matchListItem(lines[nextIdx]);
+                if (nextSub && nextSub.indent > baseIndent) {
+                  m = nextIdx;
+                  continue;
+                }
+              }
+              break;
+            }
+            const sub = matchListItem(lines[m]);
+            if (sub) {
+              if (sub.indent <= baseIndent) break;
+              const opt = parseOptionText(sub.body);
+              if (opt) subOptions.push(opt);
+              m += 1;
+              continue;
+            }
+            const lineIndent = getIndentWidth(lines[m].match(/^[ \t]*/)?.[0] ?? '');
+            if (lineIndent > baseIndent) {
+              bodyParts.push(lines[m].trim());
+              m += 1;
+              continue;
+            }
+            break;
+          }
+
+          const parsed = parseOpenQuestionBody(bodyParts.join('\n'));
+          if (parsed && subOptions.length >= 2 && subOptions.length <= 8) {
+            openItems.push({
+              question: parsed.question,
+              ...(parsed.description ? { description: parsed.description } : {}),
+              options: subOptions
+            });
+          } else if (parsed && subOptions.length === 0) {
+            openItems.push({
+              question: parsed.question,
+              ...(parsed.description ? { description: parsed.description } : {}),
+              options: []
+            });
+          } else {
+            allItemsMatched = false;
+            break;
+          }
+          k = m;
+        }
+
+        const minCount = inOpenSection ? 1 : 2;
+        if (allItemsMatched && openItems.length >= minCount) {
+          for (const item of openItems) {
+            results.push({
+              id: `q-${results.length + 1}`,
+              question: item.question,
+              ...(item.description ? { description: item.description } : {}),
+              options: item.options
+            });
+          }
+          markRangeRemoved(removedLines, i, k);
+          if (inOpenSection) {
+            openQuestionsExtracted = true;
+          }
+          lastNonEmptyLine = null;
+          lastNonEmptyLineIdx = -1;
+          i = k;
+          continue;
+        } else if (inOpenSection) {
+          openQuestionsHadUnextracted = true;
+        }
+      }
+
       lastNonEmptyLine = null;
       lastNonEmptyLineIdx = -1;
       i = j;
       continue;
     }
 
+    finalizeOpenQuestionsHeading();
+    if (isOpenQuestionsHeading(trimmed)) {
+      openQuestionsHeadingIdx = i;
+      openQuestionsExtracted = false;
+      openQuestionsHadUnextracted = false;
+    }
+
     lastNonEmptyLine = trimmed;
     lastNonEmptyLineIdx = i;
     i += 1;
   }
+
+  finalizeOpenQuestionsHeading();
 
   if (results.length === 0) {
     return { questions: [], remainingMarkdown: markdown };

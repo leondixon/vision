@@ -9,6 +9,7 @@
     CornerDownLeft,
     MessagesSquare
   } from 'lucide-svelte';
+  import { renderMarkdown } from '../markdown';
   import {
     clearQuestionCardState,
     formatQuestionAnswers,
@@ -146,6 +147,10 @@
   });
 
   const currentQuestion = $derived(questions[currentIndex] ?? questions[0]);
+  const hasOptions = $derived((currentQuestion?.options.length ?? 0) > 0);
+  const currentDescriptionHtml = $derived(
+    currentQuestion?.description ? renderMarkdown(currentQuestion.description) : ''
+  );
   const totalQuestions = $derived(questions.length);
   const isLastQuestion = $derived(currentIndex >= totalQuestions - 1);
   const currentAnswer = $derived(currentQuestion ? answers[currentQuestion.id] : undefined);
@@ -243,10 +248,20 @@
     autoResizeOther();
   }
 
+  function focusOpenAnswerIfNeeded() {
+    requestAnimationFrame(() => {
+      if (!collapsed && currentQuestion && currentQuestion.options.length === 0) {
+        autoResizeOther();
+        otherInputEl?.focus();
+      }
+    });
+  }
+
   function goPrev() {
     if (currentIndex > 0) {
       currentIndex -= 1;
       persistState();
+      focusOpenAnswerIfNeeded();
     }
   }
 
@@ -254,6 +269,7 @@
     if (currentIndex < totalQuestions - 1) {
       currentIndex += 1;
       persistState();
+      focusOpenAnswerIfNeeded();
     }
   }
 
@@ -282,6 +298,7 @@
     if (!isLastQuestion) {
       currentIndex += 1;
       persistState();
+      focusOpenAnswerIfNeeded();
       return;
     }
     const formatted = formatQuestionAnswers(questions, answers);
@@ -305,6 +322,7 @@
     if (!isLastQuestion) {
       currentIndex += 1;
       persistState();
+      focusOpenAnswerIfNeeded();
       return;
     }
 
@@ -362,6 +380,8 @@
         return;
       }
     }
+
+    if (!hasOptions) return;
 
     const totalRows = currentQuestion.options.length + 1; // +1 for Other
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
@@ -475,69 +495,93 @@
     </div>
 
     {#if !collapsed}
-      <div
-        class="options-list"
-        role="radiogroup"
-        aria-label={currentQuestion.question}
-      >
-        {#each currentQuestion.options as opt, idx (`${currentQuestion.id}-${idx}`)}
-          {@const selected =
-            currentAnswer?.kind === 'preset' && currentAnswer.optionIndex === idx}
-          <div class="option-row-wrap" class:selected>
-            <button
-              bind:this={rowEls[idx]}
-              type="button"
-              class="option-row"
-              class:selected
-              role="radio"
-              aria-checked={selected}
-              tabindex={idx === focusableRow ? 0 : -1}
-              disabled={disabled || submitting}
-              onclick={() => selectPreset(idx, true)}
-              ondblclick={() => {
-                selectPreset(idx);
-                void handleContinue();
-              }}
-            >
-              <span class="option-num" class:selected aria-hidden="true">{idx + 1}</span>
-              <span class="option-label">{opt.label}</span>
-            </button>
-            {#if onSideChat}
+      {#if currentDescriptionHtml}
+        <div class="question-description">
+          {@html currentDescriptionHtml}
+        </div>
+      {/if}
+
+      {#if hasOptions}
+        <div
+          class="options-list"
+          role="radiogroup"
+          aria-label={currentQuestion.question}
+        >
+          {#each currentQuestion.options as opt, idx (`${currentQuestion.id}-${idx}`)}
+            {@const selected =
+              currentAnswer?.kind === 'preset' && currentAnswer.optionIndex === idx}
+            <div class="option-row-wrap" class:selected>
               <button
+                bind:this={rowEls[idx]}
                 type="button"
-                class="option-sidechat-btn"
+                class="option-row"
+                class:selected
+                role="radio"
+                aria-checked={selected}
+                tabindex={idx === focusableRow ? 0 : -1}
                 disabled={disabled || submitting}
-                onclick={() => openOptionSideChat(opt.label)}
-                aria-label={`Refine option ${idx + 1} in side chat`}
-                title="Refine in side chat"
+                onclick={() => selectPreset(idx, true)}
+                ondblclick={() => {
+                  selectPreset(idx);
+                  void handleContinue();
+                }}
               >
-                <MessagesSquare size={13} aria-hidden="true" />
+                <span class="option-num" class:selected aria-hidden="true">{idx + 1}</span>
+                <span class="option-label">{opt.label}</span>
               </button>
-            {/if}
+              {#if onSideChat}
+                <button
+                  type="button"
+                  class="option-sidechat-btn"
+                  disabled={disabled || submitting}
+                  onclick={() => openOptionSideChat(opt.label)}
+                  aria-label={`Refine option ${idx + 1} in side chat`}
+                  title="Refine in side chat"
+                >
+                  <MessagesSquare size={13} aria-hidden="true" />
+                </button>
+              {/if}
+            </div>
+          {/each}
+
+          <div class="option-other-row" class:selected={isOtherSelected}>
+            <button
+              type="button"
+              class="option-num-btn"
+              class:selected={isOtherSelected}
+              onclick={selectOther}
+              role="radio"
+              aria-checked={isOtherSelected}
+              aria-label="Other"
+              tabindex="-1"
+            >
+              {currentQuestion.options.length + 1}
+            </button>
+
+            <textarea
+              bind:this={otherInputEl}
+              rows="1"
+              class="other-input"
+              value={currentOtherText}
+              placeholder="Other (write your answer)"
+              aria-label="Other (write your answer)"
+              disabled={disabled || submitting}
+              onfocus={() => {
+                if (!isOtherSelected) selectOther();
+              }}
+              oninput={handleOtherInput}
+            ></textarea>
           </div>
-        {/each}
-
-        <div class="option-other-row" class:selected={isOtherSelected}>
-          <button
-            type="button"
-            class="option-num-btn"
-            class:selected={isOtherSelected}
-            onclick={selectOther}
-            role="radio"
-            aria-checked={isOtherSelected}
-            aria-label="Other"
-            tabindex="-1"
-          >
-            {currentQuestion.options.length + 1}
-          </button>
-
+        </div>
+      {:else}
+        <div class="open-answer-row" class:has-value={currentOtherText.trim().length > 0}>
           <textarea
             bind:this={otherInputEl}
-            rows="1"
+            rows="2"
             class="other-input"
             value={currentOtherText}
-            placeholder="Other (write your answer)"
-            aria-label="Other (write your answer)"
+            placeholder="Write your answer..."
+            aria-label={`Answer for: ${currentQuestion.question}`}
             disabled={disabled || submitting}
             onfocus={() => {
               if (!isOtherSelected) selectOther();
@@ -545,11 +589,15 @@
             oninput={handleOtherInput}
           ></textarea>
         </div>
-      </div>
+      {/if}
       <div class="options-footer">
         <p class="options-legend">
-          <kbd>1</kbd>–<kbd>{shortcutMax}</kbd> pick · <kbd>↑</kbd><kbd>↓</kbd> move ·
-          <kbd>⏎</kbd> {isLastQuestion ? 'send' : 'continue'} · <kbd>Esc</kbd> collapse
+          {#if hasOptions}
+            <kbd>1</kbd>–<kbd>{shortcutMax}</kbd> pick · <kbd>↑</kbd><kbd>↓</kbd> move ·
+            <kbd>⏎</kbd> {isLastQuestion ? 'send' : 'continue'} · <kbd>Esc</kbd> collapse
+          {:else}
+            <kbd>⏎</kbd> {isLastQuestion ? 'send' : 'continue'} · <kbd>Shift</kbd>+<kbd>⏎</kbd> newline · <kbd>Esc</kbd> collapse
+          {/if}
         </p>
         <div class="option-actions">
           {#if onSideChat}
@@ -712,6 +760,49 @@
   .hdr-icon-btn:disabled {
     opacity: 0.35;
     cursor: default;
+  }
+
+  .question-description {
+    font-size: 12.5px;
+    line-height: 1.5;
+    color: var(--text-secondary);
+    padding-left: 23px;
+    word-break: break-word;
+  }
+
+  .question-description :global(p) {
+    margin: 0 0 6px;
+  }
+
+  .question-description :global(p:last-child) {
+    margin-bottom: 0;
+  }
+
+  .question-description :global(strong) {
+    color: var(--text-primary);
+    font-weight: 600;
+  }
+
+  .question-description :global(code) {
+    font-size: 11.5px;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: var(--bg-surface-hover);
+    color: var(--text-primary);
+  }
+
+  .open-answer-row {
+    display: flex;
+    align-items: flex-start;
+    padding: 8px 10px;
+    border-radius: 9px;
+    background: var(--bg-surface-hover);
+    transition: background var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
+  }
+
+  .open-answer-row:focus-within,
+  .open-answer-row.has-value {
+    background: var(--accent-soft);
   }
 
   .options-list {

@@ -242,6 +242,107 @@ describe('extractQuestionOptions', () => {
     expect(indexedRes.questions[0].options).toHaveLength(2);
     expect(indexedRes.remainingMarkdown).toBe('');
   });
+
+  test('extracts numbered Open questions with inline context/recommendations and strips the heading', () => {
+    const md = [
+      '- The SDK starts in the `(app)` layout, which covers all signed-in pages.',
+      "- The SDK doesn't start for a read-only operator.",
+      '',
+      '**Open questions**',
+      '',
+      "1. **Which ID identifies a member in Braze?** I recommend `User.id`, the auth UUID that's already the member's identity.",
+      '2. **Does the Braze SDK wait for cookie consent?** PostHog waits for the CookieHub "analytics" category (`lib/analytics/consent.tsx`). **I recommend waiting for consent the same way PostHog does.**',
+      '3. **Is the ADR 0024 queue and worker part of this issue or a separate one?** I recommend a separate issue that blocks the first event ticket.',
+      "4. **Should `users.delete` be wired into forget requests now?** I recommend yes, because it's small.",
+      '5. **Should the backend send standard attributes (email, first name) when someone becomes a member?** Braze needs an email address to send emails. I recommend yes.',
+      '',
+      "Answer what you can and I'll update the spec, save it as CA-176's Spec in Linear, and record the answers in Decisions."
+    ].join('\n');
+
+    const { questions, remainingMarkdown } = extractQuestionOptionsWithRemainder(md);
+    expect(questions).toHaveLength(5);
+    expect(questions[0]).toEqual({
+      id: 'q-1',
+      question: 'Which ID identifies a member in Braze?',
+      description: "I recommend `User.id`, the auth UUID that's already the member's identity.",
+      options: []
+    });
+    expect(questions[1].question).toBe('Does the Braze SDK wait for cookie consent?');
+    expect(questions[1].description).toContain('**I recommend waiting for consent the same way PostHog does.**');
+    expect(questions[3].question).toBe('Should users.delete be wired into forget requests now?');
+    expect(questions[4].question).toBe(
+      'Should the backend send standard attributes (email, first name) when someone becomes a member?'
+    );
+    expect(remainingMarkdown).toBe(
+      [
+        '- The SDK starts in the `(app)` layout, which covers all signed-in pages.',
+        "- The SDK doesn't start for a read-only operator.",
+        '',
+        "Answer what you can and I'll update the spec, save it as CA-176's Spec in Linear, and record the answers in Decisions."
+      ].join('\n')
+    );
+
+    const formatted = formatQuestionAnswers(questions, {
+      [questions[0].id]: { kind: 'other', text: 'Use User.id' },
+      [questions[2].id]: { kind: 'other', text: 'Separate issue' }
+    });
+    expect(formatted).toBe(
+      [
+        '1. Which ID identifies a member in Braze?',
+        '   Use User.id',
+        '',
+        '2. Is the ADR 0024 queue and worker part of this issue or a separate one?',
+        '   Separate issue'
+      ].join('\n')
+    );
+  });
+
+  test('extracts bulleted and mixed Open questions under a markdown heading', () => {
+    const md = [
+      '## Open questions',
+      '',
+      '1. **Which database should we use?**',
+      '   - SQLite (Recommended)',
+      '   - PostgreSQL',
+      '2. **What is the retention policy for audit logs?** We default to 90 days unless compliance requires longer.'
+    ].join('\n');
+
+    const { questions, remainingMarkdown } = extractQuestionOptionsWithRemainder(md);
+    expect(questions).toHaveLength(2);
+    expect(questions[0].question).toBe('Which database should we use?');
+    expect(questions[0].options).toHaveLength(2);
+    expect(questions[1].question).toBe('What is the retention policy for audit logs?');
+    expect(questions[1].description).toBe(
+      'We default to 90 days unless compliance requires longer.'
+    );
+    expect(questions[1].options).toEqual([]);
+    expect(remainingMarkdown).toBe('');
+
+    const singleBullet = [
+      '### Open questions',
+      '- **Should we backfill historical records?** I recommend skipping backfill for v1.'
+    ].join('\n');
+    const singleRes = extractQuestionOptionsWithRemainder(singleBullet);
+    expect(singleRes.questions).toHaveLength(1);
+    expect(singleRes.questions[0].question).toBe('Should we backfill historical records?');
+    expect(singleRes.questions[0].description).toBe('I recommend skipping backfill for v1.');
+    expect(singleRes.remainingMarkdown).toBe('');
+  });
+
+  test('extracts an ordered list of 2+ open questions even without an Open questions heading', () => {
+    const md = [
+      'Before I start implementing:',
+      '',
+      '1. **Which region should host the worker?** I recommend `eu-west-1`.',
+      '2. **Should retries use exponential backoff?** I recommend yes.'
+    ].join('\n');
+
+    const { questions, remainingMarkdown } = extractQuestionOptionsWithRemainder(md);
+    expect(questions).toHaveLength(2);
+    expect(questions[0].question).toBe('Which region should host the worker?');
+    expect(questions[1].question).toBe('Should retries use exponential backoff?');
+    expect(remainingMarkdown).toBe('Before I start implementing:');
+  });
 });
 
 describe('formatQuestionAnswers', () => {
