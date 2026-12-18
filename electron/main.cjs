@@ -103,6 +103,26 @@ const devBackendStatus = {
   resumedWorkers: 0
 };
 
+// npm -g installs (e.g. `claude`) live under the active nvm version, which Finder-launched apps never see.
+function latestNvmBin(home) {
+  const versionsDir = path.join(home, '.nvm', 'versions', 'node');
+  let versions;
+  try {
+    versions = fs.readdirSync(versionsDir);
+  } catch {
+    return [];
+  }
+  const parse = (v) => v.replace(/^v/, '').split('.').map(Number);
+  const latest = versions
+    .filter((v) => /^v\d+\.\d+\.\d+$/.test(v))
+    .sort((a, b) => {
+      const [x, y] = [parse(a), parse(b)];
+      return x[0] - y[0] || x[1] - y[1] || x[2] - y[2];
+    })
+    .pop();
+  return latest ? [path.join(versionsDir, latest, 'bin')] : [];
+}
+
 function buildBackendEnv() {
   const home = os.homedir();
   const extraPaths = [
@@ -115,7 +135,10 @@ function buildBackendEnv() {
     path.join(home, '.asdf', 'shims'),
     path.join(home, '.mise', 'shims'),
     path.join(home, '.antigravity', 'bin'),
-    path.join(home, '.gemini', 'antigravity', 'bin')
+    path.join(home, '.gemini', 'antigravity', 'bin'),
+    path.join(home, '.local', 'share', 'fnm', 'aliases', 'default', 'bin'),
+    path.join(home, 'Library', 'Application Support', 'fnm', 'aliases', 'default', 'bin'),
+    ...latestNvmBin(home)
   ];
   const currentPath = process.env.PATH || '';
   const mergedPath = [...extraPaths, currentPath].filter(Boolean).join(path.delimiter);
