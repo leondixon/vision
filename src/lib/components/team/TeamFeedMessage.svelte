@@ -1,9 +1,9 @@
 <script lang="ts">
-  import { Check, Copy } from 'lucide-svelte';
+  import { Check, Copy, Route } from 'lucide-svelte';
   import { onDestroy } from 'svelte';
   import { store } from '../../stores/app.svelte';
   import { teamStore } from '../../stores/team.svelte';
-  import { personaHealth } from '../../teamDisplay';
+  import { formatRouteLabel, personaHealth, routeTooltip } from '../../teamDisplay';
   import type { TeamMessage } from '../../teamTypes';
   import { filterVisibleToolCalls } from '../../toolSteps';
   import RobotAvatar from '../RobotAvatar.svelte';
@@ -129,6 +129,13 @@
       {/if}
       {#if persona}
         <Badge size="xs">{persona.role}</Badge>
+      {/if}
+      {#if msg.route}
+        <span class="route-pill" data-intent={msg.route.intent} title={routeTooltip(msg.route)}>
+          <Route size={10} aria-hidden="true" />
+          <span class="sr-only">Routed as</span>
+          <span class="route-text">{formatRouteLabel(msg.route)}</span>
+        </span>
       {/if}
     </div>
 
@@ -283,6 +290,35 @@
   .author-link:focus-visible {
     outline: 2px solid var(--focus-ring);
     outline-offset: 1px;
+  }
+
+  .route-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    flex-shrink: 1;
+    min-width: 0;
+    height: 16px;
+    padding: 0 5px;
+    border-radius: 4px;
+    background: var(--bg-surface);
+    color: var(--text-muted);
+    font-size: 10.5px;
+    font-weight: 500;
+    line-height: 1;
+    white-space: nowrap;
+    cursor: help;
+  }
+
+  .route-pill[data-intent='deep_reasoning'] {
+    color: var(--accent-text);
+    background: var(--accent-soft);
+  }
+
+  .route-text {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .action-card-slot {

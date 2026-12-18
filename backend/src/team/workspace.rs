@@ -286,6 +286,7 @@ pub fn sync_persona_workspace(
         "runtime": persona.runtime,
         "agent_id": persona.agent_id,
         "model": persona.model,
+        "routing_mode": persona.routing_mode,
     });
     let persona_json = serde_json::to_string_pretty(&persona_meta)
         .map_err(|e| format!("serialize persona.json: {e}"))?;
@@ -386,6 +387,7 @@ mod tests {
             last_error: None,
             cron_expr: None,
             event_subscriptions: vec![],
+            routing_mode: "auto".into(),
         }
     }
 

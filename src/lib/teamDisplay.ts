@@ -1,5 +1,5 @@
 import type { AgentStatusView } from './types';
-import type { TeamActionCard, TeamEventSubscription, TeamPersona } from './teamTypes';
+import type { TeamActionCard, TeamEventSubscription, TeamPersona, TeamTurnRoute } from './teamTypes';
 
 export function personaRuntimeLabel(persona: TeamPersona, agents: AgentStatusView[]): string {
   if (persona.runtime === 'cursor') return 'Cursor (Grok)';
@@ -14,6 +14,44 @@ export function personaRuntimeDescription(persona: TeamPersona, agents: AgentSta
   if (persona.runtime === 'cursor') return 'Cursor CLI runtime (Grok model)';
   if (persona.runtime === 'acp') return `ACP agent: ${personaRuntimeLabel(persona, agents)}`;
   return 'LLM (Cloud Brain)';
+}
+
+const ROUTE_INTENT_LABELS: Record<string, string> = {
+  quick_chat: 'Fast',
+  tool_action: 'Tools',
+  deep_reasoning: 'Deep',
+  delegate_work: 'Delegate',
+  pinned: 'Pinned'
+};
+
+/** `quick_chat` → `Fast`; unknown intents become title-cased words (`code_review` → `Code review`). */
+export function routeIntentLabel(intent: string): string {
+  const known = ROUTE_INTENT_LABELS[intent];
+  if (known) return known;
+  const words = intent.replace(/[_-]+/g, ' ').trim();
+  return words ? words.charAt(0).toUpperCase() + words.slice(1) : 'Routed';
+}
+
+const MODEL_TIER_NAMES = ['fable', 'opus', 'sonnet', 'haiku', 'carbon', 'neon', 'hydrogen', 'argon', 'grok'];
+
+/** `claude-opus-5-5` → `Opus`, `hydrogen` → `Hydrogen`; unrecognised ids are shown verbatim. */
+export function shortModelName(model: string): string {
+  const lower = model.toLowerCase();
+  const tier = MODEL_TIER_NAMES.find((t) => new RegExp(`(^|[^a-z])${t}([^a-z]|$)`).test(lower));
+  return tier ? tier.charAt(0).toUpperCase() + tier.slice(1) : model;
+}
+
+/** `Fast · Hydrogen`, `Deep · Opus`; falls back to the agent id, then the bare intent. */
+export function formatRouteLabel(route: TeamTurnRoute): string {
+  const intent = routeIntentLabel(route.intent);
+  const target = route.model ? shortModelName(route.model) : route.agentId;
+  return target ? `${intent} · ${target}` : intent;
+}
+
+/** Tooltip text: the router's reason plus the exact agent/model it chose. */
+export function routeTooltip(route: TeamTurnRoute): string {
+  const target = [route.agentId, route.model].filter(Boolean).join(' / ');
+  return [route.reason.trim(), target ? `Ran on ${target}` : ''].filter(Boolean).join(' — ');
 }
 
 export type PersonaHealth = 'running' | 'error' | 'online' | 'idle' | 'off';

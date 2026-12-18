@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Bell, Bot, Check, Clock, Cloud, Copy, Cpu, FolderOpen, Pause, Pencil, Play, Square, Zap } from 'lucide-svelte';
+  import { Bell, Bot, Check, Clock, Cloud, Copy, Cpu, FolderOpen, Pause, Pencil, Play, Sparkles, Square, Zap } from 'lucide-svelte';
   import { onDestroy } from 'svelte';
   import { store } from '../../stores/app.svelte';
   import { teamStore } from '../../stores/team.svelte';
@@ -35,6 +35,7 @@
   const running = $derived(teamStore.isPersonaRunning(persona.id));
   const health = $derived(personaHealth(persona, running));
   const agentName = $derived(personaRuntimeLabel(persona, store.agents));
+  const autoRouted = $derived(persona.routingMode === 'auto' && persona.runtime !== 'cursor');
   const scheduleLine = $derived(personaScheduleLine(persona, nowMs));
   const runCheckLabel = $derived(`Run check for ${persona.name}`);
   const eventLabels = $derived(persona.eventSubscriptions.map((ev) => EVENT_SUBSCRIPTION_LABELS[ev]));
@@ -200,6 +201,15 @@
       <span class="sr-only">Runtime:</span>
       {agentName}
     </span>
+    {#if autoRouted}
+      <span
+        class="meta-chip route-chip"
+        title="Smart routing: each message is routed to the best agent and model (fast for chat, Opus for deep reasoning, Neon/Sonnet for tools and delegation). The agent and model shown here are the fallback."
+      >
+        <Sparkles size={11} aria-hidden="true" />
+        Auto-route
+      </span>
+    {/if}
     <span
       class="meta-item schedule-item"
       title={[
@@ -221,9 +231,9 @@
       </span>
     {/if}
     {#if persona.model}
-      <span class="meta-item mono" title="Model">
+      <span class="meta-item mono" title={autoRouted ? 'Fallback model' : 'Model'}>
         <Cpu size={11} aria-hidden="true" />
-        <span class="sr-only">Model:</span>
+        <span class="sr-only">{autoRouted ? 'Fallback model:' : 'Model:'}</span>
         {persona.model}
       </span>
     {/if}
@@ -404,6 +414,12 @@
   .meta-chip[data-runtime='cursor'] {
     color: var(--warning);
     background: var(--warning-soft);
+  }
+
+  .route-chip {
+    color: var(--accent-text);
+    background: var(--accent-soft);
+    cursor: help;
   }
 
   .meta-item {

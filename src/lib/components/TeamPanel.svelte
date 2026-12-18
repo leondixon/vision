@@ -92,7 +92,8 @@
       createdAt: new Date(stream.startedAt).toISOString(),
       actionCard: null,
       toolCalls: [],
-      thoughts: []
+      thoughts: [],
+      route: stream.route
     };
   }
 

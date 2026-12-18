@@ -8,6 +8,7 @@
   import {
     TEAM_EVENT_SUBSCRIPTIONS,
     type PersonaBuilderDraft,
+    type PersonaRoutingMode,
     type PersonaRuntime,
     type TeamEventSubscription,
     type TeamPersona,
@@ -22,6 +23,7 @@
   } from '../teamDisplay';
   import { ROBOT_AVATARS, resolvePersonaAvatar, type RobotAvatarId } from '../robotAvatars';
   import RobotAvatar from './RobotAvatar.svelte';
+  import { SegmentedControl, type SegmentedOption } from './ui';
 
   interface Props {
     initialPersonaId?: string | null;
@@ -46,6 +48,15 @@
     { id: 'acp', label: 'ACP Agent', hint: 'A coding agent with tools, in its own workspace' },
     { id: 'cursor', label: 'Cursor (Grok)', hint: 'Cursor CLI runtime running the Grok model' }
   ];
+
+  const ROUTING_OPTIONS: SegmentedOption<PersonaRoutingMode>[] = [
+    { value: 'auto', label: 'Auto (Smart Route)' },
+    { value: 'pinned', label: 'Pinned' }
+  ];
+  const ROUTING_HINTS: Record<PersonaRoutingMode, string> = {
+    auto: 'Picks the right model per message (fast for chat, Opus for design/architecture, Neon/Sonnet for tools & delegation).',
+    pinned: 'Always use the agent and model selected below.'
+  };
 
   const ACCENTS = [
     { id: 'Indigo', hex: '#5e6ad2' },
@@ -107,6 +118,7 @@
   let runtime = $state<PersonaRuntime>('llm');
   let agentId = $state('');
   let model = $state('');
+  let routingMode = $state<PersonaRoutingMode>('auto');
   let runtimesEl = $state<HTMLDivElement | null>(null);
 
   const enabledAgents = $derived(store.agents.filter((a) => a.enabled));
@@ -129,6 +141,7 @@
         ]
       : enabledAgents
   );
+  const fallbackLabels = $derived(routingMode === 'auto' && runtime === 'acp');
   const modelPlaceholder = $derived(runtime === 'cursor' ? 'grok' : 'Agent default');
 
   let saving = $state(false);
@@ -225,6 +238,7 @@
     runtime = draft.runtime ?? 'llm';
     agentId = draft.agentId ?? '';
     model = draft.model ?? '';
+    routingMode = 'auto';
     formError = null;
     fieldErrors = {};
     confirmingDelete = false;
@@ -253,6 +267,7 @@
       agentId = defaultAgent;
     }
     model = persona?.model ?? '';
+    routingMode = persona?.routingMode ?? 'auto';
     formError = null;
     fieldErrors = {};
     confirmingDelete = false;
@@ -274,7 +289,8 @@
       systemPrompt,
       runtime,
       runtime === 'acp' ? agentId : '',
-      runtime === 'llm' ? '' : model
+      runtime === 'llm' ? '' : model,
+      routingMode
     ]);
   }
 
@@ -434,7 +450,8 @@
       sources: [...sources],
       runtime,
       agentId: runtime === 'acp' ? agentId : null,
-      model: runtime === 'llm' ? null : model.trim() || null
+      model: runtime === 'llm' ? null : model.trim() || null,
+      routingMode
     };
 
     const wasNew = isNew;
@@ -810,11 +827,32 @@
           </div>
         </div>
 
+        {#if runtime !== 'cursor'}
+          <div class="field">
+            <span id="persona-routing-label">Model routing</span>
+            <SegmentedControl
+              options={ROUTING_OPTIONS}
+              value={routingMode}
+              onChange={(v) => (routingMode = v)}
+              ariaLabelledBy="persona-routing-label"
+              ariaDescribedBy="persona-routing-hint"
+              size="sm"
+              fill
+            />
+            <span id="persona-routing-hint" class="field-hint">
+              {ROUTING_HINTS[routingMode]}
+              {#if routingMode === 'auto' && runtime === 'acp'}
+                The agent and model below are the fallback; the router overrides them per message.
+              {/if}
+            </span>
+          </div>
+        {/if}
+
         {#if runtime !== 'llm'}
           <div class="field-pair">
             {#if runtime === 'acp'}
               <div class="field">
-                <label for="persona-agent">Agent</label>
+                <label for="persona-agent">{fallbackLabels ? 'Fallback agent' : 'Agent'}</label>
                 <select
                   id="persona-agent"
                   bind:value={agentId}
@@ -836,7 +874,9 @@
               </div>
             {/if}
             <div class="field">
-              <label for="persona-model">Model <span class="optional">optional</span></label>
+              <label for="persona-model"
+                >{fallbackLabels ? 'Fallback model' : 'Model'} <span class="optional">optional</span></label
+              >
               <input
                 id="persona-model"
                 type="text"

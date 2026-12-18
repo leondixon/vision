@@ -5,6 +5,9 @@ export type TeamConnectionStatus = 'connected' | 'connecting' | 'disconnected' |
 export type TeamCardStatus = 'pending' | 'started' | 'dismissed' | 'approved';
 export type TeamCardActionType = 'start_chat' | 'open_chat' | 'open_url' | 'confirm';
 export type PersonaRuntime = 'llm' | 'acp' | 'cursor';
+export type PersonaRoutingMode = 'auto' | 'pinned';
+export type TeamRouteIntent = 'quick_chat' | 'tool_action' | 'deep_reasoning' | 'delegate_work' | 'pinned';
+export type TeamRouteSource = 'llm' | 'heuristic' | 'pinned';
 export type TeamTriggerStatus = 'queued' | 'running' | 'done' | 'failed';
 export type TeamCardKind = 'linear' | 'pr' | 'qa' | 'chat';
 export type PersonaStatus = 'online' | 'idle' | 'running';
@@ -45,8 +48,20 @@ export interface TeamPersona {
   /** AgentRegistry id; only meaningful when runtime is 'acp'. */
   agentId: string | null;
   model: string | null;
+  /** 'auto' lets the backend router pick agent/model per message; agentId/model become the fallback. */
+  routingMode: PersonaRoutingMode;
   workspaceDir: string;
   lastError: string | null;
+}
+
+/** How the backend router dispatched a single persona turn. */
+export interface TeamTurnRoute {
+  // `(string & {})` keeps literal autocompletion while tolerating intents added server-side later.
+  intent: TeamRouteIntent | (string & {});
+  agentId: string | null;
+  model: string | null;
+  reason: string;
+  source: TeamRouteSource | (string & {});
 }
 
 export interface TeamActionCard {
@@ -140,6 +155,7 @@ export interface TeamMessage {
   actionCard?: TeamActionCard | null;
   toolCalls: ToolCallRecord[];
   thoughts: string[];
+  route: TeamTurnRoute | null;
 }
 
 /** In-flight persona reply assembled from team_stream_* WS events. */
@@ -149,6 +165,7 @@ export interface TeamLiveStream {
   text: string;
   toolCalls: ToolCallRecord[];
   thoughts: string[];
+  route: TeamTurnRoute | null;
   startedAt: number;
 }
 
@@ -177,6 +194,7 @@ export interface UpsertPersonaInput {
   runtime?: PersonaRuntime;
   agentId?: string | null;
   model?: string | null;
+  routingMode?: PersonaRoutingMode;
 }
 
 export interface TeamConnectionTestResult {

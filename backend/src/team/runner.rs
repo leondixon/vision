@@ -210,6 +210,10 @@ impl TeamRunner {
         self.allow_external_llm
     }
 
+    pub fn http_client(&self) -> &reqwest::Client {
+        &self.http
+    }
+
     pub fn cursor_procs(&self) -> RunningProcesses {
         self.cursor_procs.clone()
     }
@@ -602,41 +606,7 @@ impl TeamRunner {
             }
         }
 
-        let lower = text.to_lowercase();
-
-        // Explicit @mention by id or name first
-        for p in &personas {
-            let at_id = format!("@{}", p.id.to_lowercase());
-            let at_name = format!("@{}", p.name.to_lowercase());
-            if lower.contains(&at_id) || lower.contains(&at_name) {
-                return Some(p.clone());
-            }
-        }
-
-        // Word-boundary name match for any persona
-        for p in &personas {
-            let name_lower = p.name.to_lowercase();
-            if contains_word(&lower, &name_lower) {
-                return Some(p.clone());
-            }
-        }
-
-        // Word-boundary role match for any persona
-        for p in &personas {
-            let role_lower = p.role.to_lowercase();
-            if role_lower
-                .split_whitespace()
-                .any(|w| w.len() >= 2 && contains_word(&lower, w))
-            {
-                return Some(p.clone());
-            }
-        }
-
-        personas
-            .iter()
-            .find(|p| p.enabled)
-            .or_else(|| personas.first())
-            .cloned()
+        crate::team::router::pick_best_persona(&personas, text).cloned()
     }
 
     pub async fn gather_context(
@@ -2049,6 +2019,7 @@ mod tests {
             last_error: None,
             cron_expr: None,
             event_subscriptions: vec![],
+            routing_mode: "auto".into(),
         }
     }
 

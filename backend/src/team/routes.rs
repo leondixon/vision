@@ -3,8 +3,8 @@ use crate::team::auth::{self as team_auth, TeamPrincipal};
 use crate::team::builder;
 use crate::team::db::{self as team_db, DeletePersonaError};
 use crate::team::models::{
-    is_valid_card_action_type, is_valid_card_kind, is_valid_persona_runtime,
-    is_valid_trigger_source, normalize_and_validate_cron_expr,
+    default_routing_mode, is_valid_card_action_type, is_valid_card_kind, is_valid_persona_runtime,
+    is_valid_routing_mode, is_valid_trigger_source, normalize_and_validate_cron_expr,
     normalize_and_validate_event_subscriptions, normalize_persona_avatar, CreatePersonaReq,
     CreateTeamMessageReq, CreateTeamMessageResponse, NewActionCard, PersonaBuilderChatReq,
     PersonaPostReq, TeamStateResponse, TeamWsEvent, TriggerPersonaReq, UpdateCardStatusReq,
@@ -124,6 +124,19 @@ async fn create_persona(
             format!("Invalid persona runtime '{runtime}': expected 'llm', 'acp', or 'cursor'"),
         );
     }
+    let routing_mode = req
+        .routing_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_else(default_routing_mode);
+    if !is_valid_routing_mode(&routing_mode) {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            format!("Invalid routing_mode '{routing_mode}': expected 'auto' or 'pinned'"),
+        );
+    }
     if let Err(e) = validate_acp_agent(&state, &runtime, req.agent_id.as_deref()) {
         return err_resp(StatusCode::BAD_REQUEST, e);
     }
@@ -207,6 +220,15 @@ async fn update_persona(
     if let Some(ref subs) = req.event_subscriptions {
         if let Err(e) = normalize_and_validate_event_subscriptions(subs.clone()) {
             return err_resp(StatusCode::BAD_REQUEST, e);
+        }
+    }
+    if let Some(ref raw_rm) = req.routing_mode {
+        let norm = raw_rm.trim().to_ascii_lowercase();
+        if !is_valid_routing_mode(&norm) {
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                format!("Invalid routing_mode '{norm}': expected 'auto' or 'pinned'"),
+            );
         }
     }
 
@@ -2461,6 +2483,7 @@ mod tests {
         let mut saw_delta = false;
         let mut saw_tool_call = false;
         let mut saw_thought = false;
+        let mut saw_route = false;
         while let Ok(ev) = rx.try_recv() {
             let v: Value = serde_json::from_str(&ev.to_ws_json().unwrap()).unwrap();
             match v["type"].as_str() {
@@ -2482,14 +2505,24 @@ mod tests {
                     assert!(v["thought"].is_string());
                     saw_thought = true;
                 }
+                Some("team_stream_route") => {
+                    assert_eq!(v["persona_id"], pid);
+                    assert_eq!(v["trigger_id"], trigger_id);
+                    assert!(v.get("payload").is_none());
+                    assert!(v["route"]["intent"].is_string());
+                    assert_eq!(v["route"]["agent_id"], "mock");
+                    assert_eq!(v["route"]["model"], "mock-default");
+                    saw_route = true;
+                }
                 _ => {}
             }
         }
         assert!(saw_delta, "expected team_stream_delta WS event");
         assert!(saw_tool_call, "expected team_stream_tool_call WS event");
         assert!(saw_thought, "expected team_stream_thought WS event");
+        assert!(saw_route, "expected team_stream_route WS event");
 
-        // Verify tool_calls and thoughts persisted on the TeamMessageRecord
+        // Verify tool_calls, thoughts, and route persisted on the TeamMessageRecord
         let msgs = team_db::list_messages(&state.db).unwrap();
         let saved = msgs
             .iter()
@@ -2502,6 +2535,116 @@ mod tests {
         assert!(
             !saved.thoughts.is_empty(),
             "expected persisted thoughts on persona message"
+        );
+        let saved_route = saved
+            .route
+            .as_ref()
+            .expect("expected persisted route on persona message");
+        assert_eq!(saved_route.agent_id.as_deref(), Some("mock"));
+        assert_eq!(saved_route.model.as_deref(), Some("mock-default"));
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_persona_routing_mode_routes_validation_and_ws() {
+        let (addr, state, handle) = spawn_team_server("route-secret").await;
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+        let mut rx = state.events.subscribe();
+
+        // Invalid routing_mode on POST -> 400
+        let bad_create = client
+            .post(format!("{base}/api/team/personas"))
+            .bearer_auth("route-secret")
+            .json(&json!({
+                "name": "Bad Route Bot",
+                "role": "Ops",
+                "routing_mode": "manual"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_create.status(), StatusCode::BAD_REQUEST);
+
+        // Default routing_mode on POST -> 201 with "auto"
+        let auto_resp = client
+            .post(format!("{base}/api/team/personas"))
+            .bearer_auth("route-secret")
+            .json(&json!({
+                "name": "Smart Bot",
+                "role": "Assistant"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(auto_resp.status(), StatusCode::CREATED);
+        let auto_bot: Value = auto_resp.json().await.unwrap();
+        assert_eq!(auto_bot["routing_mode"], "auto");
+
+        // Explicit routing_mode: "pinned" on POST -> 201 + workspace persona.json
+        let pinned_resp = client
+            .post(format!("{base}/api/team/personas"))
+            .bearer_auth("route-secret")
+            .json(&json!({
+                "name": "Pinned Bot",
+                "role": "Ops",
+                "routing_mode": "pinned"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(pinned_resp.status(), StatusCode::CREATED);
+        let pinned_bot: Value = pinned_resp.json().await.unwrap();
+        let pid = pinned_bot["id"].as_str().unwrap().to_string();
+        assert_eq!(pinned_bot["routing_mode"], "pinned");
+        let pjson: Value = serde_json::from_str(
+            &std::fs::read_to_string(
+                PathBuf::from(pinned_bot["workspace_dir"].as_str().unwrap())
+                    .join(".clankers/persona.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(pjson["routing_mode"], "pinned");
+
+        while rx.try_recv().is_ok() {}
+
+        // Invalid routing_mode on PATCH -> 400
+        let bad_patch = client
+            .patch(format!("{base}/api/team/personas/{pid}"))
+            .bearer_auth("route-secret")
+            .json(&json!({ "routing_mode": "invalid" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_patch.status(), StatusCode::BAD_REQUEST);
+
+        // Valid PATCH routing_mode -> 200 + persisted + WS broadcast
+        let patch_resp = client
+            .patch(format!("{base}/api/team/personas/{pid}"))
+            .bearer_auth("route-secret")
+            .json(&json!({ "routing_mode": "auto" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(patch_resp.status(), StatusCode::OK);
+        let patched: Value = patch_resp.json().await.unwrap();
+        assert_eq!(patched["routing_mode"], "auto");
+
+        let mut saw_ws = false;
+        while let Ok(ev) = rx.try_recv() {
+            let v: Value = serde_json::from_str(&ev.to_ws_json().unwrap()).unwrap();
+            if v["type"] == "team_persona_updated"
+                && v["persona"]["id"] == pid
+                && v["persona"]["routing_mode"] == "auto"
+            {
+                saw_ws = true;
+            }
+        }
+        assert!(
+            saw_ws,
+            "expected team_persona_updated WS event with routing_mode='auto'"
         );
 
         handle.abort();

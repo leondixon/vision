@@ -232,6 +232,7 @@
         runtime: draft.runtime,
         agentId: draft.agentId,
         model: draft.model,
+        routingMode: 'auto',
         workspaceDir: '',
         lastError: null
       },

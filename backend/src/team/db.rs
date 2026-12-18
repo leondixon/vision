@@ -1,12 +1,13 @@
 use crate::db::Database;
 use crate::models::{AttachedContextItem, ToolCallRecord};
 use crate::team::models::{
-    default_card_action_type, default_persona_avatar, derive_initials, is_valid_card_action_type,
-    is_valid_card_status, is_valid_outcome_status, is_valid_persona_id, is_valid_persona_runtime,
-    is_valid_persona_status, normalize_and_validate_cron_expr,
-    normalize_and_validate_event_subscriptions, normalize_persona_avatar, CreatePersonaReq,
-    NewActionCard, TeamActionCardRecord, TeamChatOutcomeRecord, TeamMessageRecord,
-    TeamPersonaRecord, TeamTriggerRecord, UpdatePersonaReq, UpsertChatOutcomeReq,
+    default_card_action_type, default_persona_avatar, default_routing_mode, derive_initials,
+    is_valid_card_action_type, is_valid_card_status, is_valid_outcome_status,
+    is_valid_persona_id, is_valid_persona_runtime, is_valid_persona_status, is_valid_routing_mode,
+    normalize_and_validate_cron_expr, normalize_and_validate_event_subscriptions,
+    normalize_persona_avatar, CreatePersonaReq, NewActionCard, TeamActionCardRecord,
+    TeamChatOutcomeRecord, TeamMessageRecord, TeamPersonaRecord, TeamTriggerRecord, TeamTurnRoute,
+    UpdatePersonaReq, UpsertChatOutcomeReq,
 };
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -17,7 +18,7 @@ use uuid::Uuid;
 const MAX_TEAM_MESSAGES: i64 = 200;
 const MAX_TRIGGERS_PER_PERSONA: i64 = 200;
 
-const PERSONA_SELECT_COLS: &str = "id, name, role, initials, accent, status, system_prompt, enabled, schedule_minutes, sources_json, last_run_at, is_builtin, runtime, agent_id, model, last_error, avatar, cron_expr, event_subscriptions_json";
+const PERSONA_SELECT_COLS: &str = "id, name, role, initials, accent, status, system_prompt, enabled, schedule_minutes, sources_json, last_run_at, is_builtin, runtime, agent_id, model, last_error, avatar, cron_expr, event_subscriptions_json, routing_mode";
 const CARD_SELECT_COLS: &str = "id, message_id, kind, ref_code, title, summary, tags_json, suggested_prompt, context_item_json, status, started_chat_id, created_at, updated_at, action_type, action_label, project_id, branch, use_worktree, agent_id, model, url, target_chat_id";
 const TRIGGER_SELECT_COLS: &str = "id, persona_id, source, event, payload_json, dedupe_key, status, error, message_id, created_at, started_at, finished_at";
 
@@ -148,8 +149,14 @@ pub fn init_team_tables(conn: &Connection) -> Result<(), String> {
         "event_subscriptions_json",
         "TEXT NOT NULL DEFAULT '[]'",
     )?;
+    ensure_team_column(
+        conn,
+        "team_personas",
+        "routing_mode",
+        "TEXT NOT NULL DEFAULT 'auto'",
+    )?;
 
-    // Team message trace migrations
+    // Team message trace & routing migrations
     ensure_team_column(
         conn,
         "team_messages",
@@ -162,6 +169,7 @@ pub fn init_team_tables(conn: &Connection) -> Result<(), String> {
         "thoughts_json",
         "TEXT NOT NULL DEFAULT '[]'",
     )?;
+    ensure_team_column(conn, "team_messages", "route_json", "TEXT")?;
 
     // Rich action card migrations
     ensure_team_column(
@@ -250,6 +258,11 @@ fn row_to_persona(r: &rusqlite::Row<'_>) -> rusqlite::Result<TeamPersonaRecord> 
         .unwrap_or_else(|| "[]".to_string());
     let event_subscriptions: Vec<String> =
         serde_json::from_str(&event_subscriptions_json).unwrap_or_default();
+    let routing_mode: String = r
+        .get::<_, Option<String>>(19)?
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| is_valid_routing_mode(s))
+        .unwrap_or_else(default_routing_mode);
     Ok(TeamPersonaRecord {
         id: r.get(0)?,
         name: r.get(1)?,
@@ -271,6 +284,7 @@ fn row_to_persona(r: &rusqlite::Row<'_>) -> rusqlite::Result<TeamPersonaRecord> 
         last_error: r.get(15)?,
         cron_expr,
         event_subscriptions,
+        routing_mode,
     })
 }
 
@@ -411,6 +425,19 @@ pub fn create_persona(db: &Database, req: CreatePersonaReq) -> Result<TeamPerson
         ));
     }
 
+    let routing_mode = req
+        .routing_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_else(default_routing_mode);
+    if !is_valid_routing_mode(&routing_mode) {
+        return Err(format!(
+            "Invalid routing_mode '{routing_mode}': expected 'auto' or 'pinned'"
+        ));
+    }
+
     let agent_id = if runtime == "acp" {
         clean_opt_str(req.agent_id)
     } else {
@@ -489,8 +516,8 @@ pub fn create_persona(db: &Database, req: CreatePersonaReq) -> Result<TeamPerson
     db.with_conn(|conn| {
         conn.execute(
             "INSERT INTO team_personas
-             (id, name, role, initials, accent, status, system_prompt, enabled, schedule_minutes, sources_json, last_run_at, is_builtin, sort_order, created_at, updated_at, runtime, agent_id, model, cursor_session_id, last_error, avatar, cron_expr, event_subscriptions_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, 0, 100, ?11, ?11, ?12, ?13, ?14, NULL, NULL, ?15, ?16, ?17)",
+             (id, name, role, initials, accent, status, system_prompt, enabled, schedule_minutes, sources_json, last_run_at, is_builtin, sort_order, created_at, updated_at, runtime, agent_id, model, cursor_session_id, last_error, avatar, cron_expr, event_subscriptions_json, routing_mode)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, 0, 100, ?11, ?11, ?12, ?13, ?14, NULL, NULL, ?15, ?16, ?17, ?18)",
             params![
                 id,
                 name,
@@ -509,6 +536,7 @@ pub fn create_persona(db: &Database, req: CreatePersonaReq) -> Result<TeamPerson
                 avatar,
                 cron_expr,
                 event_subscriptions_json,
+                routing_mode,
             ],
         )
         .map_err(|e| format!("insert team persona: {e}"))?;
@@ -536,6 +564,7 @@ pub fn create_persona(db: &Database, req: CreatePersonaReq) -> Result<TeamPerson
         last_error: None,
         cron_expr,
         event_subscriptions,
+        routing_mode,
     })
 }
 
@@ -592,6 +621,18 @@ pub fn update_persona(
     };
     let validated_event_subscriptions = match req.event_subscriptions {
         Some(subs) => Some(normalize_and_validate_event_subscriptions(subs)?),
+        None => None,
+    };
+    let explicit_routing_mode = match req.routing_mode {
+        Some(rm) => {
+            let norm = rm.trim().to_ascii_lowercase();
+            if !is_valid_routing_mode(&norm) {
+                return Err(format!(
+                    "Invalid routing_mode '{norm}': expected 'auto' or 'pinned'"
+                ));
+            }
+            Some(norm)
+        }
         None => None,
     };
 
@@ -654,6 +695,9 @@ pub fn update_persona(
         if let Some(subs) = validated_event_subscriptions {
             cur.event_subscriptions = subs;
         }
+        if let Some(routing_mode) = explicit_routing_mode {
+            cur.routing_mode = routing_mode;
+        }
 
         let runtime_changed = prev_runtime != cur.runtime;
 
@@ -688,7 +732,7 @@ pub fn update_persona(
                      runtime = ?11, agent_id = ?12, model = ?13,
                      cursor_session_id = CASE WHEN ?14 = 1 THEN NULL ELSE cursor_session_id END,
                      avatar = ?15, cron_expr = ?16, event_subscriptions_json = ?17,
-                     updated_at = ?18
+                     routing_mode = ?18, updated_at = ?19
                  WHERE id = ?1",
                 params![
                     cur.id,
@@ -708,6 +752,7 @@ pub fn update_persona(
                     cur.avatar,
                     cur.cron_expr,
                     event_subscriptions_json,
+                    cur.routing_mode,
                     now,
                 ],
             )
@@ -720,7 +765,7 @@ pub fn update_persona(
                      runtime = ?10, agent_id = ?11, model = ?12,
                      cursor_session_id = CASE WHEN ?13 = 1 THEN NULL ELSE cursor_session_id END,
                      avatar = ?14, cron_expr = ?15, event_subscriptions_json = ?16,
-                     updated_at = ?17
+                     routing_mode = ?17, updated_at = ?18
                  WHERE id = ?1",
                 params![
                     cur.id,
@@ -739,6 +784,7 @@ pub fn update_persona(
                     cur.avatar,
                     cur.cron_expr,
                     event_subscriptions_json,
+                    cur.routing_mode,
                     now,
                 ],
             )
@@ -875,9 +921,9 @@ pub fn list_messages(db: &Database) -> Result<Vec<TeamMessageRecord>, String> {
     db.with_conn(|conn| {
         let mut msg_stmt = conn
             .prepare(
-                "SELECT id, author_kind, persona_id, text, created_at, tool_calls_json, thoughts_json
+                "SELECT id, author_kind, persona_id, text, created_at, tool_calls_json, thoughts_json, route_json
                  FROM (
-                     SELECT id, author_kind, persona_id, text, created_at, tool_calls_json, thoughts_json, rowid AS rid
+                     SELECT id, author_kind, persona_id, text, created_at, tool_calls_json, thoughts_json, route_json, rowid AS rid
                      FROM team_messages
                      ORDER BY created_at DESC, rowid DESC
                      LIMIT ?1
@@ -886,12 +932,14 @@ pub fn list_messages(db: &Database) -> Result<Vec<TeamMessageRecord>, String> {
             )
             .map_err(|e| e.to_string())?;
 
+        #[allow(clippy::type_complexity)]
         let raw_msgs: Vec<(
             String,
             String,
             Option<String>,
             String,
             String,
+            Option<String>,
             Option<String>,
             Option<String>,
         )> = msg_stmt
@@ -904,6 +952,7 @@ pub fn list_messages(db: &Database) -> Result<Vec<TeamMessageRecord>, String> {
                     r.get(4)?,
                     r.get(5)?,
                     r.get(6)?,
+                    r.get(7)?,
                 ))
             })
             .map_err(|e| e.to_string())?
@@ -932,7 +981,16 @@ pub fn list_messages(db: &Database) -> Result<Vec<TeamMessageRecord>, String> {
         let messages = raw_msgs
             .into_iter()
             .map(
-                |(id, author_kind, persona_id, text, created_at, tool_calls_json, thoughts_json)| {
+                |(
+                    id,
+                    author_kind,
+                    persona_id,
+                    text,
+                    created_at,
+                    tool_calls_json,
+                    thoughts_json,
+                    route_json,
+                )| {
                     let action_card = cards_by_msg.remove(&id);
                     let tool_calls: Vec<ToolCallRecord> = tool_calls_json
                         .as_deref()
@@ -942,6 +1000,9 @@ pub fn list_messages(db: &Database) -> Result<Vec<TeamMessageRecord>, String> {
                         .as_deref()
                         .and_then(|s| serde_json::from_str(s).ok())
                         .unwrap_or_default();
+                    let route: Option<TeamTurnRoute> = route_json
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str(s).ok());
                     TeamMessageRecord {
                         id,
                         author_kind,
@@ -951,6 +1012,7 @@ pub fn list_messages(db: &Database) -> Result<Vec<TeamMessageRecord>, String> {
                         action_card,
                         tool_calls,
                         thoughts,
+                        route,
                     }
                 },
             )
@@ -967,7 +1029,16 @@ pub fn create_message(
     text: &str,
     card: Option<NewActionCard>,
 ) -> Result<TeamMessageRecord, String> {
-    create_message_with_trace(db, author_kind, persona_id, text, card, Vec::new(), Vec::new())
+    create_message_full(
+        db,
+        author_kind,
+        persona_id,
+        text,
+        card,
+        Vec::new(),
+        Vec::new(),
+        None,
+    )
 }
 
 pub fn create_message_with_trace(
@@ -979,15 +1050,39 @@ pub fn create_message_with_trace(
     tool_calls: Vec<ToolCallRecord>,
     thoughts: Vec<String>,
 ) -> Result<TeamMessageRecord, String> {
+    create_message_full(
+        db,
+        author_kind,
+        persona_id,
+        text,
+        card,
+        tool_calls,
+        thoughts,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn create_message_full(
+    db: &Database,
+    author_kind: &str,
+    persona_id: Option<&str>,
+    text: &str,
+    card: Option<NewActionCard>,
+    tool_calls: Vec<ToolCallRecord>,
+    thoughts: Vec<String>,
+    route: Option<TeamTurnRoute>,
+) -> Result<TeamMessageRecord, String> {
     let now = Utc::now().to_rfc3339();
     let msg_id = format!("team-msg-{}", Uuid::new_v4());
     let tool_calls_json = serde_json::to_string(&tool_calls).unwrap_or_else(|_| "[]".to_string());
     let thoughts_json = serde_json::to_string(&thoughts).unwrap_or_else(|_| "[]".to_string());
+    let route_json = route.as_ref().and_then(|r| serde_json::to_string(r).ok());
 
     db.with_conn(|conn| {
         conn.execute(
-            "INSERT INTO team_messages (id, author_kind, persona_id, text, created_at, tool_calls_json, thoughts_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO team_messages (id, author_kind, persona_id, text, created_at, tool_calls_json, thoughts_json, route_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 msg_id,
                 author_kind,
@@ -995,7 +1090,8 @@ pub fn create_message_with_trace(
                 text,
                 now,
                 tool_calls_json,
-                thoughts_json
+                thoughts_json,
+                route_json
             ],
         )
         .map_err(|e| format!("insert team message: {e}"))?;
@@ -1079,6 +1175,7 @@ pub fn create_message_with_trace(
             action_card,
             tool_calls,
             thoughts,
+            route,
         })
     })
 }
@@ -2394,5 +2491,193 @@ mod tests {
             },
         )
         .is_err());
+    }
+
+    #[test]
+    fn test_routing_mode_crud_and_route_json_migration_persistence() {
+        let db = Database::open_in_memory().unwrap();
+
+        // Reject invalid routing_mode on create
+        assert!(create_persona(
+            &db,
+            CreatePersonaReq {
+                name: "Bad Router".into(),
+                role: "Ops".into(),
+                routing_mode: Some("turbo".into()),
+                ..Default::default()
+            },
+        )
+        .is_err());
+
+        // Default routing_mode is "auto"
+        let auto_bot = create_persona(
+            &db,
+            CreatePersonaReq {
+                name: "Auto Bot".into(),
+                role: "Ops".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(auto_bot.routing_mode, "auto");
+        assert_eq!(
+            get_persona(&db, &auto_bot.id).unwrap().unwrap().routing_mode,
+            "auto"
+        );
+
+        // Explicit routing_mode trimmed + lowercased
+        let pinned_bot = create_persona(
+            &db,
+            CreatePersonaReq {
+                name: "Pinned Bot".into(),
+                role: "Eng".into(),
+                routing_mode: Some("  Pinned  ".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(pinned_bot.routing_mode, "pinned");
+        assert_eq!(
+            list_personas(&db)
+                .unwrap()
+                .iter()
+                .find(|p| p.id == pinned_bot.id)
+                .unwrap()
+                .routing_mode,
+            "pinned"
+        );
+
+        // Update routing_mode without status change (else SQL branch)
+        let switched = update_persona(
+            &db,
+            &pinned_bot.id,
+            UpdatePersonaReq {
+                routing_mode: Some("auto".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(switched.routing_mode, "auto");
+
+        // Update routing_mode WITH status/enabled change (if update_status SQL branch)
+        let repinned = update_persona(
+            &db,
+            &pinned_bot.id,
+            UpdatePersonaReq {
+                routing_mode: Some("pinned".into()),
+                enabled: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(repinned.routing_mode, "pinned");
+        assert!(!repinned.enabled);
+
+        // Omitting routing_mode preserves existing value
+        let preserved = update_persona(
+            &db,
+            &pinned_bot.id,
+            UpdatePersonaReq {
+                role: Some("Staff Eng".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(preserved.routing_mode, "pinned");
+
+        // Reject invalid routing_mode on update
+        assert!(update_persona(
+            &db,
+            &pinned_bot.id,
+            UpdatePersonaReq {
+                routing_mode: Some("manual".into()),
+                ..Default::default()
+            },
+        )
+        .is_err());
+
+        // Persist & hydrate TeamTurnRoute via create_message_full
+        let route = TeamTurnRoute {
+            intent: "deep_reasoning".into(),
+            agent_id: Some("claude".into()),
+            model: Some("opus".into()),
+            reason: "Architecture trade-off analysis".into(),
+            source: "llm".into(),
+        };
+        let routed_msg = create_message_full(
+            &db,
+            "persona",
+            Some(&auto_bot.id),
+            "Here is the architecture breakdown.",
+            None,
+            Vec::new(),
+            vec!["Comparing approaches".into()],
+            Some(route.clone()),
+        )
+        .unwrap();
+        assert_eq!(routed_msg.route.as_ref(), Some(&route));
+
+        let plain_msg = create_message(&db, "user", Some(&auto_bot.id), "Thanks!", None).unwrap();
+        assert_eq!(plain_msg.route, None);
+
+        let listed = list_messages(&db).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].route.as_ref(), Some(&route));
+        assert_eq!(listed[1].route, None);
+
+        // Idempotent migration on legacy DB missing routing_mode and route_json
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "
+            CREATE TABLE team_personas (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                role TEXT NOT NULL,
+                initials TEXT NOT NULL,
+                accent TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'online',
+                system_prompt TEXT NOT NULL DEFAULT '',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                schedule_minutes INTEGER NOT NULL DEFAULT 0,
+                sources_json TEXT NOT NULL DEFAULT '[\"linear\",\"chats\"]',
+                last_run_at TEXT,
+                is_builtin INTEGER NOT NULL DEFAULT 0,
+                sort_order INTEGER NOT NULL DEFAULT 100,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE team_messages (
+                id TEXT PRIMARY KEY,
+                author_kind TEXT NOT NULL,
+                persona_id TEXT,
+                text TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            INSERT INTO team_personas (id, name, role, initials, accent, status, system_prompt, enabled, schedule_minutes, sources_json, is_builtin, sort_order, created_at, updated_at)
+            VALUES ('legacy-router-1', 'Legacy', 'Ops', 'LG', '#5e6ad2', 'idle', '', 1, 0, '[]', 0, 100, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+            INSERT INTO team_messages (id, author_kind, persona_id, text, created_at)
+            VALUES ('legacy-router-msg-1', 'persona', 'legacy-router-1', 'Old reply', '2026-01-01T00:00:00Z');
+            ",
+        )
+        .unwrap();
+
+        init_team_tables(&conn).unwrap();
+        init_team_tables(&conn).unwrap();
+
+        let p = get_persona_on_conn(&conn, "legacy-router-1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(p.routing_mode, "auto");
+        let route_json: Option<String> = conn
+            .query_row(
+                "SELECT route_json FROM team_messages WHERE id = 'legacy-router-msg-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(route_json, None);
     }
 }

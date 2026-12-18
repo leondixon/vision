@@ -29,6 +29,7 @@ import {
   mapPersona,
   mapToolCall,
   mapTrigger,
+  mapTurnRoute,
   normalizeRemoteUrl,
   postAsPersona,
   resolveTeamTarget,
@@ -875,6 +876,14 @@ class TeamStore {
         this.setLiveStream({ ...stream, thoughts: [...stream.thoughts, ev.thought] });
         return;
       }
+      case 'team_stream_route': {
+        if (typeof ev.persona_id !== 'string') return;
+        const route = mapTurnRoute(ev.route);
+        if (!route) return;
+        const stream = this.streamFor(ev.persona_id, ev.trigger_id);
+        this.setLiveStream({ ...stream, route });
+        return;
+      }
       case 'team_reset': {
         this.liveStreams = {};
         void this.refresh();
@@ -894,7 +903,7 @@ class TeamStore {
     const triggerId = typeof rawTriggerId === 'string' ? rawTriggerId : '';
     const existing = this.liveStreams[personaId];
     if (existing && existing.triggerId === triggerId) return existing;
-    return { personaId, triggerId, text: '', toolCalls: [], thoughts: [], startedAt: Date.now() };
+    return { personaId, triggerId, text: '', toolCalls: [], thoughts: [], route: null, startedAt: Date.now() };
   }
 
   private setLiveStream(stream: TeamLiveStream) {

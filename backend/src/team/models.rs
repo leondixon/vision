@@ -6,6 +6,14 @@ pub fn default_persona_runtime() -> String {
     "llm".to_string()
 }
 
+pub fn default_routing_mode() -> String {
+    "auto".to_string()
+}
+
+pub fn is_valid_routing_mode(s: &str) -> bool {
+    matches!(s, "auto" | "pinned")
+}
+
 pub fn default_card_kind() -> String {
     "chat".to_string()
 }
@@ -51,6 +59,8 @@ pub struct TeamPersonaRecord {
     pub cron_expr: Option<String>,
     #[serde(default)]
     pub event_subscriptions: Vec<String>,
+    #[serde(default = "default_routing_mode")]
+    pub routing_mode: String, // "auto" | "pinned"
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -88,6 +98,17 @@ pub struct TeamActionCardRecord {
     pub updated_at: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TeamTurnRoute {
+    pub intent: String, // "quick_chat" | "tool_action" | "deep_reasoning" | "delegate_work" | "pinned"
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    pub reason: String,
+    pub source: String, // "llm" | "heuristic" | "pinned"
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TeamMessageRecord {
     pub id: String,
@@ -100,6 +121,8 @@ pub struct TeamMessageRecord {
     pub tool_calls: Vec<ToolCallRecord>,
     #[serde(default)]
     pub thoughts: Vec<String>,
+    #[serde(default)]
+    pub route: Option<TeamTurnRoute>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -166,6 +189,8 @@ pub struct CreatePersonaReq {
     pub cron_expr: Option<String>,
     #[serde(default)]
     pub event_subscriptions: Option<Vec<String>>,
+    #[serde(default)]
+    pub routing_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -190,6 +215,8 @@ pub struct UpdatePersonaReq {
     pub cron_expr: Option<Option<String>>,
     #[serde(default)]
     pub event_subscriptions: Option<Vec<String>>,
+    #[serde(default)]
+    pub routing_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -447,6 +474,12 @@ pub enum TeamWsEvent {
         persona_id: String,
         trigger_id: String,
         thought: String,
+    },
+    #[serde(rename = "team_stream_route")]
+    StreamRoute {
+        persona_id: String,
+        trigger_id: String,
+        route: TeamTurnRoute,
     },
     #[serde(rename = "team_reset")]
     Reset,

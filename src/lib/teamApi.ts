@@ -6,6 +6,7 @@ import type {
   PersonaBuilderChatInput,
   PersonaBuilderChatResponse,
   PersonaBuilderDraft,
+  PersonaRoutingMode,
   PersonaRuntime,
   PostAsPersonaInput,
   TeamActionCard,
@@ -19,6 +20,7 @@ import type {
   TeamConnectionTestResult,
   TeamMessage,
   TeamPersona,
+  TeamTurnRoute,
   TeamState,
   TeamTrigger,
   TeamTriggerStatus,
@@ -138,6 +140,21 @@ function mapRuntime(v: unknown): PersonaRuntime {
   return v === 'acp' || v === 'cursor' ? v : 'llm';
 }
 
+function mapRoutingMode(v: unknown): PersonaRoutingMode {
+  return v === 'pinned' ? 'pinned' : 'auto';
+}
+
+export function mapTurnRoute(raw: any): TeamTurnRoute | null {
+  if (!raw || typeof raw !== 'object' || typeof raw.intent !== 'string') return null;
+  return {
+    intent: raw.intent,
+    agentId: optStr(raw.agent_id),
+    model: optStr(raw.model),
+    reason: typeof raw.reason === 'string' ? raw.reason : '',
+    source: typeof raw.source === 'string' ? raw.source : ''
+  };
+}
+
 function mapActionType(v: unknown): TeamCardActionType {
   return v === 'open_chat' || v === 'open_url' || v === 'confirm' ? v : 'start_chat';
 }
@@ -162,6 +179,7 @@ export function mapPersona(raw: any): TeamPersona {
     runtime: mapRuntime(raw.runtime),
     agentId: optStr(raw.agent_id),
     model: optStr(raw.model),
+    routingMode: mapRoutingMode(raw.routing_mode),
     workspaceDir: typeof raw.workspace_dir === 'string' ? raw.workspace_dir : '',
     lastError: optStr(raw.last_error)
   };
@@ -232,7 +250,8 @@ export function mapMessage(raw: any): TeamMessage {
     createdAt,
     actionCard: raw.action_card ? mapCard(raw.action_card) : null,
     toolCalls: mapToolCalls(raw.tool_calls),
-    thoughts: strArray(raw.thoughts)
+    thoughts: strArray(raw.thoughts),
+    route: mapTurnRoute(raw.route)
   };
 }
 
@@ -278,6 +297,7 @@ function personaBody(input: Partial<UpsertPersonaInput>): Record<string, unknown
   if (input.runtime !== undefined) body.runtime = input.runtime;
   if (input.agentId !== undefined) body.agent_id = input.agentId;
   if (input.model !== undefined) body.model = input.model;
+  if (input.routingMode !== undefined) body.routing_mode = input.routingMode;
   return body;
 }
 

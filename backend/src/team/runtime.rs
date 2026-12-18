@@ -5,7 +5,8 @@ use crate::swarm::backends::{cursor, TurnRequest};
 use crate::swarm::types::BackendKind;
 use crate::team::db as team_db;
 use crate::team::models::{
-    NewActionCard, TeamMessageRecord, TeamPersonaRecord, TeamTriggerRecord, TeamWsEvent,
+    NewActionCard, TeamMessageRecord, TeamPersonaRecord, TeamTriggerRecord, TeamTurnRoute,
+    TeamWsEvent,
 };
 use crate::team::runner::TeamRunner;
 use crate::ws::ServerEvent;
@@ -143,12 +144,122 @@ fn truncate_chars(s: &str, max: usize) -> String {
     }
 }
 
+/// Resolves the model/agent route for a persona turn using `crate::team::router::route_turn`.
+pub async fn resolve_turn_route(
+    state: &AppState,
+    runner: &TeamRunner,
+    persona: &TeamPersonaRecord,
+    batch: &[TeamTriggerRecord],
+) -> TeamTurnRoute {
+    let is_pinned = persona.routing_mode.eq_ignore_ascii_case("pinned");
+    let event = batch
+        .first()
+        .map(|t| t.event.as_str())
+        .unwrap_or("");
+    let trigger_source = batch
+        .first()
+        .map(|t| t.source.as_str())
+        .unwrap_or("manual");
+    let enabled_agents: Vec<AgentConfig> = state
+        .agents
+        .list()
+        .into_iter()
+        .filter(|a| a.enabled)
+        .collect();
+
+    let mut decision = crate::team::router::route_turn(
+        runner.http_client(),
+        runner.allow_external_llm(),
+        persona,
+        event,
+        trigger_source,
+        &enabled_agents,
+        is_pinned,
+    )
+    .await;
+
+    // When an `llm` bot runs with `allow_external_llm == false`, it falls back to local `run_llm_turn`,
+    // so clear ACP agent/model fields rather than displaying an unused ACP pick on the reply pill.
+    if persona.runtime == "llm" && !runner.allow_external_llm() {
+        decision.agent_id = None;
+        decision.model = None;
+    }
+
+    TeamTurnRoute {
+        intent: decision.intent,
+        agent_id: decision.agent_id,
+        model: decision.model,
+        reason: decision.reason,
+        source: decision.source,
+    }
+}
+
+/// Returns an optional execution hint for the resolved route.
+fn resolve_route_hint(route: &TeamTurnRoute) -> Option<&'static str> {
+    crate::team::router::intent_prompt_hint(&route.intent)
+}
+
+fn format_runner_working_detail(
+    persona: &TeamPersonaRecord,
+    route: &TeamTurnRoute,
+    allow_external_llm: bool,
+) -> String {
+    let effective_agent: Option<&str> = match persona.runtime.as_str() {
+        "acp" => Some(
+            route
+                .agent_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    persona
+                        .agent_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or("acp"),
+        ),
+        "cursor" => Some("cursor"),
+        _ if allow_external_llm => route
+            .agent_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        _ => None,
+    };
+
+    let effective_model: Option<&str> = route
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            if persona.runtime == "cursor" {
+                persona
+                    .model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            } else {
+                None
+            }
+        });
+
+    match (effective_agent, effective_model) {
+        (Some(agent), Some(model)) => format!("{} ({agent}/{model}) is working...", persona.name),
+        (Some(agent), None) => format!("{} ({agent}) is working...", persona.name),
+        (None, _) => format!("{} is thinking...", persona.name),
+    }
+}
+
 /// Builds the single user-message prompt envelope for an `acp` or `cursor` persona turn.
 /// Supports both a single trigger and a coalesced batch of queued triggers.
 pub fn build_prompt_envelope(
     persona: &TeamPersonaRecord,
     batch: &[TeamTriggerRecord],
     recent_messages: &[TeamMessageRecord],
+    route_hint: Option<&str>,
 ) -> String {
     let mut out = String::new();
     if let Some(first) = batch.first() {
@@ -223,6 +334,10 @@ pub fn build_prompt_envelope(
         );
     } else {
         out.push_str("Read INSTRUCTIONS.md and MEMORY.md before acting. Reply NO_REPLY to stay silent.");
+    }
+    if let Some(hint) = route_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push('\n');
+        out.push_str(hint);
     }
     out
 }
@@ -312,20 +427,24 @@ pub async fn execute_trigger_batch(
             }));
     }
 
-    let fallback_acp_agent = if persona.runtime == "llm" && runner.allow_external_llm() {
-        resolve_default_acp_agent_id(&state)
-    } else {
-        None
-    };
+    let primary_trigger_id = batch
+        .first()
+        .map(|t| t.id.clone())
+        .unwrap_or_else(|| format!("trg_{}", uuid::Uuid::new_v4()));
 
-    let initial_detail = match persona.runtime.as_str() {
-        "acp" => format!("{} ({}) is working...", persona.name, persona.agent_id.as_deref().unwrap_or("acp")),
-        "cursor" => format!("{} (cursor) is working...", persona.name),
-        _ => match fallback_acp_agent.as_deref() {
-            Some(aid) => format!("{} ({aid}) is working...", persona.name),
-            None => format!("{} is thinking...", persona.name),
-        },
-    };
+    let route = resolve_turn_route(&state, &runner, &persona, &batch).await;
+    let route_hint = resolve_route_hint(&route);
+
+    state
+        .events
+        .publish(ServerEvent::Team(TeamWsEvent::StreamRoute {
+            persona_id: persona_id.clone(),
+            trigger_id: primary_trigger_id,
+            route: route.clone(),
+        }));
+
+    let initial_detail =
+        format_runner_working_detail(&persona, &route, runner.allow_external_llm());
     state
         .events
         .publish(ServerEvent::Team(TeamWsEvent::RunnerStatus {
@@ -353,14 +472,57 @@ pub async fn execute_trigger_batch(
     });
 
     let turn_result = match persona.runtime.as_str() {
-        "acp" => run_acp_turn(&state, &runner, &persona, &batch, inner_cancel_rx, None).await,
-        "cursor" => run_cursor_persona_turn(&state, &runner, &persona, &batch, inner_cancel_rx).await,
-        _ => match fallback_acp_agent {
-            Some(aid) => {
-                run_acp_turn(&state, &runner, &persona, &batch, inner_cancel_rx, Some(aid)).await
+        "acp" => {
+            run_acp_turn(
+                &state,
+                &runner,
+                &persona,
+                &batch,
+                inner_cancel_rx,
+                route.agent_id.clone(),
+                route.model.clone(),
+                route_hint,
+            )
+            .await
+        }
+        "cursor" => {
+            run_cursor_persona_turn(
+                &state,
+                &runner,
+                &persona,
+                &batch,
+                inner_cancel_rx,
+                route.model.clone(),
+                route_hint,
+            )
+            .await
+        }
+        _ => {
+            let routed_acp_agent = if runner.allow_external_llm() {
+                route
+                    .agent_id
+                    .clone()
+                    .or_else(|| resolve_default_acp_agent_id(&state))
+            } else {
+                None
+            };
+            match routed_acp_agent {
+                Some(aid) => {
+                    run_acp_turn(
+                        &state,
+                        &runner,
+                        &persona,
+                        &batch,
+                        inner_cancel_rx,
+                        Some(aid),
+                        route.model.clone(),
+                        route_hint,
+                    )
+                    .await
+                }
+                None => run_llm_turn(&state, &runner, &persona, &batch, inner_cancel_rx).await,
             }
-            None => run_llm_turn(&state, &runner, &persona, &batch, inner_cancel_rx).await,
-        },
+        }
     };
 
     watcher_handle.abort();
@@ -396,7 +558,7 @@ pub async fn execute_trigger_batch(
 
                 let allow_post = !outcome.suppress_cardless_schedule || card.is_some();
                 if allow_post {
-                    if let Ok(msg) = team_db::create_message_with_trace(
+                    if let Ok(msg) = team_db::create_message_full(
                         &state.db,
                         "persona",
                         Some(&persona_id),
@@ -404,6 +566,7 @@ pub async fn execute_trigger_batch(
                         card,
                         outcome.tool_calls,
                         outcome.thoughts,
+                        Some(route.clone()),
                     ) {
                         final_message_id = Some(msg.id.clone());
                         state
@@ -537,6 +700,7 @@ async fn run_llm_turn(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_acp_turn(
     state: &AppState,
     runner: &TeamRunner,
@@ -544,8 +708,14 @@ async fn run_acp_turn(
     batch: &[TeamTriggerRecord],
     cancel_rx: oneshot::Receiver<()>,
     agent_id_override: Option<String>,
+    model_override: Option<String>,
+    route_hint: Option<&str>,
 ) -> Result<TurnOutcome, String> {
     let agent_id = agent_id_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
         .or_else(|| {
             persona
                 .agent_id
@@ -556,12 +726,36 @@ async fn run_acp_turn(
         })
         .ok_or_else(|| "ACP persona requires a configured agent_id".to_string())?;
 
+    let same_agent_as_persona = persona
+        .agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        == Some(agent_id.as_str());
+    let effective_model = model_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            if same_agent_as_persona {
+                persona
+                    .model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            } else {
+                None
+            }
+        });
+
     let ws_path = runner.workspace_dir_for(&persona.id)?;
     let recent_messages = filter_messages_for_persona(
         team_db::list_messages(&state.db).unwrap_or_default(),
         &persona.id,
     );
-    let envelope = build_prompt_envelope(persona, batch, &recent_messages);
+    let envelope = build_prompt_envelope(persona, batch, &recent_messages, route_hint);
     let primary_trigger_id = batch
         .first()
         .map(|t| t.id.clone())
@@ -574,7 +768,7 @@ async fn run_acp_turn(
         chat_id: chat_id.clone(),
         role: "user".to_string(),
         content: envelope,
-        model: persona.model.clone(),
+        model: effective_model.clone(),
         attachments: Vec::new(),
         thoughts: Vec::new(),
         tool_calls: Vec::new(),
@@ -586,7 +780,7 @@ async fn run_acp_turn(
     let req = AcpTurnRequest {
         chat_id,
         agent_id,
-        model: persona.model.clone(),
+        model: effective_model,
         project: None,
         workspace_override: Some(ws_path),
         branch: None,
@@ -674,12 +868,15 @@ async fn run_acp_turn(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_cursor_persona_turn(
     state: &AppState,
     runner: &TeamRunner,
     persona: &TeamPersonaRecord,
     batch: &[TeamTriggerRecord],
     cancel_rx: oneshot::Receiver<()>,
+    model_override: Option<String>,
+    route_hint: Option<&str>,
 ) -> Result<TurnOutcome, String> {
     let ws_path = runner.workspace_dir_for(&persona.id)?;
     let ws_str = ws_path.to_string_lossy().to_string();
@@ -695,16 +892,22 @@ async fn run_cursor_persona_turn(
         team_db::list_messages(&state.db).unwrap_or_default(),
         &persona.id,
     );
-    let envelope = build_prompt_envelope(persona, batch, &recent_messages);
+    let envelope = build_prompt_envelope(persona, batch, &recent_messages, route_hint);
     let cursor_session_id = team_db::get_cursor_session_id(&state.db, &persona.id)
         .ok()
         .flatten();
 
-    let raw_model = persona
-        .model
+    let raw_model = model_override
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        .or_else(|| {
+            persona
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or("grok");
     let model = if raw_model.starts_with("cursor:") {
         raw_model.to_string()
@@ -790,6 +993,7 @@ mod tests {
             last_error: None,
             cron_expr: None,
             event_subscriptions: vec![],
+            routing_mode: "auto".into(),
         }
     }
 
@@ -821,7 +1025,7 @@ mod tests {
             started_at: None,
             finished_at: None,
         };
-        let env = build_prompt_envelope(&persona, &[trg], &[]);
+        let env = build_prompt_envelope(&persona, &[trg], &[], None);
         assert!(env.contains("[clankers-team-trigger id=trg_123 persona=ops source=webhook at=2026-12-15T00:00:00Z]"));
         assert!(env.contains("event: Deploy failed"));
         assert!(env.contains("(truncated)"));
@@ -845,7 +1049,7 @@ mod tests {
             started_at: None,
             finished_at: None,
         };
-        let env = build_prompt_envelope(&persona, &[trg], &[]);
+        let env = build_prompt_envelope(&persona, &[trg], &[], None);
         assert!(env.contains("event: Say hi to product manager"));
         assert!(env.contains("The user is chatting with you directly"));
         assert!(env.contains("clankers grok-bot"));
@@ -893,6 +1097,7 @@ mod tests {
                 action_card: None,
                 tool_calls: vec![],
                 thoughts: vec![],
+                route: None,
             }
         };
 
@@ -923,7 +1128,7 @@ mod tests {
             started_at: None,
             finished_at: None,
         };
-        let env = build_prompt_envelope(&persona, &[trg], &filtered);
+        let env = build_prompt_envelope(&persona, &[trg], &filtered, None);
         assert!(env.contains("- user: broadcast hello"));
         assert!(env.contains("- user: 1:1 question for ops"));
         assert!(env.contains("- ops: ops answer"));
@@ -1020,5 +1225,105 @@ mod tests {
         .unwrap();
         assert_eq!(tc_json["type"], "team_stream_tool_call");
         assert_eq!(tc_json["tool_call"]["id"], "tc-9");
+
+        let route_json: serde_json::Value = serde_json::from_str(
+            &ServerEvent::Team(TeamWsEvent::StreamRoute {
+                persona_id: "ops".into(),
+                trigger_id: "trg_1".into(),
+                route: TeamTurnRoute {
+                    intent: "deep_reasoning".into(),
+                    agent_id: Some("claude".into()),
+                    model: Some("opus".into()),
+                    reason: "Architecture trade-off".into(),
+                    source: "llm".into(),
+                },
+            })
+            .to_ws_json()
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(route_json["type"], "team_stream_route");
+        assert_eq!(route_json["persona_id"], "ops");
+        assert_eq!(route_json["trigger_id"], "trg_1");
+        assert_eq!(route_json["route"]["intent"], "deep_reasoning");
+        assert_eq!(route_json["route"]["agent_id"], "claude");
+        assert_eq!(route_json["route"]["model"], "opus");
+        assert_eq!(route_json["route"]["reason"], "Architecture trade-off");
+        assert_eq!(route_json["route"]["source"], "llm");
+        assert!(route_json.get("payload").is_none());
+    }
+
+    #[tokio::test]
+    async fn test_resolve_turn_route_prompt_hint_and_runner_detail() {
+        let db = crate::db::Database::open_in_memory().unwrap();
+        let agents = crate::agent_registry::AgentRegistry::open_in_temp().unwrap();
+        let state = AppState::new(db, agents, 0);
+        let runner = TeamRunner::new();
+        let _ = runner.http_client();
+
+        let mut persona = dummy_persona();
+        persona.model = Some("neon".into());
+        let trg = TeamTriggerRecord {
+            id: "trg_route".into(),
+            persona_id: "ops".into(),
+            source: "user".into(),
+            event: "Check Linear backlog".into(),
+            payload: None,
+            dedupe_key: None,
+            status: "running".into(),
+            error: None,
+            message_id: None,
+            created_at: "2026-12-18T00:00:00Z".into(),
+            started_at: None,
+            finished_at: None,
+        };
+
+        // Auto routing mode default route
+        persona.routing_mode = "auto".into();
+        let auto_route = resolve_turn_route(&state, &runner, &persona, &[trg.clone()]).await;
+        assert_eq!(auto_route.intent, "tool_action");
+        assert_eq!(auto_route.source, "heuristic");
+        assert_eq!(auto_route.agent_id.as_deref(), Some("mock"));
+        assert_eq!(auto_route.model.as_deref(), Some("neon"));
+
+        // Pinned routing mode
+        persona.routing_mode = "pinned".into();
+        let pinned_route = resolve_turn_route(&state, &runner, &persona, &[trg.clone()]).await;
+        assert_eq!(pinned_route.intent, "pinned");
+        assert_eq!(pinned_route.source, "pinned");
+        assert_eq!(pinned_route.agent_id.as_deref(), Some("mock"));
+        assert_eq!(pinned_route.model.as_deref(), Some("neon"));
+
+        // RunnerStatus detail includes agent_id/model when model is present
+        assert_eq!(
+            format_runner_working_detail(&persona, &auto_route, true),
+            "Ops (mock/neon) is working..."
+        );
+        let model_less = TeamTurnRoute {
+            intent: "tool_action".into(),
+            agent_id: Some("agy".into()),
+            model: None,
+            reason: "Default".into(),
+            source: "heuristic".into(),
+        };
+        assert_eq!(
+            format_runner_working_detail(&persona, &model_less, true),
+            "Ops (agy) is working..."
+        );
+        let mut llm_persona = persona.clone();
+        llm_persona.runtime = "llm".into();
+        assert_eq!(
+            format_runner_working_detail(&llm_persona, &model_less, false),
+            "Ops is thinking..."
+        );
+
+        // Prompt envelope appends optional route_hint
+        let env = build_prompt_envelope(
+            &persona,
+            &[trg],
+            &[],
+            Some("Routing note (quick_chat): Keep reply brief."),
+        );
+        assert!(env.ends_with("Routing note (quick_chat): Keep reply brief."));
     }
 }

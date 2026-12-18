@@ -4,6 +4,7 @@ pub mod builder;
 pub mod cron;
 pub mod db;
 pub mod models;
+pub mod router;
 pub mod routes;
 pub mod runner;
 pub mod runtime;
