@@ -1,6 +1,6 @@
 {
   "name": "clankers",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "type": "module",
   "description": "Roger desktop AI assistant built with Electron, Svelte 5, and Rust",
   "main": "electron/main.cjs",
