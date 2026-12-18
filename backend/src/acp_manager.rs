@@ -2200,7 +2200,7 @@ fn build_acp_prompt(
 ) -> String {
     let turns = llm::build_chat_history_turns(history, attachments_dir);
     let body = if sent_message_ids.is_empty() {
-        let mut parts = Vec::new();
+        let mut parts = vec![llm::HARNESS_CAPABILITIES_NOTE.to_string()];
         if let Some(proj) = project {
             let p = workspace_dir.to_string_lossy();
             if !p.trim().is_empty() {

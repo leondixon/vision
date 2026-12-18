@@ -18,28 +18,33 @@ Run `clankers clank models --all` first to see live availability across all quot
 
 | Lane | Backend & Model | Fallback |
 |---|---|---|
-| **UI & Design**: Claude Design boards, design system, components, pages, layout, styling, visual polish, Storybook | `--backend claude --model claude-opus-5-5 --effort high` | `--effort medium` for minor polish; never Gemini, never Sonnet |
+| **UI & Design**: components, pages, layout, styling, visual polish, Storybook | `--backend claude --model claude-opus-5-5 --effort high` | `--effort medium` for minor polish; never Gemini, never Sonnet |
 | Architecture, spec, domain modelling, riskiest core logic | `--backend claude --model claude-opus-5-5 --effort high` | `--backend agy --model gemini-4-carbon-high` (second opinion) |
-| Repo scouting, context gathering, impact analysis | `--backend agy --model gemini-4-neon-high` | `--backend agy --model gemini-4-hydrogen-high` for fan-out |
+| Repo scouting, context gathering, impact analysis, read-only audits | `--backend agy --model gemini-4-hydrogen-high` | `--backend agy --model gemini-4-neon-medium` (use `neon-high` only for deep cross-module synthesis) |
 | Backend & domain slices | `--backend agy --model gemini-4-neon-high` | `--backend claude --model claude-sonnet-5-5 --effort high` |
 | Non-visual frontend plumbing (BFF, hooks, API clients) | `--backend claude --model claude-sonnet-5-5 --effort high` | `--backend agy --model gemini-4-neon-high` |
-| Tests, boilerplate, scripts, mechanical edits, sharded fan-out (`--task`/`--n`) | `--backend agy --model gemini-4-hydrogen-medium` | `--backend agy --model gemini-4-hydrogen-high` |
+| Tests, boilerplate, scripts, screenshot capture, mechanical edits, sharded fan-out (`--task`/`--n`) | `--backend agy --model gemini-4-hydrogen-medium` | `--backend agy --model gemini-4-hydrogen-high` |
 | Hard multi-file / concurrency debugging | `--backend claude --model claude-opus-5-5 --effort high` | `--backend agy --model gemini-4-neon-high` → `-xhigh` |
 | **Review of Claude-written lanes** (security, edge cases, repo impact) | `--backend agy --model gemini-4-neon-high` | `gemini-4-neon-xhigh` or `gemini-4-carbon-high` |
 | **Review of Gemini-written lanes** (spec drift, contracts, structure) | `--backend claude --model claude-opus-5-5 --effort high` | `--backend claude --model claude-sonnet-5-5 --effort high` |
 
-- **Hard UI/Design rule:** Anything the user sees goes to **Claude Opus** (`--backend claude --model claude-opus-5-5 --effort high`). All design prototyping and design-system work goes through **Claude Design**. If Opus is out of quota with UI work remaining, stop the UI lanes and tell the user — never fall back to Gemini or Sonnet for UI.
+- **Use the routing table as defaults, not suggestions:** Do not default scouts, audits, scripts, or screenshot capture to Opus/Neon-high; route them to `hydrogen`/`neon-medium`, non-visual frontend plumbing to `sonnet`, and save `opus` for visual UI, architecture/specs, and Gemini-lane reviews.
+- **Hard UI/Design & Artifact stop rule:** Anything the user sees goes to **Claude Opus** (`--backend claude --model claude-opus-5-5 --effort high`). If a task requires accessing or editing **Claude Design artifacts** (`Artifact` tool), **stop immediately** before spawning workers and tell the user in chat that this work needs to be done in **Claude Desktop or Claude Code** (the `Artifact` tool does not exist in Roger/Clankers). Local browser testing works fine. If Opus is out of quota with UI work remaining, stop the UI lanes and tell the user — never fall back to Gemini or Sonnet for UI.
 - **Cross-family review rule:** Never review a lane with the same model family that wrote it.
 
-## 2. Plan & Launch
+## 2. Pre-flight, Right-Size & Launch
 
+0. **Mandatory pre-flight (before `clank init`):**
+   - **Right-size check (advisory):** For single-owner changes, ≤3 files, docs, copy, or screenshot capture, recommend handling it with a single agent (plus at most one cross-family review) instead of a multi-lane clank — proceed with `/clank` only if the user explicitly wants multi-model eyes. For multi-layer features, use the 5-worker contract-first shape as the default.
+   - **Sync base & clean tree:** Run `git fetch origin main` (and fast-forward/pin the base SHA) and include the exact base SHA in every worker brief. Require a clean working tree before using `--workspace share`.
+   - **Capability check:** Confirm required runtime tools/CLI auth (e.g. `linear` CLI, `Artifact` stop rule above) before spawning workers.
 1. Split independent work into 2–5 lanes with **strict one owner per file/package**. Do **not** print lane plan tables or live state updates in the main chat — Clankers renders a clickable **Open Clank** card in the chat so the user can open the Clank UI whenever they want to inspect live state.
 2. Create the clank (pass `--chat $CLANKERS_CHAT_ID` when in a chat so the UI links them):
    ```bash
    clankers clank init --title "<4-8 word goal>" [--chat <chat_id>] --json
    ```
    Export or pass `--clank <id>` on subsequent commands. (For >6 clankers across distinct areas, create area channels with `clankers clank channel create <area> --topic "..."`.)
-3. Spawn each lane with `clankers clank add` (use `--stdin` for multi-line briefs):
+3. Spawn each **author/scout** lane with `clankers clank add` (use `--stdin` for multi-line briefs). **Do NOT spawn reviewers at `t=0`** — spawn a fresh cross-family reviewer lazily when the first lane posts `[done]`, capped at 1–2 lanes per reviewer per wave (fresh reviewer per wave to prevent context snowball):
    ```bash
    clankers clank add <name> \
      --clank <id> \
@@ -47,11 +52,12 @@ Run `clankers clank models --all` first to see live availability across all quot
      --backend <claude|agy|cursor> --model <model> [--effort <tier>] \
      --workspace <share|inherit> \
      --stdin <<'EOF'
+   Base SHA: <git rev-parse --short HEAD>.
    You own <paths>. Do not edit <other paths>.
    Goal: <lane outcome>.
    Context: <pasted spec / constraints — clankers start fresh>.
    Checks: <test/lint command> must pass before reporting.
-   Done: @<reviewer> [done] <summary, branch, commit SHAs, workspace path, check output>.
+   Done: @coordinator [done] <summary, branch, real commit SHA from git rev-parse --short HEAD, workspace path, check output>.
    EOF
    ```
    - Parallel authors who edit/commit files: `--workspace share` (creates a git worktree sharing `.git` objects so reviewers on `inherit` can run `git show <sha>`).
@@ -74,8 +80,8 @@ Run `clankers clank models --all` first to see live availability across all quot
   ```
 - Inspect live progress with `clankers clank status --clank <id>` and `clankers clank read --clank <id> --since <N>`.
 - **Refer to earlier board posts by `#seq`** (`@reviewer check #4 and #6`) instead of copy-pasting long reports.
-- **`@name` is a wakeup doorbell, never a CC:** only tag the member(s) who need to act next.
-- **Cross-family review loop:** author posts `@<reviewer> [done] ...` → reviewer inspects via `git show <sha>` / `git diff` (never edits product files) and replies to `@<author>` with `file:line` issues → author fixes → repeat until reviewer posts `@coordinator [done] <lane> clean`.
+- **`@name` is a wakeup doorbell, never a CC:** only tag the member(s) who need to act next. In prose, summaries, or praise, refer to peers in backticks (`` `lane-1` ``), never `@lane-1`.
+- **Cross-family review loop (lazy, per-wave):** author posts `@coordinator [done] ... <real SHA>` → coordinator spawns a fresh cross-family reviewer (max 1–2 lanes per reviewer per wave) and posts `@<reviewer> check #<seq>` → reviewer inspects via `git show <sha>` / `git diff` (never edits product files) and replies to `@<author>` with `file:line` issues → author fixes → repeat until reviewer posts `@coordinator [done] <lane> clean`.
 - **Quota fallback:** on a `[quota]` alert, check `clankers clank models` and switch the waiting clanker in-place with `clankers clank model <name> <new-model> --reason "..."` — never `kill` and re-`add`.
 - **Integrate:** merge or cherry-pick reviewed commits in dependency order, run the repo's full checks on the integrated tree, and only then `clankers clank kill <lane>` (which deletes `share` worktrees).
 - **Finish:** post `[done] <summary>` with no `@` on the board (`clankers clank post --clank <id> "[done] <summary>"`) and summarize lanes, commits, and any decisions for the user. Never push unless the user asks.

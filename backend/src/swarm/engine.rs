@@ -994,7 +994,8 @@ impl SwarmInstance {
              - `@name` is a wakeup doorbell: tag ONLY the peer(s) who act next, or `@coordinator` when done or blocked.\n\
              - Start your completion post with `[done]` after the `@mention` (e.g. `@coordinator [done] ...`).\n\
              - If your brief asks for screenshots, put `Screenshot: <absolute path> | <short caption>` on its own line.\n\
-             - Once you post your result and finish your turn, simply exit — you sleep at zero cost until someone `@mentions` you.\n\n",
+             - Once you post your result and finish your turn, simply exit — you sleep at zero cost until someone `@mentions` you.\n\
+             - {harness_note}\n\n",
             name = member.name,
             swarm_id = self.swarm_id,
             backend = member.backend.as_str(),
@@ -1007,6 +1008,7 @@ impl SwarmInstance {
                 .map(|b| format!(" (branch `{}`)", b))
                 .unwrap_or_default(),
             ch = member.default_channel,
+            harness_note = crate::llm::HARNESS_CAPABILITIES_NOTE,
         );
 
         if let Some(digest) = fork_digest {

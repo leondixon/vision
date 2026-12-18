@@ -146,7 +146,7 @@ impl Database {
                 path TEXT NOT NULL,
                 color TEXT NOT NULL DEFAULT '#1884fc',
                 default_branch TEXT,
-                default_use_worktree INTEGER NOT NULL DEFAULT 0,
+                default_use_worktree INTEGER NOT NULL DEFAULT 1,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -280,7 +280,7 @@ impl Database {
             &conn,
             "projects",
             "default_use_worktree",
-            "INTEGER NOT NULL DEFAULT 0",
+            "INTEGER NOT NULL DEFAULT 1",
         )?;
         Self::ensure_column(&conn, "chats", "title_locked", "INTEGER NOT NULL DEFAULT 0")?;
         Self::ensure_column(&conn, "chats", "topic_divergence_json", "TEXT")?;
@@ -1349,7 +1349,7 @@ impl Database {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.execute(
             "INSERT INTO projects (id, name, description, path, color, default_branch, default_use_worktree, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, NULL, 0, ?6, ?6)",
+             VALUES (?1, ?2, ?3, ?4, ?5, NULL, 1, ?6, ?6)",
             params![id, name, description, path, color, now],
         )
         .map_err(|e| e.to_string())?;
@@ -1361,7 +1361,7 @@ impl Database {
             path,
             color,
             default_branch: None,
-            default_use_worktree: false,
+            default_use_worktree: true,
             created_at: now.clone(),
             updated_at: now,
         })

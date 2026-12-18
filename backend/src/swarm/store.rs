@@ -681,12 +681,35 @@ impl SwarmStore {
             }
         }
 
-        let preview = parse_post(0, author, text)?;
+        let mut preview = parse_post(0, author, text)?;
         let now = Utc::now();
         let now_str = now.to_rfc3339();
 
         let seq = {
             let conn = self.conn.lock().unwrap();
+            // Keep only mentions targeting real active members/groups, `coordinator`, or `all`
+            // (prevents prose tokens like `@2x` or `@mentions` from recording phantom mentions).
+            if !preview.mentions.is_empty() {
+                let mut known: std::collections::HashSet<String> =
+                    ["all".to_string(), "coordinator".to_string()]
+                        .into_iter()
+                        .collect();
+                if let Ok(mut stmt) = conn.prepare(
+                    "SELECT name, group_name FROM members WHERE state != 'killed'",
+                ) {
+                    if let Ok(rows) = stmt.query_map([], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+                    }) {
+                        for row in rows.flatten() {
+                            known.insert(row.0);
+                            if let Some(g) = row.1 {
+                                known.insert(g);
+                            }
+                        }
+                    }
+                }
+                preview.mentions.retain(|m| known.contains(m));
+            }
             let mentions_json =
                 serde_json::to_string(&preview.mentions).map_err(|e| e.to_string())?;
             let ch_mentions_json =
