@@ -279,6 +279,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/skills", get(list_skills))
         // Provider Integrations (Antigravity & Claude Code)
         .route("/api/integrations/status", get(integrations_status))
+        .route("/api/setup/status", get(setup_status))
+        .route("/api/setup/{id}/install", post(setup_install))
+        .route("/api/setup/{id}/sign-in", post(setup_sign_in))
         .route("/api/integrations/models", get(integrations_models))
         .route("/api/integrations/test", post(test_integration))
         .route("/api/integrations/antigravity/usage", get(antigravity_usage))
@@ -3790,6 +3793,32 @@ async fn integrations_status(State(state): State<AppState>) -> Response {
     let settings = state.db.get_settings().unwrap_or_default();
     let status = integrations::check_all_integrations(&settings).await;
     Json(status).into_response()
+}
+
+async fn setup_status(State(state): State<AppState>) -> Response {
+    let settings = state.db.get_settings().unwrap_or_default();
+    Json(crate::setup::status(&settings).await).into_response()
+}
+
+async fn setup_install(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    if let Err(e) = crate::setup::start_install(&id) {
+        let code = if e.contains("already installing") {
+            StatusCode::CONFLICT
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        return err_resp(code, e);
+    }
+    let settings = state.db.get_settings().unwrap_or_default();
+    Json(crate::setup::status(&settings).await).into_response()
+}
+
+async fn setup_sign_in(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let settings = state.db.get_settings().unwrap_or_default();
+    match crate::setup::open_sign_in(&id, &settings, &state.data_dir).await {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
 }
 
 async fn integrations_models(

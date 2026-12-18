@@ -210,12 +210,12 @@ fn augmented_path_dirs() -> Vec<PathBuf> {
     dirs_out
 }
 
-fn augmented_path_os() -> OsString {
+pub(crate) fn augmented_path_os() -> OsString {
     let dirs = augmented_path_dirs();
     env::join_paths(dirs).unwrap_or_else(|_| env::var_os("PATH").unwrap_or_default())
 }
 
-fn find_executable_in_augmented_path(name: &str) -> Option<PathBuf> {
+pub(crate) fn find_executable_in_augmented_path(name: &str) -> Option<PathBuf> {
     for dir in augmented_path_dirs() {
         let cand = dir.join(name);
         if cand.is_file() {

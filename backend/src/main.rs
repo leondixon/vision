@@ -17,6 +17,7 @@ mod mcp_registry;
 mod mcp_sign_in;
 mod models;
 mod routes;
+mod setup;
 mod skills;
 mod swarm;
 mod team;
