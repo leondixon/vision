@@ -7,6 +7,8 @@ import {
   getAnimationDelayOffset,
   getChatSessionStatusMeta,
   groupChatsByStatus,
+  isChatHeldInUnread,
+  pruneHeldUnreadChatIds,
   type ChatSessionStatus
 } from '../src/lib/chatStatus';
 
@@ -251,5 +253,73 @@ describe('groupChatsByStatus', () => {
     });
 
     expect(groups.map((g) => g.label)).toEqual(['Running', 'Idle']);
+  });
+});
+
+describe('held unread status bucket', () => {
+  test('keeps an unread chat in Unread while actively viewed and releases it on click-off', () => {
+    const held = new Set(['chat-a']);
+
+    expect(
+      isChatHeldInUnread({
+        chatId: 'chat-a',
+        heldUnreadChatIds: held,
+        visibleChatIds: new Set(['chat-a']),
+        status: 'ready'
+      })
+    ).toBe(true);
+
+    // Clicking off onto another chat immediately releases chat-a to Idle
+    expect(
+      isChatHeldInUnread({
+        chatId: 'chat-a',
+        heldUnreadChatIds: held,
+        visibleChatIds: new Set(['chat-b']),
+        status: 'ready'
+      })
+    ).toBe(false);
+
+    // Becoming active/running releases the held-unread override
+    expect(
+      isChatHeldInUnread({
+        chatId: 'chat-a',
+        heldUnreadChatIds: held,
+        visibleChatIds: new Set(['chat-a']),
+        status: 'running'
+      })
+    ).toBe(false);
+  });
+
+  test('prunes held unread chats when no longer visible, no longer ready, deleted, or disabled', () => {
+    const held = new Set(['chat-a', 'chat-b', 'chat-c', 'chat-d']);
+
+    // Nothing changes when all held chats remain valid
+    expect(
+      pruneHeldUnreadChatIds(new Set(['chat-a']), {
+        enabled: true,
+        visibleChatIds: new Set(['chat-a']),
+        getStatus: () => 'ready',
+        hasChat: () => true
+      })
+    ).toBeNull();
+
+    // Removes chats that are not visible, running, or missing from the list
+    const pruned = pruneHeldUnreadChatIds(held, {
+      enabled: true,
+      visibleChatIds: new Set(['chat-a', 'chat-b', 'chat-d']),
+      getStatus: (id) => (id === 'chat-b' ? 'running' : 'ready'),
+      hasChat: (id) => id !== 'chat-d'
+    });
+    expect(pruned).toEqual(new Set(['chat-a']));
+
+    // Clears everything when status grouping is disabled
+    expect(
+      pruneHeldUnreadChatIds(new Set(['chat-a']), {
+        enabled: false,
+        visibleChatIds: new Set(['chat-a']),
+        getStatus: () => 'ready',
+        hasChat: () => true
+      })
+    ).toEqual(new Set());
   });
 });

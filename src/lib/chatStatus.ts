@@ -151,6 +151,51 @@ export function deriveChatStatusBucket(input: {
   return 'idle';
 }
 
+/**
+ * Keeps a chat that was opened from the `Unread` bucket in `Unread` while it
+ * remains actively viewed and idle, so clicking it doesn't yank it out from
+ * under the user before they click off.
+ */
+export function isChatHeldInUnread(input: {
+  chatId: string;
+  heldUnreadChatIds: ReadonlySet<string>;
+  visibleChatIds: ReadonlySet<string>;
+  status: ChatSessionStatus;
+}): boolean {
+  return (
+    input.heldUnreadChatIds.has(input.chatId) &&
+    input.visibleChatIds.has(input.chatId) &&
+    input.status === 'ready'
+  );
+}
+
+/**
+ * Returns an updated set of held-unread chat IDs with stale entries removed,
+ * or `null` when nothing changed.
+ */
+export function pruneHeldUnreadChatIds(
+  heldUnreadChatIds: ReadonlySet<string>,
+  options: {
+    enabled: boolean;
+    visibleChatIds: ReadonlySet<string>;
+    getStatus: (chatId: string) => ChatSessionStatus;
+    hasChat: (chatId: string) => boolean;
+  }
+): Set<string> | null {
+  if (heldUnreadChatIds.size === 0) return null;
+  if (!options.enabled) return new Set();
+  let changed = false;
+  const next = new Set<string>();
+  for (const id of heldUnreadChatIds) {
+    if (options.hasChat(id) && options.visibleChatIds.has(id) && options.getStatus(id) === 'ready') {
+      next.add(id);
+    } else {
+      changed = true;
+    }
+  }
+  return changed ? next : null;
+}
+
 export function groupChatsByStatus<T>(
   chats: readonly T[],
   options: {

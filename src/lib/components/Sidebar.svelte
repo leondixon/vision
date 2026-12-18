@@ -20,6 +20,8 @@
     deriveChatSessionStatus,
     deriveChatStatusBucket,
     groupChatsByStatus,
+    isChatHeldInUnread,
+    pruneHeldUnreadChatIds,
     type ChatSessionStatus,
     type ChatStatusBucket
   } from '../chatStatus';
@@ -124,6 +126,9 @@
   function setGroupBy(mode: SidebarGroupBy) {
     cancelStatusFlipAnims();
     movingChatId = null;
+    if (mode !== 'status' && heldUnreadChatIds.size > 0) {
+      heldUnreadChatIds = new Set();
+    }
     groupBy = mode;
     writeStorage(GROUP_BY_KEY, mode);
   }
@@ -184,12 +189,45 @@
   let activeStatusFlipAnims: Animation[] = [];
   let movingChatId = $state<string | null>(null);
   let statusFlipSeq = 0;
+  let heldUnreadChatIds = $state<Set<string>>(new Set());
+
+  const visibleChatIds = $derived.by(() => {
+    const ids = new Set<string>();
+    if (store.workspaceView === 'chat') {
+      if (store.activeChatId) ids.add(store.activeChatId);
+      if (store.splitChatId) ids.add(store.splitChatId);
+    }
+    return ids;
+  });
+
+  function isChatUnreadInStatusGroup(chat: Chat): boolean {
+    if (
+      isChatHeldInUnread({
+        chatId: chat.id,
+        heldUnreadChatIds,
+        visibleChatIds,
+        status: getChatStatus(chat.id)
+      })
+    ) {
+      return true;
+    }
+    return store.activeChatId !== chat.id && store.isChatUnread(chat.id);
+  }
 
   function getChatStatusBucket(chat: Chat): ChatStatusBucket {
     return deriveChatStatusBucket({
       status: getChatStatus(chat.id),
-      isUnread: store.activeChatId !== chat.id && store.isChatUnread(chat.id)
+      isUnread: isChatUnreadInStatusGroup(chat)
     });
+  }
+
+  function holdUnreadChat(chat: Chat) {
+    if (groupBy !== 'status' || showArchived) return;
+    if (getChatStatusBucket(chat) !== 'unread') return;
+    if (heldUnreadChatIds.has(chat.id)) return;
+    const next = new Set(heldUnreadChatIds);
+    next.add(chat.id);
+    heldUnreadChatIds = next;
   }
 
   function cancelStatusFlipAnims() {
@@ -197,7 +235,7 @@
     activeStatusFlipAnims = [];
   }
 
-  async function withStatusMoveAnimation(chat: Chat, action: () => void | Promise<unknown>) {
+  async function withStatusMoveAnimation(action: () => void | Promise<unknown>) {
     const duration = ms(STATUS_MOVE_DURATION_MS);
     const shouldTrack =
       groupBy === 'status' && !showArchived && !collapsed && Boolean(scrollEl) && duration > 0;
@@ -208,7 +246,10 @@
     }
 
     const container = scrollEl!;
-    const prevBucket = getChatStatusBucket(chat);
+    const prevBuckets = new Map<string, ChatStatusBucket>();
+    for (const c of listedChats) {
+      prevBuckets.set(c.id, getChatStatusBucket(c));
+    }
     const beforeItems = new Map<string, number>();
     for (const el of container.querySelectorAll<HTMLElement>('.sb-item[data-chat-id]')) {
       const id = el.dataset.chatId;
@@ -224,11 +265,14 @@
     const actionResult = action();
     await tick();
 
-    const nextBucket = getChatStatusBucket(chat);
-    if (nextBucket !== prevBucket && container.isConnected) {
+    const movedChat = listedChats.find((c) => {
+      const prev = prevBuckets.get(c.id);
+      return prev !== undefined && prev !== getChatStatusBucket(c);
+    });
+    if (movedChat && container.isConnected) {
       const seq = ++statusFlipSeq;
       cancelStatusFlipAnims();
-      movingChatId = chat.id;
+      movingChatId = movedChat.id;
 
       const anims: Animation[] = [];
       const playFlip = (el: HTMLElement, dy: number) => {
@@ -284,9 +328,22 @@
     await actionResult;
   }
 
+  function selectChatFromSidebar(chat: Chat) {
+    void withStatusMoveAnimation(() => {
+      holdUnreadChat(chat);
+      return store.selectChat(chat.id);
+    });
+  }
+
   function toggleOpenBeside(chat: Chat) {
-    if (store.splitChatId === chat.id) store.closeSplitView();
-    else void withStatusMoveAnimation(chat, () => store.openChatBeside(chat.id));
+    if (store.splitChatId === chat.id) {
+      void withStatusMoveAnimation(() => store.closeSplitView());
+    } else {
+      void withStatusMoveAnimation(() => {
+        holdUnreadChat(chat);
+        return store.openChatBeside(chat.id);
+      });
+    }
   }
 
   const waitingChatIds = $derived(
@@ -324,7 +381,7 @@
     if (groupBy === 'status') {
       return groupChatsByStatus(listedChats, {
         getStatus: (chat) => getChatStatus(chat.id),
-        isUnread: (chat) => store.activeChatId !== chat.id && store.isChatUnread(chat.id),
+        isUnread: isChatUnreadInStatusGroup,
         getTime: chatTime
       }).map((g) => ({
         key: g.key,
@@ -405,6 +462,19 @@
   $effect(() => {
     if (showArchived && archivedChats.length === 0) {
       showArchived = false;
+    }
+  });
+
+  $effect(() => {
+    const listedIds = new Set(listedChats.map((c) => c.id));
+    const pruned = pruneHeldUnreadChatIds(heldUnreadChatIds, {
+      enabled: groupBy === 'status' && !showArchived,
+      visibleChatIds,
+      getStatus: (id) => getChatStatus(id),
+      hasChat: (id) => listedIds.has(id)
+    });
+    if (pruned) {
+      heldUnreadChatIds = pruned;
     }
   });
 
@@ -642,7 +712,7 @@
         class="sb-new-btn"
         title={`New chat (${MOD}N)`}
         aria-keyshortcuts={IS_MAC ? 'Meta+N' : 'Control+N'}
-        onclick={() => store.newChat()}
+        onclick={() => void withStatusMoveAnimation(() => store.newChat())}
       >
         <Plus size={14} aria-hidden="true" />
         <span>New chat</span>
@@ -803,7 +873,7 @@
                 renaming={renamingChatId === chat.id}
                 bind:renameDraft
                 confirmingDelete={confirming}
-                onSelect={() => void withStatusMoveAnimation(chat, () => store.selectChat(chat.id))}
+                onSelect={() => selectChatFromSidebar(chat)}
                 onFocus={() => (focusedChatId = chat.id)}
                 onKeydown={(e) => handleRowKeydown(chat, e)}
                 onContextMenu={(e) => handleRowContextMenu(chat, e)}
