@@ -285,6 +285,8 @@ impl Database {
         Self::ensure_column(&conn, "chats", "title_locked", "INTEGER NOT NULL DEFAULT 0")?;
         Self::ensure_column(&conn, "chats", "topic_divergence_json", "TEXT")?;
         Self::ensure_column(&conn, "chats", "dismissed_divergence_message_id", "TEXT")?;
+        Self::ensure_column(&conn, "chats", "work_overlap_json", "TEXT")?;
+        Self::ensure_column(&conn, "chats", "dismissed_overlap_work_id", "TEXT")?;
         Self::ensure_column(&conn, "chats", "agent_id", "TEXT NOT NULL DEFAULT 'agy'")?;
         Self::ensure_column(&conn, "chats", "branch", "TEXT")?;
         Self::ensure_column(&conn, "chats", "worktree_path", "TEXT")?;
@@ -322,6 +324,7 @@ impl Database {
             "TEXT NOT NULL DEFAULT '[]'",
         )?;
         crate::team::db::init_team_tables(&conn)?;
+        crate::work::init_work_tables(&conn)?;
         Ok(())
     }
 
@@ -365,7 +368,7 @@ impl Database {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, title, title_locked, topic_divergence_json, model, agent_id, project_id, branch, worktree_path, handoff_from_chat_id, parent_chat_id, quoted_text, pinned, archived, context_usage_json, created_by, inbox_state, inbox_badge, inbox_summary, last_message_preview, last_message_at, created_at, updated_at
+                "SELECT id, title, title_locked, topic_divergence_json, model, agent_id, project_id, branch, worktree_path, handoff_from_chat_id, parent_chat_id, quoted_text, pinned, archived, context_usage_json, created_by, inbox_state, inbox_badge, inbox_summary, last_message_preview, last_message_at, created_at, updated_at, work_overlap_json
                  FROM chats
                  ORDER BY pinned DESC, COALESCE(NULLIF(last_message_at, ''), updated_at) DESC",
             )
@@ -380,11 +383,16 @@ impl Database {
                 let context_usage = usage_json
                     .as_deref()
                     .and_then(|s| serde_json::from_str::<ContextWindowUsage>(s).ok());
+                let overlap_json: Option<String> = r.get(23)?;
+                let work_overlap = overlap_json
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<WorkOverlapSuggestion>(s).ok());
                 Ok(Chat {
                     id: r.get(0)?,
                     title: r.get(1)?,
                     title_locked: r.get::<_, i64>(2).unwrap_or(0) != 0,
                     topic_divergence,
+                    work_overlap,
                     model: r.get(4)?,
                     agent_id: r.get::<_, String>(5).unwrap_or_else(|_| "agy".to_string()),
                     project_id: r.get(6)?,
@@ -417,7 +425,7 @@ impl Database {
     pub fn get_chat(&self, id: &str) -> Result<Option<Chat>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.query_row(
-            "SELECT id, title, title_locked, topic_divergence_json, model, agent_id, project_id, branch, worktree_path, handoff_from_chat_id, parent_chat_id, quoted_text, pinned, archived, context_usage_json, created_by, inbox_state, inbox_badge, inbox_summary, last_message_preview, last_message_at, created_at, updated_at
+            "SELECT id, title, title_locked, topic_divergence_json, model, agent_id, project_id, branch, worktree_path, handoff_from_chat_id, parent_chat_id, quoted_text, pinned, archived, context_usage_json, created_by, inbox_state, inbox_badge, inbox_summary, last_message_preview, last_message_at, created_at, updated_at, work_overlap_json
              FROM chats WHERE id = ?1",
             params![id],
             |r| {
@@ -429,11 +437,16 @@ impl Database {
                 let context_usage = usage_json
                     .as_deref()
                     .and_then(|s| serde_json::from_str::<ContextWindowUsage>(s).ok());
+                let overlap_json: Option<String> = r.get(23)?;
+                let work_overlap = overlap_json
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<WorkOverlapSuggestion>(s).ok());
                 Ok(Chat {
                     id: r.get(0)?,
                     title: r.get(1)?,
                     title_locked: r.get::<_, i64>(2).unwrap_or(0) != 0,
                     topic_divergence,
+                    work_overlap,
                     model: r.get(4)?,
                     agent_id: r.get::<_, String>(5).unwrap_or_else(|_| "agy".to_string()),
                     project_id: r.get(6)?,
@@ -559,6 +572,7 @@ impl Database {
             title,
             title_locked: false,
             topic_divergence: None,
+            work_overlap: None,
             model,
             agent_id,
             project_id,
@@ -585,7 +599,7 @@ impl Database {
         let Some(mut chat) = self.get_chat(id)? else {
             return Ok(None);
         };
-        let mut only_dismiss = req.dismiss_topic_divergence
+        let mut only_dismiss = (req.dismiss_topic_divergence || req.dismiss_work_overlap)
             && req.title.is_none()
             && req.title_locked.is_none()
             && req.model.is_none()
@@ -614,6 +628,14 @@ impl Database {
                 .as_ref()
                 .map(|d| d.message_id.clone());
             chat.topic_divergence = None;
+        }
+        let mut dismissed_overlap_id: Option<String> = None;
+        if req.dismiss_work_overlap {
+            dismissed_overlap_id = chat
+                .work_overlap
+                .as_ref()
+                .map(|o| o.work_item_id.clone());
+            chat.work_overlap = None;
         }
         if let Some(model) = req.model {
             let m = model.trim();
@@ -688,54 +710,71 @@ impl Database {
             .topic_divergence
             .as_ref()
             .and_then(|d| serde_json::to_string(d).ok());
+        let overlap_json = chat
+            .work_overlap
+            .as_ref()
+            .and_then(|o| serde_json::to_string(o).ok());
 
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        if let Some(ref dismissed_id) = dismissed_msg_id {
-            conn.execute(
-                "UPDATE chats SET title = ?1, title_locked = ?2, topic_divergence_json = ?3, dismissed_divergence_message_id = ?4, model = ?5, agent_id = ?6, project_id = ?7, branch = ?8, worktree_path = ?9, pinned = ?10, archived = ?11, inbox_state = ?12, inbox_badge = ?13, inbox_summary = ?14, updated_at = ?15 WHERE id = ?16",
-                params![
-                    chat.title,
-                    if chat.title_locked { 1 } else { 0 },
-                    divergence_json,
-                    dismissed_id,
-                    chat.model,
-                    chat.agent_id,
-                    chat.project_id,
-                    chat.branch,
-                    chat.worktree_path,
-                    if chat.pinned { 1 } else { 0 },
-                    if chat.archived { 1 } else { 0 },
-                    chat.inbox_state,
-                    chat.inbox_badge,
-                    chat.inbox_summary,
-                    chat.updated_at,
-                    chat.id
-                ],
-            )
-            .map_err(|e| e.to_string())?;
-        } else {
-            let _ = only_dismiss;
-            conn.execute(
-                "UPDATE chats SET title = ?1, title_locked = ?2, topic_divergence_json = ?3, model = ?4, agent_id = ?5, project_id = ?6, branch = ?7, worktree_path = ?8, pinned = ?9, archived = ?10, inbox_state = ?11, inbox_badge = ?12, inbox_summary = ?13, updated_at = ?14 WHERE id = ?15",
-                params![
-                    chat.title,
-                    if chat.title_locked { 1 } else { 0 },
-                    divergence_json,
-                    chat.model,
-                    chat.agent_id,
-                    chat.project_id,
-                    chat.branch,
-                    chat.worktree_path,
-                    if chat.pinned { 1 } else { 0 },
-                    if chat.archived { 1 } else { 0 },
-                    chat.inbox_state,
-                    chat.inbox_badge,
-                    chat.inbox_summary,
-                    chat.updated_at,
-                    chat.id
-                ],
-            )
-            .map_err(|e| e.to_string())?;
+        {
+            let conn = self.conn.lock().map_err(|e| e.to_string())?;
+            if let Some(ref dismissed_id) = dismissed_msg_id {
+                conn.execute(
+                    "UPDATE chats SET title = ?1, title_locked = ?2, topic_divergence_json = ?3, dismissed_divergence_message_id = ?4, work_overlap_json = ?5, model = ?6, agent_id = ?7, project_id = ?8, branch = ?9, worktree_path = ?10, pinned = ?11, archived = ?12, inbox_state = ?13, inbox_badge = ?14, inbox_summary = ?15, updated_at = ?16 WHERE id = ?17",
+                    params![
+                        chat.title,
+                        if chat.title_locked { 1 } else { 0 },
+                        divergence_json,
+                        dismissed_id,
+                        overlap_json,
+                        chat.model,
+                        chat.agent_id,
+                        chat.project_id,
+                        chat.branch,
+                        chat.worktree_path,
+                        if chat.pinned { 1 } else { 0 },
+                        if chat.archived { 1 } else { 0 },
+                        chat.inbox_state,
+                        chat.inbox_badge,
+                        chat.inbox_summary,
+                        chat.updated_at,
+                        chat.id
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+            } else {
+                let _ = only_dismiss;
+                conn.execute(
+                    "UPDATE chats SET title = ?1, title_locked = ?2, topic_divergence_json = ?3, work_overlap_json = ?4, model = ?5, agent_id = ?6, project_id = ?7, branch = ?8, worktree_path = ?9, pinned = ?10, archived = ?11, inbox_state = ?12, inbox_badge = ?13, inbox_summary = ?14, updated_at = ?15 WHERE id = ?16",
+                    params![
+                        chat.title,
+                        if chat.title_locked { 1 } else { 0 },
+                        divergence_json,
+                        overlap_json,
+                        chat.model,
+                        chat.agent_id,
+                        chat.project_id,
+                        chat.branch,
+                        chat.worktree_path,
+                        if chat.pinned { 1 } else { 0 },
+                        if chat.archived { 1 } else { 0 },
+                        chat.inbox_state,
+                        chat.inbox_badge,
+                        chat.inbox_summary,
+                        chat.updated_at,
+                        chat.id
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            if let Some(ref dismissed_work_id) = dismissed_overlap_id {
+                let _ = conn.execute(
+                    "UPDATE chats SET dismissed_overlap_work_id = ?1 WHERE id = ?2",
+                    params![dismissed_work_id, chat.id],
+                );
+            }
+        }
+        if req.archived == Some(true) {
+            let _ = crate::work::mark_work_item_done_for_chat(self, &chat.id);
         }
         Ok(Some(chat))
     }
@@ -816,7 +855,60 @@ impl Database {
         }
     }
 
+    pub fn set_chat_work_overlap(
+        &self,
+        id: &str,
+        overlap: Option<WorkOverlapSuggestion>,
+    ) -> Result<Option<Chat>, String> {
+        let mut changed = false;
+        {
+            let conn = self.conn.lock().map_err(|e| e.to_string())?;
+            let row: Option<(Option<String>, Option<String>)> = conn
+                .query_row(
+                    "SELECT work_overlap_json, dismissed_overlap_work_id FROM chats WHERE id = ?1",
+                    params![id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            let Some((current_json, dismissed_work_id)) = row else {
+                return Ok(None);
+            };
+            let current = current_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<WorkOverlapSuggestion>(s).ok());
+            let next = match overlap {
+                Some(ov) if dismissed_work_id.as_deref() != Some(ov.work_item_id.as_str()) => {
+                    let same = current.as_ref().is_some_and(|c| {
+                        c.work_item_id == ov.work_item_id && c.reason == ov.reason
+                    });
+                    if !same {
+                        changed = true;
+                        Some(ov)
+                    } else {
+                        current
+                    }
+                }
+                _ => current,
+            };
+            if changed {
+                let next_json = next.as_ref().and_then(|o| serde_json::to_string(o).ok());
+                conn.execute(
+                    "UPDATE chats SET work_overlap_json = ?1 WHERE id = ?2",
+                    params![next_json, id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        if changed {
+            self.get_chat(id)
+        } else {
+            Ok(None)
+        }
+    }
+
     pub fn delete_chat(&self, id: &str) -> Result<bool, String> {
+        let _ = crate::work::mark_work_item_done_for_chat(self, id);
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let _ = conn.execute("DELETE FROM acp_sessions WHERE chat_id = ?1", params![id]);
         let affected = conn

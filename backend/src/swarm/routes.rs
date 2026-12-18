@@ -93,7 +93,33 @@ async fn create_swarm(
         }
     }
     match state.swarms.create_swarm(req) {
-        Ok(meta) => (StatusCode::CREATED, Json(meta)).into_response(),
+        Ok(meta) => {
+            let project_id = meta
+                .chat_id
+                .as_deref()
+                .and_then(|cid| state.db.get_chat(cid).ok().flatten())
+                .and_then(|c| c.project_id);
+            if let Ok(item) = crate::work::upsert_work_item(
+                &state.db,
+                crate::work::UpsertWorkItemReq {
+                    title: if meta.title.trim().is_empty() {
+                        format!("Clank {}", meta.id)
+                    } else {
+                        meta.title.clone()
+                    },
+                    project_id,
+                    chat_id: meta.chat_id.clone(),
+                    swarm_id: Some(meta.id.clone()),
+                    owner: Some("clank".to_string()),
+                    ..Default::default()
+                },
+            ) {
+                state.events.publish(crate::ws::ServerEvent::WorkUpdated {
+                    work_item_id: Some(item.id),
+                });
+            }
+            (StatusCode::CREATED, Json(meta)).into_response()
+        }
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
     }
 }
@@ -120,14 +146,28 @@ async fn get_swarm(State(state): State<AppState>, Path(id): Path<String>) -> Res
 
 async fn stop_swarm(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     match state.swarms.stop_swarm(&id) {
-        Ok(meta) => Json(meta).into_response(),
+        Ok(meta) => {
+            if let Ok(Some(item)) = crate::work::mark_work_item_done_for_swarm(&state.db, &id) {
+                state.events.publish(crate::ws::ServerEvent::WorkUpdated {
+                    work_item_id: Some(item.id),
+                });
+            }
+            Json(meta).into_response()
+        }
         Err(e) => err_resp(StatusCode::NOT_FOUND, e),
     }
 }
 
 async fn delete_swarm(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     match state.swarms.delete_swarm(&id) {
-        Ok(()) => Json(json!({ "deleted": true, "id": id })).into_response(),
+        Ok(()) => {
+            if let Ok(Some(item)) = crate::work::mark_work_item_done_for_swarm(&state.db, &id) {
+                state.events.publish(crate::ws::ServerEvent::WorkUpdated {
+                    work_item_id: Some(item.id),
+                });
+            }
+            Json(json!({ "deleted": true, "id": id })).into_response()
+        }
         Err(e) => err_resp(StatusCode::NOT_FOUND, e),
     }
 }
@@ -162,7 +202,23 @@ async fn put_title(
     };
     let caller = req.caller.as_deref().unwrap_or("coordinator");
     match inst.set_title(&req.title, caller) {
-        Ok(meta) => Json(meta).into_response(),
+        Ok(meta) => {
+            if let Ok(Some(existing)) = crate::work::get_work_item_by_swarm(&state.db, &id) {
+                if let Ok(Some(updated)) = crate::work::update_work_item(
+                    &state.db,
+                    &existing.id,
+                    crate::work::UpdateWorkItemReq {
+                        title: Some(meta.title.clone()),
+                        ..Default::default()
+                    },
+                ) {
+                    state.events.publish(crate::ws::ServerEvent::WorkUpdated {
+                        work_item_id: Some(updated.id),
+                    });
+                }
+            }
+            Json(meta).into_response()
+        }
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
     }
 }

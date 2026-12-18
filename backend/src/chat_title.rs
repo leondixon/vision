@@ -1,6 +1,11 @@
 use crate::integrations;
-use crate::models::{AppSettings, Chat, ChatMessage, TopicDivergenceSuggestion};
+use crate::models::{AppSettings, Chat, ChatMessage, TopicDivergenceSuggestion, WorkOverlapSuggestion};
 use crate::routes::AppState;
+use crate::work::{
+    self, extract_linear_keys, find_deterministic_overlaps, list_work_items,
+    overlap_match_to_suggestion, upsert_work_item, UpsertWorkItemReq, WorkItem,
+    WorkOverlapCheckReq,
+};
 use crate::ws::ServerEvent;
 use chrono::Utc;
 use serde::Deserialize;
@@ -43,6 +48,10 @@ impl ChatTitleCoordinator {
 
     /// Schedule a non-blocking background evaluation for `chat_id`.
     pub fn schedule(&self, state: AppState, chat_id: String) {
+        // Always perform lightweight deterministic Work Board sync + overlap check immediately,
+        // even when LLM auto-titling is disabled or in tests.
+        sync_chat_work_and_deterministic_overlap(&state, &chat_id);
+
         if cfg!(test) || env_flag_enabled("CLANKERS_DISABLE_AUTO_TITLE") {
             return;
         }
@@ -112,6 +121,9 @@ impl ChatTitleCoordinator {
 pub struct ChatEvaluationResult {
     pub title: Option<String>,
     pub divergence: Option<TopicDivergenceSuggestion>,
+    pub work_summary: Option<String>,
+    pub overlap_work_id: Option<String>,
+    pub overlap_reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -124,6 +136,118 @@ struct RawEvalPayload {
     suggested_title: Option<String>,
     #[serde(default)]
     reason: Option<String>,
+    #[serde(default)]
+    work_summary: Option<String>,
+    #[serde(default)]
+    overlap_work_id: Option<String>,
+    #[serde(default)]
+    overlap_reason: Option<String>,
+}
+
+/// Deterministically registers/updates the chat's Work Item and checks for exact
+/// Linear-key / branch / keyword overlaps against other active Work Items.
+pub fn sync_chat_work_and_deterministic_overlap(state: &AppState, chat_id: &str) {
+    let chat = match state.db.get_chat(chat_id) {
+        Ok(Some(c)) => c,
+        _ => return,
+    };
+    if chat.parent_chat_id.is_some() || chat.archived {
+        return;
+    }
+    let messages = match state.db.list_messages(chat_id) {
+        Ok(m) if !m.is_empty() => m,
+        _ => return,
+    };
+
+    let mut combined_user_text = String::new();
+    for msg in messages.iter().filter(|m| m.role == "user").take(4) {
+        if !combined_user_text.is_empty() {
+            combined_user_text.push(' ');
+        }
+        combined_user_text.push_str(&msg.content);
+        for ctx in &msg.context_items {
+            combined_user_text.push(' ');
+            combined_user_text.push_str(&ctx.title);
+            combined_user_text.push(' ');
+            combined_user_text.push_str(&ctx.subtitle);
+        }
+    }
+
+    let mut linear_keys = extract_linear_keys(&chat.title);
+    if let Some(ref b) = chat.branch {
+        linear_keys.extend(extract_linear_keys(b));
+    }
+    linear_keys.extend(extract_linear_keys(&combined_user_text));
+    let linear_keys = work::normalize_linear_keys(&linear_keys);
+
+    let first_user_preview = messages
+        .iter()
+        .find(|m| m.role == "user")
+        .map(|m| truncate_chars(&m.content.split_whitespace().collect::<Vec<_>>().join(" "), 180))
+        .unwrap_or_default();
+
+    let existing_work = work::get_work_item_by_chat(&state.db, chat_id).ok().flatten();
+    let summary = existing_work
+        .as_ref()
+        .map(|w| w.summary.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(first_user_preview);
+
+    // Check overlaps before upserting this chat's own work item
+    if let Ok(overlaps) = find_deterministic_overlaps(
+        &state.db,
+        &WorkOverlapCheckReq {
+            title: Some(chat.title.clone()),
+            summary: Some(summary.clone()),
+            text: Some(combined_user_text),
+            project_id: chat.project_id.clone(),
+            branch: chat.branch.clone(),
+            linear_keys: linear_keys.clone(),
+            areas: Vec::new(),
+            exclude_chat_id: Some(chat.id.clone()),
+            exclude_work_id: existing_work.as_ref().map(|w| w.id.clone()),
+        },
+    ) {
+        if let Some(best) = overlaps.first() {
+            let suggestion = overlap_match_to_suggestion(best);
+            if let Ok(Some(updated_chat)) =
+                state.db.set_chat_work_overlap(chat_id, Some(suggestion))
+            {
+                state.events.publish(ServerEvent::ChatUpdated(updated_chat));
+            }
+        }
+    }
+
+    let owner = chat
+        .created_by
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "user".to_string());
+
+    if let Ok(item) = upsert_work_item(
+        &state.db,
+        UpsertWorkItemReq {
+            id: existing_work.map(|w| w.id),
+            title: chat.title.clone(),
+            summary: Some(summary),
+            status: None, // preserve existing status or default to in_flight
+            project_id: chat.project_id.clone(),
+            branch: chat.branch.clone(),
+            chat_id: Some(chat.id.clone()),
+            swarm_id: None,
+            linear_keys: if linear_keys.is_empty() {
+                None
+            } else {
+                Some(linear_keys)
+            },
+            areas: None,
+            owner: Some(owner),
+        },
+    ) {
+        state.events.publish(ServerEvent::WorkUpdated {
+            work_item_id: Some(item.id),
+        });
+    }
 }
 
 async fn evaluate_and_apply_chat(
@@ -156,8 +280,23 @@ async fn evaluate_and_apply_chat(
     let settings = state.db.get_settings().unwrap_or_default();
     let workspace = resolve_eval_workspace(state, &chat, &settings);
 
-    let (system_prompt, user_prompt) =
-        build_evaluation_prompts(&chat, project_name.as_deref(), &messages);
+    let other_active_work: Vec<WorkItem> = list_work_items(&state.db, None, None, false, None)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|w| w.chat_id.as_deref() != Some(chat_id))
+        .filter(|w| {
+            // Prioritize same-project work or any work with Linear keys
+            w.project_id == chat.project_id || !w.linear_keys.is_empty()
+        })
+        .take(12)
+        .collect();
+
+    let (system_prompt, user_prompt) = build_evaluation_prompts_with_work(
+        &chat,
+        project_name.as_deref(),
+        &messages,
+        &other_active_work,
+    );
 
     let Some(raw_output) =
         run_lightweight_eval(&chat.agent_id, &workspace, &system_prompt, &user_prompt, &settings)
@@ -181,15 +320,60 @@ async fn evaluate_and_apply_chat(
         eval.title.as_deref()
     };
 
-    if auto_title.is_none() && eval.divergence.is_none() {
-        return;
+    if auto_title.is_some() || eval.divergence.is_some() {
+        if let Ok(Some(updated)) =
+            state
+                .db
+                .apply_chat_evaluation(chat_id, auto_title, eval.divergence)
+        {
+            state.events.publish(ServerEvent::ChatUpdated(updated));
+        }
     }
 
-    if let Ok(Some(updated)) = state
-        .db
-        .apply_chat_evaluation(chat_id, auto_title, eval.divergence)
-    {
-        state.events.publish(ServerEvent::ChatUpdated(updated));
+    // Update this chat's Work Item with the refined title & 1-line summary.
+    let refined_title = auto_title
+        .map(str::to_string)
+        .unwrap_or_else(|| chat.title.clone());
+    if eval.work_summary.is_some() || auto_title.is_some() {
+        if let Ok(item) = upsert_work_item(
+            &state.db,
+            UpsertWorkItemReq {
+                title: refined_title,
+                summary: eval.work_summary.clone(),
+                project_id: chat.project_id.clone(),
+                branch: chat.branch.clone(),
+                chat_id: Some(chat.id.clone()),
+                ..Default::default()
+            },
+        ) {
+            state.events.publish(ServerEvent::WorkUpdated {
+                work_item_id: Some(item.id),
+            });
+        }
+    }
+
+    // Apply semantic overlap suggestion if the LLM flagged an existing active Work Item.
+    if let Some(ref overlap_id) = eval.overlap_work_id {
+        if let Some(matched) = other_active_work.iter().find(|w| &w.id == overlap_id) {
+            let suggestion = WorkOverlapSuggestion {
+                work_item_id: matched.id.clone(),
+                work_title: matched.title.clone(),
+                existing_chat_id: matched.chat_id.clone(),
+                existing_swarm_id: matched.swarm_id.clone(),
+                linear_keys: matched.linear_keys.clone(),
+                reason: eval
+                    .overlap_reason
+                    .clone()
+                    .unwrap_or_else(|| format!("Overlaps with in-flight work: {}", matched.title)),
+                kind: "topic".to_string(),
+                detected_at: Utc::now().to_rfc3339(),
+            };
+            if let Ok(Some(updated_chat)) =
+                state.db.set_chat_work_overlap(chat_id, Some(suggestion))
+            {
+                state.events.publish(ServerEvent::ChatUpdated(updated_chat));
+            }
+        }
     }
 }
 
@@ -225,13 +409,25 @@ pub fn build_evaluation_prompts(
     project_name: Option<&str>,
     messages: &[ChatMessage],
 ) -> (String, String) {
+    build_evaluation_prompts_with_work(chat, project_name, messages, &[])
+}
+
+pub fn build_evaluation_prompts_with_work(
+    chat: &Chat,
+    project_name: Option<&str>,
+    messages: &[ChatMessage],
+    other_active_work: &[WorkItem],
+) -> (String, String) {
     let system_prompt = r#"You are a fast background summarizer for an AI coding workspace sidebar.
-Given a chat's current title and recent conversation messages (plus any attached context items or files), reply ONLY with a single valid JSON object (no markdown fences, no commentary):
+Given a chat's current title, recent conversation messages (plus any attached context items or files), and optionally a list of OTHER work items currently in flight, reply ONLY with a single valid JSON object (no markdown fences, no commentary):
 {
   "title": "Short 3-6 word action phrase",
   "diverged": false,
   "suggested_title": null,
-  "reason": null
+  "reason": null,
+  "work_summary": "One concise sentence (max 140 chars) describing what is being built or fixed",
+  "overlap_work_id": null,
+  "overlap_reason": null
 }
 
 Rules for "title":
@@ -247,7 +443,13 @@ Rules for "diverged" (topic divergence detection):
   - Set "suggested_title" to a short 3-6 word title for the new task.
   - Set "reason" to one concise sentence (max 90 chars) explaining the shift, e.g. "Shifted from footer UX to dashboard cancellation."
   - Still set "title" to the latest current focus.
-- When "diverged": false, set "suggested_title": null and "reason": null."#
+- When "diverged": false, set "suggested_title": null and "reason": null.
+
+Rules for "overlap_work_id" (duplicate/overlapping work detection):
+- Only compare against items listed under "Other work currently in flight".
+- Set "overlap_work_id" to the exact ID (e.g. "wrk_...") ONLY if this chat is clearly duplicating or substantially overlapping an existing in-flight item (same Linear ticket, same bug/feature, or same subsystem refactor).
+- Otherwise set "overlap_work_id": null and "overlap_reason": null.
+- When set, provide a crisp 1-sentence "overlap_reason" (max 100 chars)."#
         .to_string();
 
     let mut lines: Vec<String> = Vec::new();
@@ -257,6 +459,24 @@ Rules for "diverged" (topic divergence detection):
     }
     if let Some(proj) = project_name.map(str::trim).filter(|s| !s.is_empty()) {
         lines.push(format!("Repository: {proj}"));
+    }
+
+    if !other_active_work.is_empty() {
+        lines.push(String::new());
+        lines.push("Other work currently in flight:".to_string());
+        for w in other_active_work {
+            let keys = if w.linear_keys.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", w.linear_keys.join(", "))
+            };
+            let summary = if w.summary.trim().is_empty() {
+                String::new()
+            } else {
+                format!(" — {}", truncate_chars(w.summary.trim(), 120))
+            };
+            lines.push(format!("- {} ({}): {}{}{}", w.id, w.status, w.title, keys, summary));
+        }
     }
 
     let user_turn_count = messages.iter().filter(|m| m.role == "user").count();
@@ -360,11 +580,38 @@ pub fn parse_evaluation_output(
         None
     };
 
-    if title.is_none() && divergence.is_none() {
+    let work_summary = parsed
+        .work_summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| truncate_chars(s, 180));
+    let overlap_work_id = parsed
+        .overlap_work_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let overlap_reason = parsed
+        .overlap_reason
+        .as_deref()
+        .and_then(sanitize_reason);
+
+    if title.is_none()
+        && divergence.is_none()
+        && work_summary.is_none()
+        && overlap_work_id.is_none()
+    {
         return None;
     }
 
-    Some(ChatEvaluationResult { title, divergence })
+    Some(ChatEvaluationResult {
+        title,
+        divergence,
+        work_summary,
+        overlap_work_id,
+        overlap_reason,
+    })
 }
 
 fn extract_json_object(raw: &str) -> Option<&str> {
@@ -816,6 +1063,7 @@ mod tests {
             title: "Improving footer UX".into(),
             title_locked: false,
             topic_divergence: None,
+            work_overlap: None,
             model: "neon".into(),
             agent_id: "agy".into(),
             project_id: None,

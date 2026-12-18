@@ -51,7 +51,13 @@ import type {
   UpdateAgentsResponse,
   UpdateChatInput,
   UpdateDocCommentInput,
+  UpdateWorkItemInput,
   UpsertAgentRequest,
+  UpsertWorkItemInput,
+  WorkBoardSnapshot,
+  WorkItem,
+  WorkItemDetail,
+  WorkNote,
   WorkspaceTrust
 } from './types';
 
@@ -618,6 +624,37 @@ export const api = {
   deleteTerminal: (id: string) =>
     req<{ ok: boolean }>(`/api/terminals/${encodeURIComponent(id)}`, {
       method: 'DELETE'
+    }),
+
+  // Work-in-Flight Board
+  listWork: (opts?: { projectId?: string | null; status?: string; includeDone?: boolean }) => {
+    const params = new URLSearchParams();
+    if (opts?.projectId) params.set('project_id', opts.projectId);
+    if (opts?.status) params.set('status', opts.status);
+    if (opts?.includeDone !== undefined) params.set('include_done', opts.includeDone ? 'true' : 'false');
+    const qs = params.toString();
+    return req<WorkBoardSnapshot>(`/api/work${qs ? `?${qs}` : ''}`);
+  },
+  getWorkItem: (id: string) =>
+    req<WorkItemDetail>(`/api/work/${encodeURIComponent(id)}`),
+  upsertWorkItem: (body: UpsertWorkItemInput) =>
+    req<WorkItem>('/api/work', {
+      method: 'POST',
+      body: JSON.stringify(body)
+    }),
+  updateWorkItem: (id: string, body: UpdateWorkItemInput) =>
+    req<WorkItem>(`/api/work/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body)
+    }),
+  deleteWorkItem: (id: string) =>
+    req<void>(`/api/work/${encodeURIComponent(id)}`, {
+      method: 'DELETE'
+    }),
+  addWorkNote: (id: string, text: string, author?: string) =>
+    req<WorkNote>(`/api/work/${encodeURIComponent(id)}/notes`, {
+      method: 'POST',
+      body: JSON.stringify({ text, author })
     }),
 
   // `clankers ui` bridge: lets the CLI see what the user is looking at.

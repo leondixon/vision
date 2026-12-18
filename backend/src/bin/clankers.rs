@@ -36,6 +36,7 @@ DOMAINS:
   slack        List Slack channels, read history, and post messages
   grok-bot     Ask configured Grok Bots headlessly and inspect responses
   browser      Capture browser page screenshots into Clankers
+  work         Inspect and coordinate work in flight on the Work Board
   clank        Orchestrate multi-provider agent clanks (Claude, Antigravity Gemini 4, Cursor)
 
 OPTIONS:
@@ -985,6 +986,309 @@ enum Command {
         tone: Option<String>,
         json: bool,
     },
+    WorkList {
+        project_id: Option<String>,
+        status: Option<String>,
+        linear_key: Option<String>,
+        include_done: bool,
+        json: bool,
+    },
+    WorkGet {
+        id: String,
+        json: bool,
+    },
+    WorkUpsert {
+        id: Option<String>,
+        title: String,
+        summary: Option<String>,
+        status: Option<String>,
+        project_id: Option<String>,
+        branch: Option<String>,
+        chat_id: Option<String>,
+        swarm_id: Option<String>,
+        linear_keys: Vec<String>,
+        areas: Vec<String>,
+        owner: Option<String>,
+        json: bool,
+    },
+    WorkNote {
+        id: String,
+        author: Option<String>,
+        text: String,
+        json: bool,
+    },
+    WorkCheck {
+        title: Option<String>,
+        text: Option<String>,
+        project_id: Option<String>,
+        branch: Option<String>,
+        linear_keys: Vec<String>,
+        areas: Vec<String>,
+        exclude_chat_id: Option<String>,
+        json: bool,
+    },
+    WorkDone {
+        id: String,
+        json: bool,
+    },
+    WorkDelete {
+        id: String,
+        json: bool,
+    },
+}
+
+const WORK_HELP: &str = "\
+clankers work — Inspect and coordinate work in flight on the Work Board
+
+USAGE:
+  clankers work <subcommand> [options]
+
+SUBCOMMANDS:
+  list     List work items [--project <id>] [--status <in_flight|blocked|review|done>] [--linear <KEY>] [--all] [--json]
+  get      Get work item details and notes <work-id> [--json]
+  upsert   Create or update a work item --title <t> [--id <id>] [--summary <s>] [--status <s>] [--project <id>] [--branch <b>] [--chat <id>] [--swarm <id>] [--linear <KEY>] [--area <a>] [--owner <o>] [--json]
+  note     Add a coordination note to a work item <work-id> --text <t> [--author <a>] [--json]
+  check    Check for overlapping in-flight work [--title <t>] [--text <t>] [--project <id>] [--branch <b>] [--linear <KEY>] [--area <a>] [--exclude-chat <id>] [--json]
+  done     Mark a work item done <work-id> [--json]
+  delete   Delete a work item <work-id> [--json]
+";
+
+fn parse_work(args: &[String], default_chat_id: Option<String>) -> Result<Action, String> {
+    if args.is_empty() || is_help_flag(&args[0]) || args[0] == "help" {
+        return Ok(Action::Help(WORK_HELP));
+    }
+    let sub = args[0].as_str();
+    let rest = &args[1..];
+    if has_help_flag(rest) {
+        return Ok(Action::Help(WORK_HELP));
+    }
+    match sub {
+        "list" | "ls" => {
+            let mut project_id = None;
+            let mut status = None;
+            let mut linear_key = None;
+            let mut include_done = false;
+            let mut json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let (flag, inline) = split_flag(&rest[i]);
+                match flag {
+                    "--project" => project_id = Some(next_flag_value(rest, &mut i, "--project", inline)?),
+                    "--status" | "-s" => status = Some(next_flag_value(rest, &mut i, "--status", inline)?),
+                    "--linear" => linear_key = Some(next_flag_value(rest, &mut i, "--linear", inline)?),
+                    "--all" | "--include-done" => include_done = true,
+                    "--json" => json = true,
+                    other => return Err(format!("Unknown option `{other}` for `clankers work list`.")),
+                }
+                i += 1;
+            }
+            Ok(Action::Run(Command::WorkList {
+                project_id,
+                status,
+                linear_key,
+                include_done,
+                json,
+            }))
+        }
+        "get" | "show" => {
+            let mut id = None;
+            let mut json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let (flag, _) = split_flag(&rest[i]);
+                match flag {
+                    "--json" => json = true,
+                    other if other.starts_with('-') => {
+                        return Err(format!("Unknown option `{other}` for `clankers work get`."));
+                    }
+                    pos => {
+                        if id.is_none() {
+                            id = Some(pos.to_string());
+                        } else {
+                            return Err(format!("Unexpected argument `{pos}` for `clankers work get`."));
+                        }
+                    }
+                }
+                i += 1;
+            }
+            let id = id.ok_or_else(|| "Missing required <work-id> for `clankers work get`.".to_string())?;
+            Ok(Action::Run(Command::WorkGet { id, json }))
+        }
+        "upsert" | "add" | "create" => {
+            let mut id = None;
+            let mut title = None;
+            let mut summary = None;
+            let mut status = None;
+            let mut project_id = None;
+            let mut branch = None;
+            let mut chat_id = None;
+            let mut swarm_id = None;
+            let mut linear_keys = Vec::new();
+            let mut areas = Vec::new();
+            let mut owner = None;
+            let mut json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let (flag, inline) = split_flag(&rest[i]);
+                match flag {
+                    "--id" => id = Some(next_flag_value(rest, &mut i, "--id", inline)?),
+                    "--title" | "-t" => title = Some(next_flag_value(rest, &mut i, "--title", inline)?),
+                    "--summary" => summary = Some(next_flag_value(rest, &mut i, "--summary", inline)?),
+                    "--status" | "-s" => status = Some(next_flag_value(rest, &mut i, "--status", inline)?),
+                    "--project" => project_id = Some(next_flag_value(rest, &mut i, "--project", inline)?),
+                    "--branch" => branch = Some(next_flag_value(rest, &mut i, "--branch", inline)?),
+                    "--chat" => chat_id = Some(next_flag_value(rest, &mut i, "--chat", inline)?),
+                    "--swarm" | "--clank" => swarm_id = Some(next_flag_value(rest, &mut i, "--swarm", inline)?),
+                    "--linear" => linear_keys.push(next_flag_value(rest, &mut i, "--linear", inline)?),
+                    "--area" => areas.push(next_flag_value(rest, &mut i, "--area", inline)?),
+                    "--owner" => owner = Some(next_flag_value(rest, &mut i, "--owner", inline)?),
+                    "--json" => json = true,
+                    other => return Err(format!("Unknown option `{other}` for `clankers work upsert`.")),
+                }
+                i += 1;
+            }
+            let title = title.ok_or_else(|| "Missing required --title <t> for `clankers work upsert`.".to_string())?;
+            Ok(Action::Run(Command::WorkUpsert {
+                id,
+                title,
+                summary,
+                status,
+                project_id,
+                branch,
+                chat_id,
+                swarm_id,
+                linear_keys,
+                areas,
+                owner,
+                json,
+            }))
+        }
+        "note" => {
+            let mut id = None;
+            let mut author = None;
+            let mut text = None;
+            let mut json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let (flag, inline) = split_flag(&rest[i]);
+                match flag {
+                    "--author" | "--as" => author = Some(next_flag_value(rest, &mut i, "--author", inline)?),
+                    "--text" | "-m" => text = Some(next_flag_value(rest, &mut i, "--text", inline)?),
+                    "--json" => json = true,
+                    other if other.starts_with('-') => {
+                        return Err(format!("Unknown option `{other}` for `clankers work note`."));
+                    }
+                    pos => {
+                        if id.is_none() {
+                            id = Some(pos.to_string());
+                        } else if text.is_none() {
+                            text = Some(pos.to_string());
+                        } else {
+                            return Err(format!("Unexpected argument `{pos}` for `clankers work note`."));
+                        }
+                    }
+                }
+                i += 1;
+            }
+            let id = id.ok_or_else(|| "Missing required <work-id> for `clankers work note`.".to_string())?;
+            let text = text.ok_or_else(|| "Missing required --text <t> for `clankers work note`.".to_string())?;
+            Ok(Action::Run(Command::WorkNote {
+                id,
+                author,
+                text,
+                json,
+            }))
+        }
+        "check" => {
+            let mut title = None;
+            let mut text = None;
+            let mut project_id = None;
+            let mut branch = None;
+            let mut linear_keys = Vec::new();
+            let mut areas = Vec::new();
+            let mut exclude_chat_id = default_chat_id;
+            let mut json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let (flag, inline) = split_flag(&rest[i]);
+                match flag {
+                    "--title" | "-t" => title = Some(next_flag_value(rest, &mut i, "--title", inline)?),
+                    "--text" | "-q" => text = Some(next_flag_value(rest, &mut i, "--text", inline)?),
+                    "--project" => project_id = Some(next_flag_value(rest, &mut i, "--project", inline)?),
+                    "--branch" => branch = Some(next_flag_value(rest, &mut i, "--branch", inline)?),
+                    "--linear" => linear_keys.push(next_flag_value(rest, &mut i, "--linear", inline)?),
+                    "--area" => areas.push(next_flag_value(rest, &mut i, "--area", inline)?),
+                    "--exclude-chat" => {
+                        exclude_chat_id = Some(next_flag_value(rest, &mut i, "--exclude-chat", inline)?)
+                    }
+                    "--json" => json = true,
+                    other => return Err(format!("Unknown option `{other}` for `clankers work check`.")),
+                }
+                i += 1;
+            }
+            Ok(Action::Run(Command::WorkCheck {
+                title,
+                text,
+                project_id,
+                branch,
+                linear_keys,
+                areas,
+                exclude_chat_id,
+                json,
+            }))
+        }
+        "done" => {
+            let mut id = None;
+            let mut json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let (flag, _) = split_flag(&rest[i]);
+                match flag {
+                    "--json" => json = true,
+                    other if other.starts_with('-') => {
+                        return Err(format!("Unknown option `{other}` for `clankers work done`."));
+                    }
+                    pos => {
+                        if id.is_none() {
+                            id = Some(pos.to_string());
+                        } else {
+                            return Err(format!("Unexpected argument `{pos}` for `clankers work done`."));
+                        }
+                    }
+                }
+                i += 1;
+            }
+            let id = id.ok_or_else(|| "Missing required <work-id> for `clankers work done`.".to_string())?;
+            Ok(Action::Run(Command::WorkDone { id, json }))
+        }
+        "delete" | "rm" => {
+            let mut id = None;
+            let mut json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let (flag, _) = split_flag(&rest[i]);
+                match flag {
+                    "--json" => json = true,
+                    other if other.starts_with('-') => {
+                        return Err(format!("Unknown option `{other}` for `clankers work delete`."));
+                    }
+                    pos => {
+                        if id.is_none() {
+                            id = Some(pos.to_string());
+                        } else {
+                            return Err(format!("Unexpected argument `{pos}` for `clankers work delete`."));
+                        }
+                    }
+                }
+                i += 1;
+            }
+            let id = id.ok_or_else(|| "Missing required <work-id> for `clankers work delete`.".to_string())?;
+            Ok(Action::Run(Command::WorkDelete { id, json }))
+        }
+        other => Err(format!(
+            "Unknown `clankers work` subcommand `{other}`. Run `clankers work --help`."
+        )),
+    }
 }
 
 fn is_help_flag(arg: &str) -> bool {
@@ -1040,6 +1344,7 @@ fn parse_args(raw_args: &[String], default_chat_id: Option<String>) -> Result<Ac
         "slack" => parse_slack(&raw_args[1..]),
         "grok-bot" => parse_grok_bot(&raw_args[1..]),
         "browser" => parse_browser(&raw_args[1..], default_chat_id),
+        "work" => parse_work(&raw_args[1..], default_chat_id),
         "clank" | "swarm" => parse_swarm(&raw_args[1..], default_chat_id),
         "trigger" => parse_trigger(&raw_args[1..]),
         "team" => parse_team(&raw_args[1..]),
@@ -6314,6 +6619,94 @@ fn format_human_output(cmd: &Command, val: &Value) -> String {
             let t = tone.as_deref().unwrap_or("info");
             format!("Sent UI toast [{t}]: {message}")
         }
+        Command::WorkList { .. } => {
+            let Some(items) = val.get("items").and_then(Value::as_array) else {
+                return serde_json::to_string_pretty(val).unwrap_or_default();
+            };
+            if items.is_empty() {
+                return "No work items on the Work Board.".to_string();
+            }
+            let mut lines = Vec::with_capacity(items.len());
+            for item in items {
+                let id = val_str(item, &["id"]);
+                let status = val_str(item, &["status"]);
+                let title = val_str(item, &["title"]);
+                let keys = item
+                    .get("linear_keys")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    })
+                    .unwrap_or_default();
+                let key_part = if keys.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{keys}]")
+                };
+                lines.push(format!("{id} ({status}){key_part} {title}"));
+            }
+            lines.join("\n")
+        }
+        Command::WorkGet { .. } => {
+            let Some(item) = val.get("item") else {
+                return serde_json::to_string_pretty(val).unwrap_or_default();
+            };
+            let id = val_str(item, &["id"]);
+            let status = val_str(item, &["status"]);
+            let title = val_str(item, &["title"]);
+            let summary = val_str(item, &["summary"]);
+            let mut out = vec![format!("{id} [{status}] {title}")];
+            if !summary.is_empty() {
+                out.push(format!("Summary: {summary}"));
+            }
+            if let Some(notes) = val.get("notes").and_then(Value::as_array) {
+                if !notes.is_empty() {
+                    out.push("Notes:".to_string());
+                    for n in notes {
+                        out.push(format!(
+                            "  - {}: {}",
+                            val_str(n, &["author"]),
+                            val_str(n, &["text"])
+                        ));
+                    }
+                }
+            }
+            out.join("\n")
+        }
+        Command::WorkUpsert { .. } | Command::WorkDone { .. } => {
+            let id = val_str(val, &["id"]);
+            let status = val_str(val, &["status"]);
+            let title = val_str(val, &["title"]);
+            format!("Saved work item {id} [{status}]: {title}")
+        }
+        Command::WorkNote { id, .. } => {
+            format!("Added note to work item {id}.")
+        }
+        Command::WorkCheck { .. } => {
+            let Some(overlaps) = val.get("overlaps").and_then(Value::as_array) else {
+                return serde_json::to_string_pretty(val).unwrap_or_default();
+            };
+            if overlaps.is_empty() {
+                return "No overlapping work in flight.".to_string();
+            }
+            overlaps
+                .iter()
+                .map(|m| {
+                    format!(
+                        "- {} [{}]: {} ({})",
+                        val_str(m, &["work_item_id"]),
+                        val_str(m, &["kind"]),
+                        val_str(m, &["title"]),
+                        val_str(m, &["reason"])
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        Command::WorkDelete { id, .. } => format!("Deleted work item {id}."),
     }
 }
 
@@ -8333,6 +8726,172 @@ async fn execute(cmd: Command) -> Result<String, CliError> {
                     .json(&Value::Object(body)),
             )
         }
+        Command::WorkList {
+            project_id,
+            status,
+            linear_key,
+            include_done,
+            json,
+        } => {
+            let mut params: Vec<(&str, String)> = Vec::new();
+            if let Some(p) = project_id {
+                params.push(("project_id", p.clone()));
+            }
+            if let Some(s) = status {
+                params.push(("status", s.clone()));
+            }
+            if let Some(l) = linear_key {
+                params.push(("linear_key", l.clone()));
+            }
+            params.push((
+                "include_done",
+                if *include_done { "true" } else { "false" }.to_string(),
+            ));
+            (
+                *json,
+                client.get(format!("{base_url}/api/work")).query(&params),
+            )
+        }
+        Command::WorkGet { id, json } => {
+            let enc = encode_path_segment(id);
+            (*json, client.get(format!("{base_url}/api/work/{enc}")))
+        }
+        Command::WorkUpsert {
+            id,
+            title,
+            summary,
+            status,
+            project_id,
+            branch,
+            chat_id,
+            swarm_id,
+            linear_keys,
+            areas,
+            owner,
+            json,
+        } => {
+            let mut body = Map::new();
+            body.insert("title".into(), Value::String(title.clone()));
+            if let Some(v) = id {
+                body.insert("id".into(), Value::String(v.clone()));
+            }
+            if let Some(v) = summary {
+                body.insert("summary".into(), Value::String(v.clone()));
+            }
+            if let Some(v) = status {
+                body.insert("status".into(), Value::String(v.clone()));
+            }
+            if let Some(v) = project_id {
+                body.insert("project_id".into(), Value::String(v.clone()));
+            }
+            if let Some(v) = branch {
+                body.insert("branch".into(), Value::String(v.clone()));
+            }
+            if let Some(v) = chat_id {
+                body.insert("chat_id".into(), Value::String(v.clone()));
+            }
+            if let Some(v) = swarm_id {
+                body.insert("swarm_id".into(), Value::String(v.clone()));
+            }
+            if !linear_keys.is_empty() {
+                body.insert(
+                    "linear_keys".into(),
+                    Value::Array(linear_keys.iter().cloned().map(Value::String).collect()),
+                );
+            }
+            if !areas.is_empty() {
+                body.insert(
+                    "areas".into(),
+                    Value::Array(areas.iter().cloned().map(Value::String).collect()),
+                );
+            }
+            if let Some(v) = owner {
+                body.insert("owner".into(), Value::String(v.clone()));
+            }
+            (
+                *json,
+                client
+                    .post(format!("{base_url}/api/work"))
+                    .json(&Value::Object(body)),
+            )
+        }
+        Command::WorkNote {
+            id,
+            author,
+            text,
+            json,
+        } => {
+            let enc = encode_path_segment(id);
+            let mut body = Map::new();
+            body.insert("text".into(), Value::String(text.clone()));
+            if let Some(a) = author {
+                body.insert("author".into(), Value::String(a.clone()));
+            }
+            (
+                *json,
+                client
+                    .post(format!("{base_url}/api/work/{enc}/notes"))
+                    .json(&Value::Object(body)),
+            )
+        }
+        Command::WorkCheck {
+            title,
+            text,
+            project_id,
+            branch,
+            linear_keys,
+            areas,
+            exclude_chat_id,
+            json,
+        } => {
+            let mut body = Map::new();
+            if let Some(v) = title {
+                body.insert("title".into(), Value::String(v.clone()));
+            }
+            if let Some(v) = text {
+                body.insert("text".into(), Value::String(v.clone()));
+            }
+            if let Some(v) = project_id {
+                body.insert("project_id".into(), Value::String(v.clone()));
+            }
+            if let Some(v) = branch {
+                body.insert("branch".into(), Value::String(v.clone()));
+            }
+            if !linear_keys.is_empty() {
+                body.insert(
+                    "linear_keys".into(),
+                    Value::Array(linear_keys.iter().cloned().map(Value::String).collect()),
+                );
+            }
+            if !areas.is_empty() {
+                body.insert(
+                    "areas".into(),
+                    Value::Array(areas.iter().cloned().map(Value::String).collect()),
+                );
+            }
+            if let Some(v) = exclude_chat_id {
+                body.insert("exclude_chat_id".into(), Value::String(v.clone()));
+            }
+            (
+                *json,
+                client
+                    .post(format!("{base_url}/api/work/check"))
+                    .json(&Value::Object(body)),
+            )
+        }
+        Command::WorkDone { id, json } => {
+            let enc = encode_path_segment(id);
+            (
+                *json,
+                client
+                    .patch(format!("{base_url}/api/work/{enc}"))
+                    .json(&json!({ "status": "done" })),
+            )
+        }
+        Command::WorkDelete { id, json } => {
+            let enc = encode_path_segment(id);
+            (*json, client.delete(format!("{base_url}/api/work/{enc}")))
+        }
         Command::TeamPersonas { .. }
         | Command::TeamMessages { .. }
         | Command::ChatsList { .. }
@@ -9907,5 +10466,77 @@ mod tests {
             "status": "running"
         });
         assert_eq!(format_human_output(&buf_cmd, &buf), "hello terminal\n");
+    }
+
+    #[test]
+    fn parses_work_board_commands() {
+        assert_eq!(
+            parse_args(
+                &s(&["work", "list", "--project", "p1", "--linear", "ENG-12", "--all", "--json"]),
+                None
+            )
+            .unwrap(),
+            Action::Run(Command::WorkList {
+                project_id: Some("p1".into()),
+                status: None,
+                linear_key: Some("ENG-12".into()),
+                include_done: true,
+                json: true,
+            })
+        );
+        assert_eq!(
+            parse_args(
+                &s(&[
+                    "work", "upsert", "--title", "Auth cleanup", "--linear", "ENG-42",
+                    "--area", "backend/src/auth.rs", "--status", "in_flight"
+                ]),
+                None
+            )
+            .unwrap(),
+            Action::Run(Command::WorkUpsert {
+                id: None,
+                title: "Auth cleanup".into(),
+                summary: None,
+                status: Some("in_flight".into()),
+                project_id: None,
+                branch: None,
+                chat_id: None,
+                swarm_id: None,
+                linear_keys: vec!["ENG-42".into()],
+                areas: vec!["backend/src/auth.rs".into()],
+                owner: None,
+                json: false,
+            })
+        );
+        assert_eq!(
+            parse_args(
+                &s(&["work", "note", "wrk_1", "--text", "Touching routes", "--author", "pm"]),
+                None
+            )
+            .unwrap(),
+            Action::Run(Command::WorkNote {
+                id: "wrk_1".into(),
+                author: Some("pm".into()),
+                text: "Touching routes".into(),
+                json: false,
+            })
+        );
+        assert_eq!(
+            parse_args(
+                &s(&["work", "check", "--title", "ENG-42"]),
+                Some("chat-9".into())
+            )
+            .unwrap(),
+            Action::Run(Command::WorkCheck {
+                title: Some("ENG-42".into()),
+                text: None,
+                project_id: None,
+                branch: None,
+                linear_keys: vec![],
+                areas: vec![],
+                exclude_chat_id: Some("chat-9".into()),
+                json: false,
+            })
+        );
     }
 }

@@ -63,11 +63,96 @@ export interface TopicDivergenceSuggestion {
   detected_at: string;
 }
 
+export interface WorkOverlapSuggestion {
+  work_item_id: string;
+  work_title: string;
+  existing_chat_id?: string | null;
+  existing_swarm_id?: string | null;
+  linear_keys?: string[];
+  reason: string;
+  kind: 'linear_key' | 'branch' | 'area' | 'topic' | string;
+  detected_at: string;
+}
+
+export type WorkStatus = 'in_flight' | 'blocked' | 'review' | 'done';
+
+export interface WorkItem {
+  id: string;
+  title: string;
+  summary: string;
+  status: WorkStatus;
+  project_id: string | null;
+  branch: string | null;
+  chat_id: string | null;
+  swarm_id: string | null;
+  linear_keys: string[];
+  areas: string[];
+  owner: string;
+  notes_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface WorkNote {
+  id: string;
+  work_item_id: string;
+  author: string;
+  text: string;
+  created_at: string;
+}
+
+export interface WorkActivityEntry {
+  id: string;
+  work_item_id: string;
+  work_title: string;
+  chat_id: string | null;
+  swarm_id: string | null;
+  author: string;
+  text: string;
+  created_at: string;
+}
+
+export interface WorkBoardSnapshot {
+  items: WorkItem[];
+  recent_notes: WorkActivityEntry[];
+}
+
+export interface WorkItemDetail {
+  item: WorkItem;
+  notes: WorkNote[];
+}
+
+export interface UpsertWorkItemInput {
+  id?: string;
+  title: string;
+  summary?: string;
+  status?: WorkStatus;
+  project_id?: string | null;
+  branch?: string | null;
+  chat_id?: string | null;
+  swarm_id?: string | null;
+  linear_keys?: string[];
+  areas?: string[];
+  owner?: string;
+}
+
+export interface UpdateWorkItemInput {
+  title?: string;
+  summary?: string;
+  status?: WorkStatus;
+  project_id?: string;
+  branch?: string;
+  linear_keys?: string[];
+  areas?: string[];
+  owner?: string;
+}
+
 export interface Chat {
   id: string;
   title: string;
   title_locked?: boolean;
   topic_divergence?: TopicDivergenceSuggestion | null;
+  work_overlap?: WorkOverlapSuggestion | null;
   model: string;
   agent_id: string;
   project_id: string | null;
@@ -116,6 +201,7 @@ export interface UpdateChatInput {
   title?: string;
   title_locked?: boolean;
   dismiss_topic_divergence?: boolean;
+  dismiss_work_overlap?: boolean;
   model?: string;
   agent_id?: string;
   project_id?: string;
@@ -819,6 +905,7 @@ export type ServerWsEvent =
   | { type: 'terminal:output'; payload: { id: string; data_b64: string } }
   | { type: 'terminal:exit'; payload: { id: string; exit_code: number | null } }
   | { type: 'grok_bot:request'; payload: GrokBotRequest }
+  | { type: 'work:updated'; payload: { work_item_id: string | null } }
   /** Flat alias some backend paths may emit; `chat:updated` is the canonical event. */
   | { type: 'chat_updated'; chat?: Chat; payload?: Chat }
   | { type: 'ui_command'; command?: UiCommand; payload?: { command?: UiCommand } | UiCommand };

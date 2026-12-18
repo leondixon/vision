@@ -138,6 +138,7 @@ import {
 } from '../changeGuide';
 import { swarmStore } from './swarm.svelte';
 import { grokBotStore } from './grokBot.svelte';
+import { workStore } from './work.svelte';
 import { teamStore } from './team.svelte';
 import type { TeamActionCard } from '../teamTypes';
 import type {
@@ -1328,6 +1329,10 @@ class AppStore {
         this.handleGrokBotRequest(event.payload);
         break;
       }
+      case 'work:updated': {
+        void workStore.refresh();
+        break;
+      }
     }
   }
 
@@ -1924,6 +1929,19 @@ class AppStore {
       this.upsertChat(updated);
     } catch (e: any) {
       this.showErrorToast(e?.message || 'Failed to dismiss suggestion');
+    }
+  }
+
+  async dismissWorkOverlap(chatId: string) {
+    const existing = this.chats.find((c) => c.id === chatId);
+    if (existing?.work_overlap) {
+      this.upsertChat({ ...existing, work_overlap: null });
+    }
+    try {
+      const updated = await api.updateChat(chatId, { dismiss_work_overlap: true });
+      this.upsertChat(updated);
+    } catch (e: any) {
+      this.showErrorToast(e?.message || 'Failed to dismiss overlap warning');
     }
   }
 

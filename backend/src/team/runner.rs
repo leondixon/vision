@@ -95,6 +95,7 @@ pub struct RunnerContext {
     pub recent_messages: Vec<TeamMessageRecord>,
     pub existing_ref_codes: HashSet<String>,
     pub open_linear_issues: Vec<LinearIssue>,
+    pub active_work_items: Vec<crate::work::WorkItem>,
 }
 
 #[derive(Debug, Clone)]
@@ -655,6 +656,20 @@ impl TeamRunner {
 
         let existing_ref_codes = team_db::list_existing_card_ref_codes(&state.db).unwrap_or_default();
 
+        let wants_work = persona
+            .sources
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case("work"));
+        let active_work_items = if wants_work {
+            crate::work::list_work_items(&state.db, None, None, false, None).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let in_flight_linear_keys: HashSet<String> = active_work_items
+            .iter()
+            .flat_map(|w| w.linear_keys.iter().map(|k| k.trim().to_uppercase()))
+            .collect();
+
         let wants_linear = persona
             .sources
             .iter()
@@ -677,9 +692,10 @@ impl TeamRunner {
                                 || st.contains("cancel")
                                 || st.contains("duplicate")
                                 || st.contains("completed");
+                            let key = issue.identifier.trim().to_uppercase();
                             !closed
-                                && !existing_ref_codes
-                                    .contains(&issue.identifier.trim().to_uppercase())
+                                && !existing_ref_codes.contains(&key)
+                                && !in_flight_linear_keys.contains(&key)
                         })
                         .collect(),
                     _ => Vec::new(),
@@ -697,6 +713,7 @@ impl TeamRunner {
             recent_messages,
             existing_ref_codes,
             open_linear_issues,
+            active_work_items,
         }
     }
 
@@ -1156,6 +1173,39 @@ fn build_llm_prompt(
                 .map(|s| s.as_str())
                 .collect::<Vec<_>>()
                 .join(", ")
+        ));
+    }
+
+    if !ctx.active_work_items.is_empty() {
+        let work_text: Vec<String> = ctx
+            .active_work_items
+            .iter()
+            .take(15)
+            .map(|w| {
+                let keys = if w.linear_keys.is_empty() {
+                    "ticketless".to_string()
+                } else {
+                    w.linear_keys.join(",")
+                };
+                let areas = if w.areas.is_empty() {
+                    String::new()
+                } else {
+                    format!(" areas=[{}]", w.areas.join(", "))
+                };
+                format!(
+                    "- {} [{} | {}] \"{}\"{} — {}",
+                    w.id,
+                    w.status,
+                    keys,
+                    w.title,
+                    areas,
+                    w.summary
+                )
+            })
+            .collect();
+        sections.push(format!(
+            "Active Work Board items in flight (do NOT suggest Linear tickets already in flight, and flag/avoid tickets that overlap with ticketless work below):\n{}",
+            work_text.join("\n")
         ));
     }
 
@@ -2207,6 +2257,7 @@ mod tests {
             recent_messages: vec![],
             existing_ref_codes: HashSet::new(),
             open_linear_issues: vec![],
+            active_work_items: vec![],
         };
         let raw = r#"{"text":"Check this","action_card":{"kind":"linear","ref_code":"SEC-1","title":"XSS check","summary":"Ensure URL sanitized","tags":["Sec"],"suggested_prompt":"Fix","url":"javascript:alert(1)"}}"#;
         let out = parse_llm_output(raw, &p, &ctx).unwrap();
@@ -2446,6 +2497,7 @@ mod tests {
             recent_messages: vec![],
             existing_ref_codes: HashSet::new(),
             open_linear_issues: vec![],
+            active_work_items: vec![],
         };
         // JSON-only LLM prompt should NOT include shell CLI commands
         let llm_prompt = build_llm_prompt(&persona, &ctx, None);

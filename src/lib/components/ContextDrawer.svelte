@@ -37,13 +37,15 @@
     Maximize2,
     Minimize2,
     Terminal,
-    Globe
+    Globe,
+    Layers
   } from 'lucide-svelte';
   import { untrack } from 'svelte';
   import { guideFiles } from '../changeGuide';
   import { store } from '../stores/app.svelte';
   import { swarmStore } from '../stores/swarm.svelte';
   import { terminalStore } from '../stores/terminal.svelte';
+  import { workStore } from '../stores/work.svelte';
   import type { ContextDrawerTab } from '../uiState';
   import BrowserPanel from './BrowserPanel.svelte';
   import ChangesPanel from './ChangesPanel.svelte';
@@ -56,6 +58,7 @@
   import DrawerLauncherHome from './drawer/DrawerLauncherHome.svelte';
   import LinearTabPanel from './drawer/LinearTabPanel.svelte';
   import SlackTabPanel from './drawer/SlackTabPanel.svelte';
+  import WorkBoardPanel from './drawer/WorkBoardPanel.svelte';
   import { LinearTabState, SlackTabState } from './drawer/integrationState.svelte';
   import { IconButton, Tabs, tabId, tabPanelId, type TabItem } from './ui';
 
@@ -94,6 +97,7 @@
 
   const tabs = $derived.by<TabItem<PanelTab>[]>(() => {
     const liveSwarms = swarmStore.hasLiveSwarm ? swarmStore.liveSwarmCount : 0;
+    const activeWork = workStore.activeCount;
     const docsBadge =
       docOpenCommentCount > 0
         ? { badge: docOpenCommentCount, badgeTone: 'accent' as const, title: `Docs (${plural(docOpenCommentCount, 'draft comment', 'draft comments')})` }
@@ -121,6 +125,18 @@
       },
       { id: 'docs', label: 'Docs', icon: docsIcon, ...docsBadge },
       { id: 'browser', label: 'Browser', icon: browserIcon },
+      {
+        id: 'work',
+        label: 'Work',
+        icon: workIcon,
+        ...(activeWork > 0
+          ? {
+              badge: activeWork,
+              badgeTone: 'accent' as const,
+              title: `Work Board (${plural(activeWork, 'item in flight', 'items in flight')})`
+            }
+          : {})
+      },
       { id: 'linear', label: 'Linear', icon: linearIcon },
       { id: 'slack', label: 'Slack', icon: slackIcon },
       {
@@ -320,6 +336,10 @@
       void slack.loadChannels();
     } else if (activeTab === 'diff') {
       void store.refreshActiveDiff();
+    } else if (activeTab === 'work') {
+      untrack(() => {
+        void workStore.refresh();
+      });
     } else if (activeTab === 'swarm') {
       untrack(() => {
         void swarmStore.refreshSwarms().then(() => {
@@ -346,6 +366,7 @@
 {#snippet terminalIcon()}<Terminal size={12} />{/snippet}
 {#snippet docsIcon()}<FileText size={12} />{/snippet}
 {#snippet browserIcon()}<Globe size={12} />{/snippet}
+{#snippet workIcon()}<Layers size={12} />{/snippet}
 {#snippet linearIcon()}<Ticket size={12} />{/snippet}
 {#snippet slackIcon()}<Hash size={12} />{/snippet}
 {#snippet diffIcon()}<GitBranch size={12} />{/snippet}
@@ -436,7 +457,9 @@
         aria-labelledby={tabId(TAB_ID_PREFIX, activeTab)}
         class="tab-panel"
       >
-        {#if activeTab === 'linear'}
+        {#if activeTab === 'work'}
+          <WorkBoardPanel />
+        {:else if activeTab === 'linear'}
           <LinearTabPanel {linear} />
         {:else if activeTab === 'slack'}
           <SlackTabPanel {slack} />

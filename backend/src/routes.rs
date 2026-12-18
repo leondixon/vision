@@ -311,6 +311,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::swarm::routes::swarm_router())
         .merge(crate::team::routes::team_router())
         .merge(crate::grok_bot::grok_bot_router())
+        .merge(crate::work::work_router())
         .with_state(state)
 }
 

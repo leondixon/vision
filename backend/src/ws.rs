@@ -96,6 +96,8 @@ pub enum ServerEvent {
     },
     #[serde(rename = "grok_bot:request")]
     GrokBotRequest(crate::grok_bot::GrokBotRequestRecord),
+    #[serde(rename = "work:updated")]
+    WorkUpdated { work_item_id: Option<String> },
     #[serde(rename = "ui_command")]
     UiCommand(UiCommandReq),
 }

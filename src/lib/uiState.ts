@@ -23,6 +23,7 @@ const MAX_STORED_DRAWER_STATES = 100;
 
 export type ContextDrawerTab =
   | 'home'
+  | 'work'
   | 'linear'
   | 'slack'
   | 'diff'
@@ -69,6 +70,7 @@ export const DEFAULT_UI_STATE: PersistedUiState = {
 function isContextDrawerTab(value: unknown): value is ContextDrawerTab {
   return (
     value === 'home' ||
+    value === 'work' ||
     value === 'linear' ||
     value === 'slack' ||
     value === 'diff' ||

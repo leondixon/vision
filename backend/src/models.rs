@@ -199,6 +199,21 @@ pub struct TopicDivergenceSuggestion {
     pub detected_at: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkOverlapSuggestion {
+    pub work_item_id: String,
+    pub work_title: String,
+    #[serde(default)]
+    pub existing_chat_id: Option<String>,
+    #[serde(default)]
+    pub existing_swarm_id: Option<String>,
+    #[serde(default)]
+    pub linear_keys: Vec<String>,
+    pub reason: String,
+    pub kind: String,
+    pub detected_at: String,
+}
+
 pub const MAX_INBOX_BADGE_CHARS: usize = 40;
 pub const MAX_INBOX_SUMMARY_CHARS: usize = 500;
 pub const MAX_UI_COMMAND_MESSAGE_CHARS: usize = 500;
@@ -248,6 +263,8 @@ pub struct Chat {
     pub title_locked: bool,
     #[serde(default)]
     pub topic_divergence: Option<TopicDivergenceSuggestion>,
+    #[serde(default)]
+    pub work_overlap: Option<WorkOverlapSuggestion>,
     pub model: String,
     #[serde(default = "default_agent_id")]
     pub agent_id: String,
@@ -312,6 +329,8 @@ pub struct UpdateChatReq {
     pub title_locked: Option<bool>,
     #[serde(default)]
     pub dismiss_topic_divergence: bool,
+    #[serde(default)]
+    pub dismiss_work_overlap: bool,
     pub model: Option<String>,
     pub agent_id: Option<String>,
     /// Pass `Some("")` to clear `project_id` to `None`.

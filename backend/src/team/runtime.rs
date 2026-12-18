@@ -330,7 +330,7 @@ pub fn build_prompt_envelope(
     let is_user_chat = batch.iter().any(|t| t.source == "user");
     if is_user_chat {
         out.push_str(
-            "The user is chatting with you directly. Read INSTRUCTIONS.md and MEMORY.md, use available tools (such as `clankers grok-bot ...`, `clankers linear ...`, `clankers chats ...`) when helpful, and reply directly and conversationally to the user.",
+            "The user is chatting with you directly. Read INSTRUCTIONS.md and MEMORY.md, use available tools (such as `clankers grok-bot ...`, `clankers linear ...`, `clankers chats ...`, `clankers work ...`) when helpful, and reply directly and conversationally to the user.",
         );
     } else {
         out.push_str("Read INSTRUCTIONS.md and MEMORY.md before acting. Reply NO_REPLY to stay silent.");

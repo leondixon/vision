@@ -19,6 +19,7 @@
     Bot,
     Check,
     Inbox,
+    Layers,
     X
   } from 'lucide-svelte';
   import { tick, untrack } from 'svelte';
@@ -1124,6 +1125,51 @@
             </button>
           {/if}
           <div class="composer-dock-inner">
+            {#if chat.work_overlap}
+              {@const overlap = chat.work_overlap}
+              <div class="topic-divergence-banner work-overlap-banner" role="status" in:fly|global={cardIn(chat.id)}>
+                <Layers size={14} class="divergence-icon" aria-hidden="true" />
+                <div class="divergence-copy">
+                  <span class="divergence-heading">
+                    Possible overlap with <strong>{overlap.work_title}</strong>
+                  </span>
+                  {#if overlap.reason}
+                    <span class="divergence-reason">{overlap.reason}</span>
+                  {/if}
+                </div>
+                <div class="divergence-actions">
+                  {#if overlap.existing_chat_id && overlap.existing_chat_id !== chat.id}
+                    <button
+                      type="button"
+                      class="divergence-new-btn"
+                      onclick={() => overlap.existing_chat_id && void store.selectChat(overlap.existing_chat_id)}
+                    >
+                      Open existing chat
+                    </button>
+                  {:else}
+                    <button
+                      type="button"
+                      class="divergence-new-btn"
+                      onclick={() => {
+                        store.contextDrawerTab = 'work';
+                        store.contextDrawerOpen = true;
+                      }}
+                    >
+                      Open Work Board
+                    </button>
+                  {/if}
+                  <button
+                    type="button"
+                    class="divergence-dismiss-btn"
+                    aria-label="Dismiss overlap warning"
+                    title="Ignore overlap warning"
+                    onclick={() => void store.dismissWorkOverlap(chat.id)}
+                  >
+                    <X size={13} aria-hidden="true" />
+                  </button>
+                </div>
+              </div>
+            {/if}
             {#if chat.topic_divergence}
               {@const divergence = chat.topic_divergence}
               <div class="topic-divergence-banner" role="status" in:fly|global={cardIn(chat.id)}>

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onMount } from 'svelte';
   import {
     ArrowRightLeft,
     ChevronRight,
@@ -6,6 +7,7 @@
     GitBranch,
     Globe,
     Hash,
+    Layers,
     MessagesSquare,
     Network,
     Terminal,
@@ -16,6 +18,7 @@
   import { store } from '../../stores/app.svelte';
   import { swarmStore } from '../../stores/swarm.svelte';
   import { teamStore } from '../../stores/team.svelte';
+  import { workStore } from '../../stores/work.svelte';
   import ChatStatusIcon from '../ChatStatusIcon.svelte';
   import { Badge } from '../ui';
   import type { ContextDrawerTab } from '../../uiState';
@@ -46,6 +49,7 @@
     { tab: 'terminal', label: 'Terminal', icon: Terminal, count: terminalRunningCount },
     { tab: 'docs', label: 'Docs', icon: FileText, count: docFileCount },
     { tab: 'browser', label: 'Browser', icon: Globe },
+    { tab: 'work', label: 'Work Board', icon: Layers, count: workStore.activeCount },
     { tab: 'linear', label: 'Linear', icon: Ticket },
     { tab: 'slack', label: 'Slack', icon: Hash }
   ]);
@@ -59,6 +63,12 @@
   // Strictly the swarm linked to the active chat.
   const homeSwarm = $derived(swarmStore.linkedSwarmForChat(store.activeChatId));
   const homeSwarmLive = $derived(homeSwarm?.status === 'live');
+
+  onMount(() => {
+    if (!workStore.loaded && !workStore.loading) {
+      void workStore.refresh();
+    }
+  });
 
   function openHandoff() {
     if (!store.activeChat) return;
