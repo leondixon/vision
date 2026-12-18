@@ -54,7 +54,7 @@
           ]
         }
       ],
-      "identity": null,
+      "identity": "-",
       "extendInfo": {
         "NSAppleEventsUsageDescription": "Roger uses Apple Events to automate macOS apps and workflows you authorize.",
         "NSContactsUsageDescription": "Roger accesses your Contacts when you ask an assistant to look up contact information.",
