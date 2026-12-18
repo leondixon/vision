@@ -260,6 +260,30 @@ impl SwarmManager {
         }
     }
 
+    pub fn active_working_members(&self) -> Vec<(String, String)> {
+        let insts: Vec<(String, Arc<SwarmInstance>)> = self
+            .instances
+            .read()
+            .unwrap()
+            .iter()
+            .map(|(id, inst)| (id.clone(), inst.clone()))
+            .collect();
+        let mut out = Vec::new();
+        for (swarm_id, inst) in insts {
+            for member in inst.working_member_names() {
+                out.push((swarm_id.clone(), member));
+            }
+        }
+        out
+    }
+
+    pub fn resume_worker_after_reload(&self, swarm_id: &str, member_name: &str) -> bool {
+        let Some(inst) = self.get(swarm_id) else {
+            return false;
+        };
+        inst.resume_worker_after_reload(member_name).unwrap_or(false)
+    }
+
     pub fn shutdown_all(&self) {
         let insts: Vec<Arc<SwarmInstance>> =
             self.instances.read().unwrap().values().cloned().collect();

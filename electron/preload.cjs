@@ -59,5 +59,12 @@ contextBridge.exposeInMainWorld('clankers', {
   showItemInFolder: (filePath) => ipcRenderer.invoke('show-item-in-folder', filePath),
   openPath: (filePath) => ipcRenderer.invoke('open-path', filePath),
   copyImageFromUrl: (url) => ipcRenderer.invoke('copy-image-from-url', url),
+  getDevBackendStatus: () => ipcRenderer.invoke('dev-backend:get-status'),
+  reloadDevBackend: () => ipcRenderer.invoke('dev-backend:reload'),
+  onDevBackendStatus: (callback) => {
+    const handler = (_event, status) => callback(status);
+    ipcRenderer.on('dev-backend:status', handler);
+    return () => ipcRenderer.removeListener('dev-backend:status', handler);
+  },
   platform: process.platform
 });

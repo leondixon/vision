@@ -87,6 +87,21 @@ let quickEntryWindow = null;
 let backendRestartCount = 0;
 let isQuitting = false;
 let isShuttingDownBackend = false;
+let isReloadingBackend = false;
+let devReloadInFlight = null;
+let devPendingChangesDuringReload = false;
+const devBackendWatchers = [];
+const devChangedFileSet = new Set();
+let devWatchDebounceTimer = null;
+const devBackendStatus = {
+  enabled: IS_DEV,
+  state: 'clean',
+  changedFiles: [],
+  error: null,
+  lastReloadedAt: null,
+  resumedChats: 0,
+  resumedWorkers: 0
+};
 
 function buildBackendEnv() {
   const home = os.homedir();
@@ -166,7 +181,7 @@ async function ensureBackend() {
     if (backendProc === proc) {
       backendProc = null;
     }
-    if (isQuitting) return;
+    if (isQuitting || isReloadingBackend) return;
 
     console.error(`[rust] backend exited unexpectedly (code=${code}, signal=${signal})`);
     if (backendRestartCount < MAX_BACKEND_RESTARTS) {
@@ -194,6 +209,303 @@ async function ensureBackend() {
     await new Promise((r) => setTimeout(r, delay));
   }
   throw new Error('Timed out waiting for Rust backend to start');
+}
+
+function getDevBackendStatusSnapshot() {
+  return {
+    ...devBackendStatus,
+    changedFiles: [...devBackendStatus.changedFiles]
+  };
+}
+
+function broadcastDevBackendStatus() {
+  const snapshot = getDevBackendStatusSnapshot();
+  for (const win of BrowserWindow.getAllWindows()) {
+    if (!win.isDestroyed()) {
+      win.webContents.send('dev-backend:status', snapshot);
+    }
+  }
+}
+
+function isWatchedBackendFile(filename) {
+  if (!filename || typeof filename !== 'string') return false;
+  const normalized = filename.replace(/\\/g, '/');
+  if (normalized.startsWith('target/') || normalized.includes('/target/')) return false;
+  if (normalized.endsWith('~') || normalized.endsWith('.swp') || normalized.endsWith('.tmp')) {
+    return false;
+  }
+  return (
+    normalized.endsWith('.rs') ||
+    normalized === 'Cargo.toml' ||
+    normalized === 'Cargo.lock' ||
+    normalized.endsWith('/Cargo.toml') ||
+    normalized.endsWith('/Cargo.lock')
+  );
+}
+
+function noteDevBackendFileChange(filename) {
+  if (!isWatchedBackendFile(filename)) return;
+  const cleanName = path.basename(filename);
+  if (devBackendStatus.state === 'building' || devBackendStatus.state === 'reloading') {
+    devPendingChangesDuringReload = true;
+    devChangedFileSet.add(cleanName);
+    return;
+  }
+  devChangedFileSet.add(cleanName);
+  if (devWatchDebounceTimer) clearTimeout(devWatchDebounceTimer);
+  devWatchDebounceTimer = setTimeout(() => {
+    devWatchDebounceTimer = null;
+    if (devBackendStatus.state === 'building' || devBackendStatus.state === 'reloading') {
+      devPendingChangesDuringReload = true;
+      return;
+    }
+    devBackendStatus.state = 'stale';
+    devBackendStatus.error = null;
+    devBackendStatus.changedFiles = [...devChangedFileSet].slice(0, 8);
+    broadcastDevBackendStatus();
+  }, 250);
+}
+
+function startDevBackendWatcher() {
+  if (!IS_DEV || app.isPackaged) return;
+  const root = path.resolve(__dirname, '..');
+  const backendSrc = path.join(root, 'backend', 'src');
+  const backendDir = path.join(root, 'backend');
+
+  try {
+    if (fs.existsSync(backendSrc)) {
+      const watcher = fs.watch(backendSrc, { recursive: true }, (_eventType, filename) => {
+        if (filename) noteDevBackendFileChange(filename.toString());
+      });
+      watcher.on('error', (err) => {
+        console.warn('[dev-reload] backend/src watcher error:', err?.message || err);
+      });
+      devBackendWatchers.push(watcher);
+    }
+  } catch (err) {
+    console.warn('[dev-reload] failed to watch backend/src:', err?.message || err);
+  }
+
+  try {
+    if (fs.existsSync(backendDir)) {
+      const watcher = fs.watch(backendDir, (_eventType, filename) => {
+        if (filename) {
+          const name = filename.toString();
+          if (name === 'Cargo.toml' || name === 'Cargo.lock') {
+            noteDevBackendFileChange(name);
+          }
+        }
+      });
+      watcher.on('error', (err) => {
+        console.warn('[dev-reload] backend/ watcher error:', err?.message || err);
+      });
+      devBackendWatchers.push(watcher);
+    }
+  } catch (err) {
+    console.warn('[dev-reload] failed to watch backend/:', err?.message || err);
+  }
+}
+
+function stopDevBackendWatchers() {
+  if (devWatchDebounceTimer) {
+    clearTimeout(devWatchDebounceTimer);
+    devWatchDebounceTimer = null;
+  }
+  while (devBackendWatchers.length > 0) {
+    const w = devBackendWatchers.pop();
+    try {
+      w.close();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function extractCargoErrorSummary(stderr) {
+  const lines = stderr
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const errLine = lines.find((l) => /^error(\[E\d+\])?:/i.test(l));
+  if (errLine) return errLine.slice(0, 240);
+  return (lines[lines.length - 1] || 'cargo build failed').slice(0, 240);
+}
+
+function runCargoBuild() {
+  const root = path.resolve(__dirname, '..');
+  return new Promise((resolve, reject) => {
+    const proc = spawn('cargo', ['build', '--manifest-path', 'backend/Cargo.toml'], {
+      cwd: root,
+      env: buildBackendEnv(),
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    let stderrTail = '';
+    proc.stdout.on('data', (d) => process.stdout.write(`[dev-build] ${d}`));
+    proc.stderr.on('data', (d) => {
+      const s = d.toString();
+      process.stderr.write(`[dev-build] ${s}`);
+      stderrTail = (stderrTail + s).slice(-4096);
+    });
+    proc.on('error', (err) => reject(err));
+    proc.on('exit', (code, signal) => {
+      if (code === 0) {
+        resolve();
+      } else {
+        const summary = extractCargoErrorSummary(stderrTail);
+        reject(new Error(summary || `cargo build exited (code=${code}, signal=${signal})`));
+      }
+    });
+  });
+}
+
+function requestPrepareDevReload() {
+  return new Promise((resolve) => {
+    const req = http.request(
+      `${BACKEND_URL}/api/dev/prepare-reload`,
+      {
+        method: 'POST',
+        headers: {
+          'X-Clankers-Auth': AUTH_TOKEN,
+          'Content-Type': 'application/json'
+        }
+      },
+      (res) => {
+        let body = '';
+        res.on('data', (chunk) => {
+          body += chunk;
+        });
+        res.on('end', () => {
+          try {
+            const parsed = JSON.parse(body || '{}');
+            resolve({
+              pausedChats: Array.isArray(parsed.paused_chats) ? parsed.paused_chats.length : 0,
+              pausedWorkers: Array.isArray(parsed.paused_swarm_workers)
+                ? parsed.paused_swarm_workers.length
+                : 0
+            });
+          } catch {
+            resolve({ pausedChats: 0, pausedWorkers: 0 });
+          }
+        });
+      }
+    );
+    req.on('error', () => resolve({ pausedChats: 0, pausedWorkers: 0 }));
+    req.setTimeout(6000, () => {
+      req.destroy();
+      resolve({ pausedChats: 0, pausedWorkers: 0 });
+    });
+    req.end();
+  });
+}
+
+function stopRunningBackendForReload() {
+  return new Promise((resolve) => {
+    if (!backendProc || backendProc.exitCode !== null || backendProc.signalCode !== null) {
+      backendProc = null;
+      resolve();
+      return;
+    }
+    const proc = backendProc;
+    backendProc = null;
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(killTimer);
+      resolve();
+    };
+    proc.once('exit', finish);
+    const killTimer = setTimeout(() => {
+      if (proc.exitCode === null && proc.signalCode === null) {
+        try {
+          proc.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+      }
+      finish();
+    }, 3000);
+    try {
+      proc.kill('SIGTERM');
+    } catch {
+      finish();
+    }
+  });
+}
+
+async function reloadDevBackend() {
+  if (!IS_DEV || app.isPackaged) {
+    return {
+      ok: false,
+      error: 'Backend hot reload is only available in dev mode',
+      status: getDevBackendStatusSnapshot()
+    };
+  }
+  if (devReloadInFlight) {
+    return devReloadInFlight;
+  }
+
+  devReloadInFlight = (async () => {
+    devPendingChangesDuringReload = false;
+    devBackendStatus.state = 'building';
+    devBackendStatus.error = null;
+    broadcastDevBackendStatus();
+
+    try {
+      await runCargoBuild();
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      devBackendStatus.state = 'error';
+      devBackendStatus.error = message;
+      broadcastDevBackendStatus();
+      return { ok: false, error: message, status: getDevBackendStatusSnapshot() };
+    }
+
+    devBackendStatus.state = 'reloading';
+    devBackendStatus.error = null;
+    broadcastDevBackendStatus();
+
+    try {
+      const prepared = await requestPrepareDevReload();
+      isReloadingBackend = true;
+      await stopRunningBackendForReload();
+      backendRestartCount = 0;
+      await ensureBackend();
+      isReloadingBackend = false;
+
+      devBackendStatus.lastReloadedAt = Date.now();
+      devBackendStatus.resumedChats = prepared.pausedChats;
+      devBackendStatus.resumedWorkers = prepared.pausedWorkers;
+      if (devPendingChangesDuringReload) {
+        devPendingChangesDuringReload = false;
+        devBackendStatus.state = 'stale';
+        devBackendStatus.changedFiles = [...devChangedFileSet].slice(0, 8);
+      } else {
+        devChangedFileSet.clear();
+        devBackendStatus.state = 'clean';
+        devBackendStatus.changedFiles = [];
+      }
+      devBackendStatus.error = null;
+      broadcastDevBackendStatus();
+      return {
+        ok: true,
+        resumedChats: prepared.pausedChats,
+        resumedWorkers: prepared.pausedWorkers,
+        status: getDevBackendStatusSnapshot()
+      };
+    } catch (err) {
+      isReloadingBackend = false;
+      const message = err instanceof Error ? err.message : String(err);
+      devBackendStatus.state = 'error';
+      devBackendStatus.error = message;
+      broadcastDevBackendStatus();
+      return { ok: false, error: message, status: getDevBackendStatusSnapshot() };
+    }
+  })().finally(() => {
+    devReloadInFlight = null;
+  });
+
+  return devReloadInFlight;
 }
 
 function getWindowStatePath() {
@@ -644,6 +956,10 @@ function createWindow(target = null) {
 ipcMain.handle('get-backend-url', () => BACKEND_URL);
 
 ipcMain.handle('get-auth-token', () => AUTH_TOKEN);
+
+ipcMain.handle('dev-backend:get-status', () => getDevBackendStatusSnapshot());
+
+ipcMain.handle('dev-backend:reload', () => reloadDevBackend());
 
 ipcMain.handle('open-external', (_event, url) => {
   const raw = String(url || '').trim();
@@ -1446,6 +1762,7 @@ if (gotSingleInstanceLock) {
     applyQuickEntryShortcut();
     try {
       await ensureBackend();
+      startDevBackendWatcher();
       createWindow();
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -1505,6 +1822,7 @@ app.on('before-quit', (event) => {
 });
 
 app.on('will-quit', () => {
+  stopDevBackendWatchers();
   globalShortcut.unregisterAll();
 });
 

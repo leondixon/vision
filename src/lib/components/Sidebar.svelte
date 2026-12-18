@@ -1,6 +1,6 @@
 <script lang="ts">
   import { tick } from 'svelte';
-  import { ArrowUpCircle, Bot, ChevronDown, Inbox, Loader2, MessageSquare, PanelLeftClose, Plus, Search, Settings } from 'lucide-svelte';
+  import { AlertTriangle, ArrowUpCircle, Bot, ChevronDown, Inbox, Loader2, MessageSquare, PanelLeftClose, Plus, RefreshCw, Search, Settings } from 'lucide-svelte';
   import BrandLogo from './BrandLogo.svelte';
   import SidebarChatContextMenu, {
     type ChatContextAction
@@ -475,6 +475,35 @@
   const agentUpdate = $derived(
     deriveAgentUpdateDisplay(store.agentUpdates?.agents, store.updatingAgents)
   );
+
+  const devBackendUpdate = $derived.by(() => {
+    const s = store.devBackendStatus;
+    if (!s?.enabled || s.state === 'clean') return null;
+    const busy = s.state === 'building' || s.state === 'reloading';
+    const isError = s.state === 'error';
+    const files = s.changedFiles.length > 0 ? s.changedFiles.join(', ') : 'backend source';
+    const label =
+      s.state === 'building'
+        ? 'Building backend…'
+        : s.state === 'reloading'
+          ? 'Reloading backend…'
+          : isError
+            ? 'Backend build failed'
+            : 'Backend update';
+    const tooltip = isError
+      ? `${s.error || 'Build failed'} — Click to retry`
+      : busy
+        ? `${label} (active chats will resume automatically)`
+        : `Changed: ${files} — Click to rebuild, reload & continue active tasks`;
+    return {
+      state: s.state,
+      busy,
+      isError,
+      label,
+      tooltip,
+      ariaLabel: `${label}. ${tooltip}`
+    };
+  });
 
   $effect(() => {
     if (showArchived && archivedChats.length === 0) {
@@ -957,6 +986,33 @@
   {/if}
 
   <div class="sb-footer">
+    {#if devBackendUpdate}
+      <button
+        type="button"
+        class="sb-update-btn"
+        class:updating={devBackendUpdate.busy}
+        class:sb-update-error={devBackendUpdate.isError}
+        disabled={devBackendUpdate.busy}
+        aria-busy={devBackendUpdate.busy}
+        aria-label={devBackendUpdate.ariaLabel}
+        title={devBackendUpdate.tooltip}
+        onclick={() => void store.reloadDevBackend()}
+      >
+        <span class="sb-update-icons" aria-hidden="true">
+          {#if devBackendUpdate.isError}
+            <AlertTriangle size={13} class="sb-update-error-icon" />
+          {:else}
+            <RefreshCw size={13} />
+          {/if}
+        </span>
+        <span class="sb-update-label">{devBackendUpdate.label}</span>
+        {#if devBackendUpdate.busy}
+          <Loader2 size={13} class="sb-update-spin" aria-hidden="true" />
+        {:else}
+          <ArrowUpCircle size={13} class="sb-update-arrow" aria-hidden="true" />
+        {/if}
+      </button>
+    {/if}
     {#if agentUpdate}
       <button
         type="button"
@@ -1249,6 +1305,14 @@
   .sb-update-btn :global(.sb-update-spin) {
     flex-shrink: 0;
     color: var(--accent-text);
+  }
+
+  .sb-update-btn.sb-update-error {
+    border-color: var(--danger);
+  }
+
+  .sb-update-btn :global(.sb-update-error-icon) {
+    color: var(--danger);
   }
 
   .sb-update-btn :global(.sb-update-spin) {

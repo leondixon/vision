@@ -612,6 +612,34 @@ impl SwarmInstance {
         Ok(updated)
     }
 
+    pub fn working_member_names(&self) -> Vec<String> {
+        self.store
+            .list_members(false)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|m| m.state == MemberState::Working)
+            .map(|m| m.name)
+            .collect()
+    }
+
+    pub fn resume_worker_after_reload(
+        self: &Arc<Self>,
+        member_name: &str,
+    ) -> Result<bool, String> {
+        let Some(member) = self.store.get_member(member_name)? else {
+            return Ok(false);
+        };
+        if member.state == MemberState::Killed {
+            return Ok(false);
+        }
+        self.enqueue_or_run_worker(
+            member_name,
+            "The local backend just reloaded to apply a dev update while your previous turn was running. Please continue your work from where you left off."
+                .to_string(),
+        );
+        Ok(true)
+    }
+
     pub fn kill_member(&self, target: &str, caller: &str) -> Result<Vec<String>, String> {
         let all = self.store.list_members(false)?;
         let targets: Vec<Member> = all

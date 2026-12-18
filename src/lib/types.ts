@@ -962,10 +962,33 @@ declare global {
       showItemInFolder?: (filePath: string) => Promise<void>;
       openPath?: (filePath: string) => Promise<{ opened: boolean; error?: string }>;
       copyImageFromUrl?: (url: string) => Promise<{ copied: boolean; error?: string }>;
+      getDevBackendStatus?: () => Promise<DevBackendStatus>;
+      reloadDevBackend?: () => Promise<DevBackendReloadResult>;
+      onDevBackendStatus?: (callback: (status: DevBackendStatus) => void) => () => void;
       platform: string;
     } & ElectronNotificationBridge &
       ElectronQuickEntryBridge;
   }
+}
+
+export type DevBackendState = 'clean' | 'stale' | 'building' | 'reloading' | 'error';
+
+export interface DevBackendStatus {
+  enabled: boolean;
+  state: DevBackendState;
+  changedFiles: string[];
+  error: string | null;
+  lastReloadedAt: number | null;
+  resumedChats: number;
+  resumedWorkers: number;
+}
+
+export interface DevBackendReloadResult {
+  ok: boolean;
+  error?: string;
+  resumedChats?: number;
+  resumedWorkers?: number;
+  status: DevBackendStatus;
 }
 
 export interface OsNotificationPayload {

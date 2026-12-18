@@ -477,6 +477,7 @@ async fn main() {
 
     let state = AppState::new_with_data_dir(db, agents, data_dir, port);
     let _team_scheduler = crate::team::runner::spawn_scheduler(state.clone());
+    let resume_state = state.clone();
     let swarms_shutdown = state.swarms.clone();
     let grok_bot_shutdown = state.grok_bot.clone();
     let app = build_app(state, auth_token);
@@ -487,6 +488,9 @@ async fn main() {
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .expect("Failed to bind TCP listener");
+    tokio::spawn(async move {
+        routes::resume_after_dev_reload(resume_state).await;
+    });
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             shutdown_signal().await;

@@ -192,6 +192,7 @@ import type {
   SkillInfo,
   ToolCallRecord,
   TranscriptDetailMode,
+  DevBackendStatus,
   UpdateDocCommentInput,
   UpsertAgentRequest,
   UiCommand,
@@ -323,6 +324,8 @@ class AppStore {
   mcpDiscoverLoading = $state(false);
   agentUpdates = $state<AgentUpdatesStatusResponse | null>(null);
   updatingAgents = $state(false);
+  devBackendStatus = $state<DevBackendStatus | null>(null);
+  private devBackendUnsub: (() => void) | null = null;
   private agentUpdatesPollTimer: ReturnType<typeof setInterval> | null = null;
   activeStreams = $state<ChatStreamMap>({});
   queuedMessagesByChat = $state<MessageQueueMap>({});
@@ -1454,6 +1457,7 @@ class AppStore {
         void this.refreshMcpServers();
         void this.refreshAgentUpdates(false);
         this.startAgentUpdatesPolling();
+        this.bindDevBackendStatus();
         void this.refreshChatGitStatuses();
         this.startChatGitStatusPolling();
         void this.refreshPermissions();
@@ -3681,6 +3685,49 @@ class AppStore {
       this.showToast(e?.message || 'Failed to update ACP agents', { variant: 'error' });
     } finally {
       this.updatingAgents = false;
+    }
+  }
+
+  private bindDevBackendStatus() {
+    if (typeof window === 'undefined') return;
+    const bridge = window.clankers;
+    if (!bridge?.getDevBackendStatus) return;
+    void bridge
+      .getDevBackendStatus()
+      .then((status) => {
+        this.devBackendStatus = status;
+      })
+      .catch(() => {});
+    if (bridge.onDevBackendStatus && !this.devBackendUnsub) {
+      this.devBackendUnsub = bridge.onDevBackendStatus((status) => {
+        this.devBackendStatus = status;
+      });
+    }
+  }
+
+  async reloadDevBackend() {
+    const bridge = typeof window !== 'undefined' ? window.clankers : undefined;
+    if (!bridge?.reloadDevBackend) return;
+    const state = this.devBackendStatus?.state;
+    if (state === 'building' || state === 'reloading') return;
+    try {
+      const res = await bridge.reloadDevBackend();
+      if (res.status) {
+        this.devBackendStatus = res.status;
+      }
+      if (res.ok) {
+        const chats = res.resumedChats ?? 0;
+        const workers = res.resumedWorkers ?? 0;
+        const parts: string[] = [];
+        if (chats > 0) parts.push(`${chats} ${chats === 1 ? 'chat' : 'chats'}`);
+        if (workers > 0) parts.push(`${workers} ${workers === 1 ? 'worker' : 'workers'}`);
+        const detail = parts.length > 0 ? ` — continuing ${parts.join(' and ')}` : '';
+        this.showToast(`Backend reloaded${detail}`, { variant: 'success' });
+      } else {
+        this.showToast(res.error || 'Backend build failed', { variant: 'error' });
+      }
+    } catch (e: any) {
+      this.showToast(e?.message || 'Failed to reload backend', { variant: 'error' });
     }
   }
 

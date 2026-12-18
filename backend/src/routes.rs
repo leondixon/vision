@@ -33,7 +33,7 @@ use axum::{
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use chrono::Utc;
 use futures_util::stream::Stream;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -77,6 +77,7 @@ pub struct AppState {
     pub terminals: TerminalManager,
     pub chat_title: ChatTitleCoordinator,
     pub ui_state: Arc<RwLock<UiStateSnapshot>>,
+    pub data_dir: PathBuf,
     pub port: u16,
 }
 
@@ -140,6 +141,7 @@ impl AppState {
             terminals,
             chat_title,
             ui_state: Arc::new(RwLock::new(UiStateSnapshot::default())),
+            data_dir,
             port,
         }
     }
@@ -148,6 +150,7 @@ impl AppState {
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/api/health", get(health))
+        .route("/api/dev/prepare-reload", post(prepare_dev_reload))
         .route("/api/ws", get(ws::ws_handler))
         .route("/api/streams", get(list_active_streams))
         // Agents
@@ -2033,6 +2036,179 @@ async fn stop_chat_stream(
         false
     };
     Json(json!({ "stopped": stopped })).into_response()
+}
+
+const DEV_RELOAD_HANDOFF_FILE: &str = "dev-reload-resume.json";
+const DEV_RELOAD_RESUME_PROMPT: &str = "The local backend just reloaded to apply a dev update while your previous turn was running. Please continue from where you left off.";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DevReloadSwarmWorker {
+    swarm_id: String,
+    member: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DevReloadHandoff {
+    chat_ids: Vec<String>,
+    #[serde(default)]
+    swarm_workers: Vec<DevReloadSwarmWorker>,
+    created_at_unix: i64,
+}
+
+fn dev_reload_handoff_path(data_dir: &std::path::Path) -> PathBuf {
+    data_dir.join(DEV_RELOAD_HANDOFF_FILE)
+}
+
+async fn prepare_dev_reload(
+    State(state): State<AppState>,
+    auth_ext: Option<Extension<AuthContext>>,
+) -> Response {
+    if matches!(auth_ext, Some(Extension(AuthContext::AgentSession(_)))) {
+        return err_resp(
+            StatusCode::FORBIDDEN,
+            "Agent sessions cannot trigger dev backend reload".into(),
+        );
+    }
+
+    // 1. Collect & gracefully cancel all actively streaming chats so their partial
+    //    messages and persisted session_ids are flushed cleanly before restart.
+    let chat_ids: Vec<String> = {
+        let mut map = state.active_streams.lock().await;
+        let mut ids = Vec::with_capacity(map.len());
+        for (chat_id, entry) in map.iter_mut() {
+            ids.push(chat_id.clone());
+            if let Some(cancel) = entry.cancel_tx.take() {
+                let _ = cancel.send(());
+            }
+        }
+        ids
+    };
+
+    if !chat_ids.is_empty() {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if state.active_streams.lock().await.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    // 2. Snapshot any currently working swarm members and stop them cleanly.
+    let swarm_workers: Vec<DevReloadSwarmWorker> = state
+        .swarms
+        .active_working_members()
+        .into_iter()
+        .map(|(swarm_id, member)| DevReloadSwarmWorker { swarm_id, member })
+        .collect();
+    if !swarm_workers.is_empty() {
+        state.swarms.shutdown_all();
+    }
+
+    // 3. Persist the handoff file so the restarted backend resumes interrupted work.
+    let handoff_path = dev_reload_handoff_path(&state.data_dir);
+    if chat_ids.is_empty() && swarm_workers.is_empty() {
+        let _ = std::fs::remove_file(&handoff_path);
+    } else {
+        let handoff = DevReloadHandoff {
+            chat_ids: chat_ids.clone(),
+            swarm_workers: swarm_workers.clone(),
+            created_at_unix: Utc::now().timestamp(),
+        };
+        if let Ok(json_bytes) = serde_json::to_vec_pretty(&handoff) {
+            if let Err(e) = std::fs::write(&handoff_path, json_bytes) {
+                eprintln!("[dev-reload] failed to write handoff file: {e}");
+                return err_resp(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Failed to write reload handoff file: {e}"),
+                );
+            }
+        }
+    }
+
+    Json(json!({
+        "paused_chats": chat_ids,
+        "paused_swarm_workers": swarm_workers,
+    }))
+    .into_response()
+}
+
+pub async fn resume_after_dev_reload(state: AppState) {
+    let handoff_path = dev_reload_handoff_path(&state.data_dir);
+    let raw = match std::fs::read_to_string(&handoff_path) {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    // Remove immediately so a startup crash can never cause a resume loop.
+    let _ = std::fs::remove_file(&handoff_path);
+
+    let handoff: DevReloadHandoff = match serde_json::from_str(&raw) {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("[dev-reload] ignoring unreadable handoff file: {e}");
+            return;
+        }
+    };
+
+    // Ignore stale handoffs older than 5 minutes.
+    if Utc::now().timestamp() - handoff.created_at_unix > 300 {
+        return;
+    }
+
+    if handoff.chat_ids.is_empty() && handoff.swarm_workers.is_empty() {
+        return;
+    }
+
+    // Give the UI WebSocket a short window to reconnect so resumed streams appear live.
+    tokio::time::sleep(Duration::from_millis(450)).await;
+
+    for chat_id in handoff.chat_ids {
+        let chat = match state.db.get_chat(&chat_id) {
+            Ok(Some(c)) => c,
+            _ => continue,
+        };
+        let (stream_id, cancel_rx, initial_snapshot) =
+            match try_register_active_stream(&state, &chat).await {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+        let req = SendChatMessageReq {
+            content: DEV_RELOAD_RESUME_PROMPT.to_string(),
+            model: None,
+            agent_id: None,
+            attachments: Vec::new(),
+            context_items: Vec::new(),
+        };
+        let prepared = match prepare_chat_send(&state, chat, req) {
+            Ok(p) => p,
+            Err(_) => {
+                let mut map = state.active_streams.lock().await;
+                if map.get(&chat_id).is_some_and(|e| e.stream_id == stream_id) {
+                    map.remove(&chat_id);
+                }
+                continue;
+            }
+        };
+        spawn_chat_stream_task(
+            state.clone(),
+            prepared.chat,
+            Some(prepared.user_message),
+            prepared.updated_chat,
+            prepared.effective_model,
+            prepared.effective_agent_id,
+            prepared.context_items,
+            stream_id,
+            cancel_rx,
+            initial_snapshot,
+            None,
+        );
+    }
+
+    for worker in handoff.swarm_workers {
+        let _ = state
+            .swarms
+            .resume_worker_after_reload(&worker.swarm_id, &worker.member);
+    }
 }
 
 async fn reset_chat_context(State(state): State<AppState>, Path(id): Path<String>) -> Response {
@@ -4232,5 +4408,55 @@ mod clank_narration_router_tests {
         chat.push_str(&router.on_delta("Building the check.", None, t0, &chat).unwrap());
 
         assert_eq!(chat, "Checking servers. \n\nBuilding the check.");
+    }
+
+    #[tokio::test]
+    async fn dev_reload_prepare_cancels_active_streams_and_writes_handoff() {
+        let tmp = std::env::temp_dir().join(format!("clankers-dev-reload-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db = Database::open(&tmp).unwrap();
+        let agents = AgentRegistry::open(&tmp).unwrap();
+        let state = AppState::new_with_data_dir(db, agents, tmp.clone(), 0);
+
+        let chat = state
+            .db
+            .create_chat(serde_json::from_value(json!({ "title": "Reload Test" })).unwrap())
+            .unwrap();
+
+        let (stream_id, cancel_rx, _) = insert_active_stream(&state, &chat).await;
+        let state_bg = state.clone();
+        let chat_id_bg = chat.id.clone();
+        let drain_task = tokio::spawn(async move {
+            let _ = cancel_rx.await;
+            let mut map = state_bg.active_streams.lock().await;
+            if map.get(&chat_id_bg).is_some_and(|e| e.stream_id == stream_id) {
+                map.remove(&chat_id_bg);
+            }
+        });
+
+        let resp = prepare_dev_reload(State(state.clone()), None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["paused_chats"], json!([chat.id]));
+        assert_eq!(json["paused_swarm_workers"], json!([]));
+
+        drain_task.await.unwrap();
+        assert!(state.active_streams.lock().await.is_empty());
+
+        let handoff_path = dev_reload_handoff_path(&tmp);
+        assert!(handoff_path.exists());
+        let saved: DevReloadHandoff =
+            serde_json::from_str(&std::fs::read_to_string(&handoff_path).unwrap()).unwrap();
+        assert_eq!(saved.chat_ids, vec![chat.id.clone()]);
+
+        // Calling prepare_dev_reload again when idle cleans up the handoff file.
+        let resp2 = prepare_dev_reload(State(state), None).await;
+        assert_eq!(resp2.status(), StatusCode::OK);
+        assert!(!handoff_path.exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

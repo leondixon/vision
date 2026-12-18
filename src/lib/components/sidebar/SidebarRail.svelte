@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Bot, Inbox, Loader2, PanelLeftOpen, Plus, Search, Settings } from 'lucide-svelte';
+  import { AlertTriangle, Bot, Inbox, Loader2, PanelLeftOpen, Plus, RefreshCw, Search, Settings } from 'lucide-svelte';
   import BrandLogo from '../BrandLogo.svelte';
   import ChatStatusIcon from '../ChatStatusIcon.svelte';
   import { IconButton } from '../ui';
@@ -43,6 +43,28 @@
   }: Props = $props();
 
   const mod = $derived(isMac ? '⌘' : 'Ctrl+');
+
+  const devBackendUpdate = $derived.by(() => {
+    const s = store.devBackendStatus;
+    if (!s?.enabled || s.state === 'clean') return null;
+    const busy = s.state === 'building' || s.state === 'reloading';
+    const isError = s.state === 'error';
+    const files = s.changedFiles.length > 0 ? s.changedFiles.join(', ') : 'backend source';
+    const label =
+      s.state === 'building'
+        ? 'Building backend…'
+        : s.state === 'reloading'
+          ? 'Reloading backend…'
+          : isError
+            ? 'Backend build failed'
+            : 'Backend update';
+    const tooltip = isError
+      ? `${s.error || 'Build failed'} — Click to retry`
+      : busy
+        ? `${label} (active chats will resume automatically)`
+        : `Backend update (${files}) — Click to rebuild & reload`;
+    return { busy, isError, tooltip, ariaLabel: `${label}. ${tooltip}` };
+  });
 
   let railTip = $state<{ text: string; x: number; y: number } | null>(null);
 
@@ -190,6 +212,26 @@
   {/if}
 
   <div class="rail-group">
+    {#if devBackendUpdate}
+      <IconButton
+        class="rail-btn rail-update-btn"
+        size="md"
+        disabled={devBackendUpdate.busy}
+        ariaLabel={devBackendUpdate.ariaLabel}
+        title=""
+        data-tip={devBackendUpdate.tooltip}
+        onclick={() => void store.reloadDevBackend()}
+      >
+        {#if devBackendUpdate.busy}
+          <Loader2 size={15} class="rail-update-spin" aria-hidden="true" />
+        {:else if devBackendUpdate.isError}
+          <AlertTriangle size={15} aria-hidden="true" />
+        {:else}
+          <RefreshCw size={15} aria-hidden="true" />
+          <span class="rail-update-dot" aria-hidden="true"></span>
+        {/if}
+      </IconButton>
+    {/if}
     {#if agentUpdate}
       <IconButton
         class="rail-btn rail-update-btn"
