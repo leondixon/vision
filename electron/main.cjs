@@ -18,6 +18,7 @@ const os = require('os');
 const http = require('http');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
+const { createUpdater } = require('./updater.cjs');
 const { attachContextMenu } = require('./contextMenu.cjs');
 
 const APP_NAME = 'Roger';
@@ -83,6 +84,7 @@ if (!gotSingleInstanceLock) {
 
 let backendProc = null;
 let mainWindow = null;
+const updater = createUpdater();
 let quickEntryWindow = null;
 let backendRestartCount = 0;
 let isQuitting = false;
@@ -654,6 +656,9 @@ function buildApplicationMenu() {
             label: APP_NAME,
             submenu: [
               { role: 'about' },
+              ...(updater.enabled
+                ? [{ label: 'Check for Updates…', click: () => void updater.checkFromMenu() }]
+                : []),
               { type: 'separator' },
               {
                 label: 'Settings…',
@@ -1715,6 +1720,10 @@ ipcMain.handle('pick-directory', async () => {
 });
 
 ipcMain.handle('get-app-version', () => app.getVersion());
+ipcMain.handle('app-update:get-status', () => updater.snapshot());
+ipcMain.handle('app-update:check', () => updater.check());
+ipcMain.handle('app-update:download', () => updater.download());
+ipcMain.handle('app-update:install', () => updater.install());
 
 ipcMain.handle('get-device-info', () => ({
   hostname: os.hostname(),
@@ -1787,6 +1796,7 @@ if (gotSingleInstanceLock) {
       await ensureBackend();
       startDevBackendWatcher();
       createWindow();
+      updater.start();
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       console.error('Failed to start Roger:', err);

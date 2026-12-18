@@ -66,5 +66,14 @@ contextBridge.exposeInMainWorld('clankers', {
     ipcRenderer.on('dev-backend:status', handler);
     return () => ipcRenderer.removeListener('dev-backend:status', handler);
   },
+  getAppUpdateStatus: () => ipcRenderer.invoke('app-update:get-status'),
+  checkForAppUpdate: () => ipcRenderer.invoke('app-update:check'),
+  downloadAppUpdate: () => ipcRenderer.invoke('app-update:download'),
+  installAppUpdate: () => ipcRenderer.invoke('app-update:install'),
+  onAppUpdateStatus: (callback) => {
+    const handler = (_event, status) => callback(status);
+    ipcRenderer.on('app-update:status', handler);
+    return () => ipcRenderer.removeListener('app-update:status', handler);
+  },
   platform: process.platform
 });
