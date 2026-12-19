@@ -332,6 +332,51 @@
   color: #09090b;
 }
 
+:root[data-theme="light"] .md-content .md-mermaid {
+  background: #f4f4f5;
+  border-color: rgba(0, 0, 0, 0.08);
+}
+
+:root[data-theme="light"] .md-content .md-mermaid-header {
+  background: #e4e4e7;
+  border-bottom-color: rgba(0, 0, 0, 0.08);
+  color: #52525b;
+}
+
+:root[data-theme="light"] .md-content .md-mermaid-toggle-btn {
+  background: rgba(0, 0, 0, 0.06);
+  color: #27272a;
+}
+
+:root[data-theme="light"] .md-content .md-mermaid-toggle-btn:hover {
+  background: rgba(0, 0, 0, 0.12);
+  color: #09090b;
+}
+
+:root[data-theme="light"] .md-content .md-mermaid-toggle-btn[aria-pressed="true"] {
+  background: rgba(0, 0, 0, 0.14);
+  color: #09090b;
+}
+
+:root[data-theme="light"] .md-content .md-mermaid-stage {
+  background: #ffffff;
+}
+
+:root[data-theme="light"] .md-content .md-mermaid-loading,
+:root[data-theme="light"] .md-content .md-mermaid-status {
+  color: #5f646c;
+}
+
+:root[data-theme="light"] .md-content .md-mermaid-error {
+  background: #fef2f2;
+  border-bottom-color: rgba(196, 38, 43, 0.2);
+  color: #991b1b;
+}
+
+:root[data-theme="light"] .md-content .md-mermaid-source {
+  background: #f4f4f5;
+}
+
 :root[data-theme="light"] .md-content h1,
 :root[data-theme="light"] .md-content h2,
 :root[data-theme="light"] .md-content h3,
@@ -725,6 +770,92 @@ summary:focus-visible,
 }
 .md-content .code-copy-btn:hover {
   background: rgba(255, 255, 255, 0.16);
+}
+.md-content .md-mermaid {
+  margin: 6px 0;
+  background: #141414;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  border-radius: 9px;
+  max-width: 100%;
+  overflow: hidden;
+}
+.md-content .md-mermaid-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 5px 10px;
+  background: rgba(255, 255, 255, 0.04);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+.md-content .md-mermaid-status {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.md-content .md-mermaid-toggle-btn {
+  padding: 2px 8px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+.md-content .md-mermaid-toggle-btn:hover {
+  background: rgba(255, 255, 255, 0.16);
+}
+.md-content .md-mermaid-toggle-btn[aria-pressed="true"] {
+  background: rgba(255, 255, 255, 0.18);
+  color: var(--text-strong);
+}
+.md-content .md-mermaid-toggle-btn:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+.md-content .md-mermaid-stage {
+  min-width: 0;
+  padding: 14px 12px;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  background: rgba(255, 255, 255, 0.015);
+}
+.md-content .md-mermaid-stage[hidden],
+.md-content .md-mermaid-error[hidden],
+.md-content .md-mermaid-source[hidden] {
+  display: none;
+}
+.md-content .md-mermaid-stage svg {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: 0 auto;
+}
+.md-content .md-mermaid-loading {
+  padding: 10px 4px;
+  font-size: 12px;
+  color: var(--text-muted);
+  text-align: center;
+}
+.md-content .md-mermaid-error {
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--danger-border);
+  background: var(--danger-soft);
+  color: #f4a4a7;
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.md-content .md-mermaid-source {
+  margin: 0;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  border: none;
+  border-radius: 0;
+  background: transparent;
 }
 .md-content h1,
 .md-content h2,

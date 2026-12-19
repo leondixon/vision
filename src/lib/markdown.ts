@@ -1279,6 +1279,31 @@ function renderCodeLines(lang: string, rawCode: string): string {
     .join('\n');
 }
 
+function renderMermaidBlock(rawCode: string, closed: boolean): string {
+  if (!closed) {
+    return (
+      `<div class="md-mermaid is-streaming" data-md-mermaid="streaming">` +
+      `<div class="md-mermaid-header"><span class="code-lang">mermaid</span>` +
+      `<div class="code-header-actions"><span class="md-mermaid-status">Streaming…</span>` +
+      `<button type="button" class="code-copy-btn" data-code="${escapeAttr(rawCode)}" aria-label="Copy mermaid source">Copy</button></div></div>` +
+      `<pre class="md-mermaid-source" data-mermaid-code="true" tabindex="0" aria-label="mermaid source code"><code class="hljs">${escapeHtml(rawCode)}</code></pre>` +
+      `</div>`
+    );
+  }
+  return (
+    `<div class="md-mermaid" data-md-mermaid="true" data-mermaid-source="${escapeAttr(rawCode)}">` +
+    `<div class="md-mermaid-header"><span class="code-lang">mermaid</span>` +
+    `<div class="code-header-actions">` +
+    `<button type="button" class="md-mermaid-toggle-btn" data-mermaid-toggle="true" aria-pressed="false" aria-label="Show mermaid source">Code</button>` +
+    `<button type="button" class="code-copy-btn" data-code="${escapeAttr(rawCode)}" aria-label="Copy mermaid source">Copy</button>` +
+    `</div></div>` +
+    `<div class="md-mermaid-stage" data-mermaid-stage="true"><div class="md-mermaid-loading">Rendering diagram…</div></div>` +
+    `<div class="md-mermaid-error" data-mermaid-error="true" role="alert" hidden></div>` +
+    `<pre class="md-mermaid-source" data-mermaid-code="true" hidden tabindex="0" aria-label="mermaid source code"><code class="hljs">${escapeHtml(rawCode)}</code></pre>` +
+    `</div>`
+  );
+}
+
 const SHELL_CODE_LANGS = new Set(['bash', 'sh', 'zsh', 'shell', 'console', 'terminal']);
 
 function renderCodeBlock(lang: string, rawCode: string): string {
@@ -1452,7 +1477,7 @@ function renderCarouselBlock(rawBody: string, options?: RenderMarkdownOptions): 
 
 function extractFencedBlocks(
   text: string,
-  onBlock: (lang: string, body: string) => string
+  onBlock: (lang: string, body: string, closed: boolean) => string
 ): string {
   const lines = text.split('\n');
   const out: string[] = [];
@@ -1471,11 +1496,15 @@ function extractFencedBlocks(
       bodyLines.push(lines[i]);
       i += 1;
     }
-    if (i < lines.length) {
+    const closed = i < lines.length;
+    if (closed) {
       i += 1; // consume closing fence
+    } else if (bodyLines.length > 0 && bodyLines[bodyLines.length - 1] === '') {
+      // Match closeOpenFence() behavior when an unclosed fence ends with a trailing newline.
+      bodyLines.pop();
     }
     out.push('');
-    out.push(onBlock(opened.lang, bodyLines.join('\n')));
+    out.push(onBlock(opened.lang, bodyLines.join('\n'), closed));
     out.push('');
   }
 
@@ -1498,16 +1527,17 @@ function renderCoreInner(input: string, options?: RenderMarkdownOptions): string
   // Normalize CRLF -> LF
   let text = input.replace(/\r\n/g, '\n');
 
-  // While streaming, an unclosed fence would render as paragraph text and then
-  // snap into a code block when it closes; closing it early keeps layout stable.
-  text = closeOpenFence(text);
-
-  // 1. Protect fenced code blocks & carousel blocks FIRST so inner content is untouched by outer formatting
+  // 1. Protect fenced code blocks, carousel blocks & mermaid blocks FIRST so inner content is
+  // untouched by outer formatting. Unclosed fences are still extracted (mirroring closeOpenFence)
+  // while preserving `closed` so streaming mermaid fences stay visible source instead of erroring.
   const codeBlocks: string[] = [];
-  text = extractFencedBlocks(text, (lang, code) => {
+  text = extractFencedBlocks(text, (lang, code, closed) => {
     const idx = codeBlocks.length;
-    if (lang.toLowerCase() === 'carousel') {
+    const lower = lang.toLowerCase();
+    if (lower === 'carousel') {
       codeBlocks.push(renderCarouselBlock(code, options));
+    } else if (lower === 'mermaid') {
+      codeBlocks.push(renderMermaidBlock(code, closed));
     } else {
       codeBlocks.push(renderCodeBlock(lang, code));
     }
@@ -1964,6 +1994,27 @@ export function handleMarkdownClickEvent(
     e.stopPropagation();
     handlers.onAction?.(actionBtn.dataset.mdAction ?? '', actionBtn.dataset.mdActionArg ?? '');
     return true;
+  }
+
+  const mermaidToggle = target.closest<HTMLButtonElement>('button[data-mermaid-toggle="true"]');
+  if (mermaidToggle) {
+    const container = mermaidToggle.closest<HTMLElement>('.md-mermaid');
+    if (container) {
+      e.preventDefault();
+      e.stopPropagation();
+      const stageEl = container.querySelector<HTMLElement>('[data-mermaid-stage="true"]');
+      const codeEl = container.querySelector<HTMLElement>('[data-mermaid-code="true"]');
+      const showSource = container.classList.toggle('is-source');
+      if (stageEl) stageEl.hidden = showSource;
+      if (codeEl) codeEl.hidden = !showSource;
+      mermaidToggle.setAttribute('aria-pressed', showSource ? 'true' : 'false');
+      mermaidToggle.setAttribute(
+        'aria-label',
+        showSource ? 'Show mermaid diagram' : 'Show mermaid source'
+      );
+      mermaidToggle.textContent = showSource ? 'Diagram' : 'Code';
+      return true;
+    }
   }
 
   const runBtn = target.closest<HTMLButtonElement>('.code-run-btn');

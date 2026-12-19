@@ -244,17 +244,18 @@
     margin-top: 4px;
   }
 
-  :global(.assistant-content) :global(:is(.code-block, blockquote, .md-table-wrap)) {
+  :global(.assistant-content) :global(:is(.code-block, .md-mermaid, blockquote, .md-table-wrap)) {
     margin: 4px 0 12px;
   }
 
   :global(.assistant-content) :global(.code-block:last-child),
+  :global(.assistant-content) :global(.md-mermaid:last-child),
   :global(.assistant-content) :global(.md-table-wrap:last-child),
   :global(.assistant-content) :global(blockquote:last-child) {
     margin-bottom: 0;
   }
 
-  :global(.assistant-content) :global(.code-header) {
+  :global(.assistant-content) :global(:is(.code-header, .md-mermaid-header)) {
     min-height: 30px;
     padding: 3px 6px 3px 10px;
   }
@@ -267,7 +268,7 @@
     font-size: 10.5px;
   }
 
-  :global(.assistant-content) :global(.code-copy-btn) {
+  :global(.assistant-content) :global(:is(.code-copy-btn, .md-mermaid-toggle-btn)) {
     min-height: 24px;
     padding: 2px 10px;
     border: 1px solid transparent;
