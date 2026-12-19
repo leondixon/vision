@@ -343,6 +343,73 @@ describe('extractQuestionOptions', () => {
     expect(questions[1].question).toBe('Should retries use exponential backoff?');
     expect(remainingMarkdown).toBe('Before I start implementing:');
   });
+
+  test('gives each Open Question its own card with its recommendation even when followed by a "Reply with your answers" line', () => {
+    const md = [
+      '## Open Questions',
+      '',
+      "1. **Orchestration runtime:** Should Orchestration mode run your chosen Main Agent (e.g. Claude Opus or Gemini Neon) and instruct it to spawn your chosen Sub-agent (e.g. Gemini Helium) via `clankers clank` (supports cross-provider pairs like Opus → Helium), or did you mean Antigravity's built-in Orchestrator model? (Recommendation: Clankers-native Main → Sub via `clankers clank` so any provider/model pair works.)",
+      '2. **Default Main & Sub-agent pair:** What defaults do you want out of the box? (Recommendation: Main = Claude Opus (High) with fallback to Gemini 4 Neon (High), Sub-agent = Gemini 4 Helium (High).)',
+      '3. **Where to edit Main & Sub-agent:** Should you be able to change Main and Sub-agent inline in the Model Picker (when Orchestration is selected) as well as in Settings, or only in Settings? (Recommendation: Both — Settings for defaults, inline in the picker for quick switching.)',
+      '',
+      "Reply with your answers (or tweaks to the spec) and I'll start implementing."
+    ].join('\n');
+
+    const { questions, remainingMarkdown } = extractQuestionOptionsWithRemainder(md);
+    expect(questions).toHaveLength(3);
+    expect(questions[0]).toEqual({
+      id: 'q-1',
+      question:
+        "Orchestration runtime: Should Orchestration mode run your chosen Main Agent (e.g. Claude Opus or Gemini Neon) and instruct it to spawn your chosen Sub-agent (e.g. Gemini Helium) via clankers clank (supports cross-provider pairs like Opus → Helium), or did you mean Antigravity's built-in Orchestrator model?",
+      description:
+        '(Recommendation: Clankers-native Main → Sub via `clankers clank` so any provider/model pair works.)',
+      options: []
+    });
+    expect(questions[1]).toEqual({
+      id: 'q-2',
+      question: 'Default Main & Sub-agent pair: What defaults do you want out of the box?',
+      description:
+        '(Recommendation: Main = Claude Opus (High) with fallback to Gemini 4 Neon (High), Sub-agent = Gemini 4 Helium (High).)',
+      options: []
+    });
+    expect(questions[2]).toEqual({
+      id: 'q-3',
+      question:
+        'Where to edit Main & Sub-agent: Should you be able to change Main and Sub-agent inline in the Model Picker (when Orchestration is selected) as well as in Settings, or only in Settings?',
+      description:
+        '(Recommendation: Both — Settings for defaults, inline in the picker for quick switching.)',
+      options: []
+    });
+    expect(remainingMarkdown).toBe(
+      "Reply with your answers (or tweaks to the spec) and I'll start implementing."
+    );
+  });
+
+  test('folds a single indented recommendation sub-bullet into the open question card description', () => {
+    const md = [
+      '## Open Questions',
+      '',
+      '1. **Orchestration runtime:** Should Orchestration mode run your chosen Main Agent?',
+      '   - Recommendation: Clankers-native Main → Sub via `clankers clank`.',
+      '2. **Default pair:** What defaults do you want?',
+      '   - Recommendation: Main = Claude Opus (High), Sub-agent = Gemini 4 Helium (High).'
+    ].join('\n');
+
+    const { questions, remainingMarkdown } = extractQuestionOptionsWithRemainder(md);
+    expect(questions).toHaveLength(2);
+    expect(questions[0].question).toBe(
+      'Orchestration runtime: Should Orchestration mode run your chosen Main Agent?'
+    );
+    expect(questions[0].description).toBe(
+      'Recommendation: Clankers-native Main → Sub via `clankers clank`.'
+    );
+    expect(questions[0].options).toEqual([]);
+    expect(questions[1].question).toBe('Default pair: What defaults do you want?');
+    expect(questions[1].description).toBe(
+      'Recommendation: Main = Claude Opus (High), Sub-agent = Gemini 4 Helium (High).'
+    );
+    expect(remainingMarkdown).toBe('');
+  });
 });
 
 describe('formatQuestionAnswers', () => {

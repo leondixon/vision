@@ -105,6 +105,8 @@ function isOpenQuestionsHeading(rawLine: string): boolean {
   return OPEN_QUESTIONS_HEADING_RE.test(plain);
 }
 
+const MAX_OPEN_QUESTION_LENGTH = 600;
+
 function parseOpenQuestionBody(
   rawBody: string
 ): { question: string; description?: string } | null {
@@ -116,15 +118,21 @@ function parseOpenQuestionBody(
   const boldMatch = boldDouble ?? boldUnder;
   if (boldMatch) {
     const question = normalizeQuestionTitle(boldMatch[1]);
-    if (question.length < 4 || question.length > 260) return null;
+    if (question.length < 4 || question.length > MAX_OPEN_QUESTION_LENGTH) return null;
     const description = boldMatch[2]?.trim();
     return description ? { question, description } : { question };
   }
 
-  const plainMatch = trimmed.match(/^([^?\n]{4,240}\?)(?:\s+([\s\S]+))?$/);
+  const plainMatch = trimmed.match(/^([^?\n]{4,700}\?(?:\*\*|__|\*|_)?)(?:\s+([\s\S]+))?$/);
   if (plainMatch && !plainMatch[1].includes('://')) {
     const question = normalizeQuestionTitle(plainMatch[1]);
-    if (question.length < 4 || question.length > 260 || !question.endsWith('?')) return null;
+    if (
+      question.length < 4 ||
+      question.length > MAX_OPEN_QUESTION_LENGTH ||
+      !question.endsWith('?')
+    ) {
+      return null;
+    }
     const description = plainMatch[2]?.trim();
     return description ? { question, description } : { question };
   }
@@ -306,10 +314,139 @@ export function extractQuestionOptionsWithRemainder(markdown: string): QuestionE
       }
     }
 
-    // Case 2: A list block (ordered, lettered, bracketed, or bullet) preceded or followed by a question prompt
+    // Case 2 & Case 3: A list block (ordered, lettered, bracketed, or bullet).
+    // Check Open Questions (Case 3) before option-list matching (Case 2) whenever we are under an
+    // "Open questions" heading or scanning an ordered list with no preceding question prompt, so a
+    // trailing line like "Reply with your answers..." cannot hijack open questions into options of
+    // a single card.
     if (firstItem) {
       const baseIndent = firstItem.indent;
       const listKind = firstItem.kind;
+      const inOpenSection = openQuestionsHeadingIdx >= 0;
+      const hasPrecedingPrompt = Boolean(
+        lastNonEmptyLine && lastNonEmptyLineIdx >= 0 && isQuestionPromptLine(lastNonEmptyLine)
+      );
+
+      // Case 3: Open questions list (each item is a question with optional prose/recommendation,
+      // or a nested multiple-choice question within the same list) under an "Open questions" heading
+      // or as an ordered list of 2+ questions.
+      if (inOpenSection || (listKind === 'ordered' && !hasPrecedingPrompt)) {
+        const openItems: Array<{
+          question: string;
+          description?: string;
+          options: ExtractedOption[];
+        }> = [];
+        let allItemsMatched = true;
+        let k = i;
+
+        while (k < lines.length) {
+          if (FENCE_RE.test(lines[k])) break;
+          if (!lines[k].trim()) {
+            let peekIdx = k + 1;
+            while (peekIdx < lines.length && !lines[peekIdx].trim()) peekIdx += 1;
+            if (peekIdx < lines.length && !FENCE_RE.test(lines[peekIdx])) {
+              const peekItem = matchListItem(lines[peekIdx]);
+              if (peekItem && peekItem.indent === baseIndent && peekItem.kind === listKind) {
+                k = peekIdx;
+                continue;
+              }
+            }
+            break;
+          }
+
+          const item = matchListItem(lines[k]);
+          if (!item || item.indent !== baseIndent || item.kind !== listKind) break;
+
+          const bodyParts: string[] = [item.body];
+          const subOptions: ExtractedOption[] = [];
+          const rawSubBullets: string[] = [];
+          let m = k + 1;
+
+          while (m < lines.length) {
+            if (FENCE_RE.test(lines[m])) break;
+            if (!lines[m].trim()) {
+              let nextIdx = m + 1;
+              while (nextIdx < lines.length && !lines[nextIdx].trim()) nextIdx += 1;
+              if (nextIdx < lines.length && !FENCE_RE.test(lines[nextIdx])) {
+                const nextSub = matchListItem(lines[nextIdx]);
+                if (nextSub && nextSub.indent > baseIndent) {
+                  m = nextIdx;
+                  continue;
+                }
+              }
+              break;
+            }
+            const sub = matchListItem(lines[m]);
+            if (sub) {
+              if (sub.indent <= baseIndent) break;
+              rawSubBullets.push(sub.body.trim());
+              const opt = parseOptionText(sub.body);
+              if (opt) subOptions.push(opt);
+              m += 1;
+              continue;
+            }
+            const lineIndent = getIndentWidth(lines[m].match(/^[ \t]*/)?.[0] ?? '');
+            if (lineIndent > baseIndent) {
+              bodyParts.push(lines[m].trim());
+              m += 1;
+              continue;
+            }
+            break;
+          }
+
+          const parsed = parseOpenQuestionBody(bodyParts.join('\n'));
+          if (parsed && subOptions.length >= 2 && subOptions.length <= 8) {
+            openItems.push({
+              question: parsed.question,
+              ...(parsed.description ? { description: parsed.description } : {}),
+              options: subOptions
+            });
+          } else if (parsed && subOptions.length === 0) {
+            openItems.push({
+              question: parsed.question,
+              ...(parsed.description ? { description: parsed.description } : {}),
+              options: []
+            });
+          } else if (parsed && rawSubBullets.length === 1) {
+            const combinedDescription = [parsed.description, rawSubBullets[0]]
+              .filter(Boolean)
+              .join('\n\n');
+            openItems.push({
+              question: parsed.question,
+              ...(combinedDescription ? { description: combinedDescription } : {}),
+              options: []
+            });
+          } else {
+            allItemsMatched = false;
+            break;
+          }
+          k = m;
+        }
+
+        const minCount = inOpenSection ? 1 : 2;
+        if (allItemsMatched && openItems.length >= minCount) {
+          for (const item of openItems) {
+            results.push({
+              id: `q-${results.length + 1}`,
+              question: item.question,
+              ...(item.description ? { description: item.description } : {}),
+              options: item.options
+            });
+          }
+          markRangeRemoved(removedLines, i, k);
+          if (inOpenSection) {
+            openQuestionsExtracted = true;
+          }
+          lastNonEmptyLine = null;
+          lastNonEmptyLineIdx = -1;
+          i = k;
+          continue;
+        } else if (inOpenSection) {
+          openQuestionsHadUnextracted = true;
+        }
+      }
+
+      // Case 2: A list block (ordered, lettered, bracketed, or bullet) preceded or followed by a question prompt
       const rawOptions: string[] = [];
       let j = i;
 
@@ -349,13 +486,14 @@ export function extractQuestionOptionsWithRemainder(markdown: string): QuestionE
         let removeStart = i;
         let removeEnd = j;
 
-        if (lastNonEmptyLine && lastNonEmptyLineIdx >= 0 && isQuestionPromptLine(lastNonEmptyLine)) {
+        if (hasPrecedingPrompt && lastNonEmptyLine) {
           questionTitle = normalizeQuestionTitle(lastNonEmptyLine);
           removeStart = lastNonEmptyLineIdx;
           removeEnd = j;
         } else if (
-          listKind !== 'bullet' ||
-          rawOptions.every((r) => OPTION_INDEX_PREFIX_RE.test(r.trim()))
+          !inOpenSection &&
+          (listKind !== 'bullet' ||
+            rawOptions.every((r) => OPTION_INDEX_PREFIX_RE.test(r.trim())))
         ) {
           // Check if a trailing question line immediately follows this ordered/lettered/bracketed/indexed list
           let afterIdx = j;
@@ -391,115 +529,6 @@ export function extractQuestionOptionsWithRemainder(markdown: string): QuestionE
           lastNonEmptyLineIdx = -1;
           i = j;
           continue;
-        }
-      }
-
-      // Case 3: Open questions list (each item is a question with optional prose/recommendation,
-      // or a nested multiple-choice question within the same list) under an "Open questions" heading
-      // or as an ordered list of 2+ questions.
-      const inOpenSection = openQuestionsHeadingIdx >= 0;
-      if (inOpenSection || listKind === 'ordered') {
-        const openItems: Array<{
-          question: string;
-          description?: string;
-          options: ExtractedOption[];
-        }> = [];
-        let allItemsMatched = true;
-        let k = i;
-
-        while (k < lines.length) {
-          if (FENCE_RE.test(lines[k])) break;
-          if (!lines[k].trim()) {
-            let peekIdx = k + 1;
-            while (peekIdx < lines.length && !lines[peekIdx].trim()) peekIdx += 1;
-            if (peekIdx < lines.length && !FENCE_RE.test(lines[peekIdx])) {
-              const peekItem = matchListItem(lines[peekIdx]);
-              if (peekItem && peekItem.indent === baseIndent && peekItem.kind === listKind) {
-                k = peekIdx;
-                continue;
-              }
-            }
-            break;
-          }
-
-          const item = matchListItem(lines[k]);
-          if (!item || item.indent !== baseIndent || item.kind !== listKind) break;
-
-          const bodyParts: string[] = [item.body];
-          const subOptions: ExtractedOption[] = [];
-          let m = k + 1;
-
-          while (m < lines.length) {
-            if (FENCE_RE.test(lines[m])) break;
-            if (!lines[m].trim()) {
-              let nextIdx = m + 1;
-              while (nextIdx < lines.length && !lines[nextIdx].trim()) nextIdx += 1;
-              if (nextIdx < lines.length && !FENCE_RE.test(lines[nextIdx])) {
-                const nextSub = matchListItem(lines[nextIdx]);
-                if (nextSub && nextSub.indent > baseIndent) {
-                  m = nextIdx;
-                  continue;
-                }
-              }
-              break;
-            }
-            const sub = matchListItem(lines[m]);
-            if (sub) {
-              if (sub.indent <= baseIndent) break;
-              const opt = parseOptionText(sub.body);
-              if (opt) subOptions.push(opt);
-              m += 1;
-              continue;
-            }
-            const lineIndent = getIndentWidth(lines[m].match(/^[ \t]*/)?.[0] ?? '');
-            if (lineIndent > baseIndent) {
-              bodyParts.push(lines[m].trim());
-              m += 1;
-              continue;
-            }
-            break;
-          }
-
-          const parsed = parseOpenQuestionBody(bodyParts.join('\n'));
-          if (parsed && subOptions.length >= 2 && subOptions.length <= 8) {
-            openItems.push({
-              question: parsed.question,
-              ...(parsed.description ? { description: parsed.description } : {}),
-              options: subOptions
-            });
-          } else if (parsed && subOptions.length === 0) {
-            openItems.push({
-              question: parsed.question,
-              ...(parsed.description ? { description: parsed.description } : {}),
-              options: []
-            });
-          } else {
-            allItemsMatched = false;
-            break;
-          }
-          k = m;
-        }
-
-        const minCount = inOpenSection ? 1 : 2;
-        if (allItemsMatched && openItems.length >= minCount) {
-          for (const item of openItems) {
-            results.push({
-              id: `q-${results.length + 1}`,
-              question: item.question,
-              ...(item.description ? { description: item.description } : {}),
-              options: item.options
-            });
-          }
-          markRangeRemoved(removedLines, i, k);
-          if (inOpenSection) {
-            openQuestionsExtracted = true;
-          }
-          lastNonEmptyLine = null;
-          lastNonEmptyLineIdx = -1;
-          i = k;
-          continue;
-        } else if (inOpenSection) {
-          openQuestionsHadUnextracted = true;
         }
       }
 
