@@ -84,6 +84,8 @@
   let chatColumnEl = $state<HTMLDivElement | null>(null);
   let scrollEl = $state<HTMLDivElement | null>(null);
   let messagesInnerEl = $state<HTMLDivElement | null>(null);
+  let questionCardRef = $state<QuestionOptionsCard | null>(null);
+  let questionCardWrapEl = $state<HTMLDivElement | null>(null);
   let composerDockEl = $state<HTMLDivElement | null>(null);
   let composerRef = $state<ReturnType<typeof ChatComposer> | undefined>();
   let dragOver = $state(false);
@@ -102,6 +104,7 @@
   interface ActiveSelection {
     text: string;
     sourceMessageId: string | null;
+    source: 'transcript' | 'question-card';
     top: number;
     left: number;
   }
@@ -628,14 +631,16 @@
     }
     const range = sel.getRangeAt(0);
     const common = range.commonAncestorContainer;
-    if (!messagesInnerEl.contains(common)) {
+    const inTranscript = Boolean(messagesInnerEl.contains(common));
+    const inQuestionCard = Boolean(questionCardWrapEl?.contains(common));
+    if (!inTranscript && !inQuestionCard) {
       activeSelection = null;
       return;
     }
-    // Ignore selections inside edit textareas/inputs
+    // Ignore selections inside edit textareas/inputs/buttons/card chrome
     const anchorEl =
       sel.anchorNode instanceof HTMLElement ? sel.anchorNode : sel.anchorNode?.parentElement;
-    if (anchorEl?.closest('textarea, input, button')) {
+    if (anchorEl?.closest('textarea, input, button, .options-legend, .pager-count')) {
       activeSelection = null;
       return;
     }
@@ -647,16 +652,21 @@
     }
 
     const colRect = chatColumnEl.getBoundingClientRect();
+    const bottomLimit = inQuestionCard ? colRect.bottom : colRect.bottom - 80;
     // Hide if selection has scrolled outside the visible chat column
-    if (rect.bottom < colRect.top + 44 || rect.top > colRect.bottom - 80) {
+    if (rect.bottom < colRect.top + 44 || rect.top > bottomLimit) {
       activeSelection = null;
       return;
     }
 
     const pos = computeSelectionPopoverPosition(rect, colRect, { width: 176, height: 36 });
+    const sourceMessageId = inQuestionCard
+      ? (activeQuestionOptions?.messageId ?? null)
+      : findMessageIdForNode(range.startContainer);
     activeSelection = {
       text,
-      sourceMessageId: findMessageIdForNode(range.startContainer),
+      sourceMessageId,
+      source: inQuestionCard ? 'question-card' : 'transcript',
       top: pos.top,
       left: pos.left
     };
@@ -668,8 +678,11 @@
     const onSelectionChange = () => {
       if (!activeSelection) return;
       const sel = window.getSelection();
-      const inside =
-        sel && !sel.isCollapsed && sel.rangeCount > 0 && messagesInnerEl?.contains(sel.getRangeAt(0).commonAncestorContainer);
+      const common =
+        sel && !sel.isCollapsed && sel.rangeCount > 0 ? sel.getRangeAt(0).commonAncestorContainer : null;
+      const inside = Boolean(
+        common && (messagesInnerEl?.contains(common) || questionCardWrapEl?.contains(common))
+      );
       if (!inside) activeSelection = null;
     };
     // Defer past the `click` that ends the drag, or the freshly mounted toolbar reads it as an outside click.
@@ -702,9 +715,11 @@
 
   function handleQuoteSelection() {
     if (!activeSelection) return;
-    const { text } = activeSelection;
+    const { text, source } = activeSelection;
     clearSelectionToolbar(true);
-    if (composerRef) {
+    if (source === 'question-card' && questionCardRef) {
+      questionCardRef.insertQuote(text);
+    } else if (composerRef) {
       composerRef.insertQuote(text);
     } else {
       store.quoteSelectionToComposer(text, targetChatId);
@@ -713,8 +728,19 @@
 
   function handleStartSideChatFromSelection() {
     if (!activeSelection) return;
-    const { text, sourceMessageId } = activeSelection;
+    const { text, sourceMessageId, source } = activeSelection;
     clearSelectionToolbar(true);
+    if (source === 'question-card' && questionCardRef && activeQuestionOptions) {
+      const ctx = questionCardRef.getCurrentSideChatContext();
+      if (ctx) {
+        store.startQuestionSideChat({
+          messageId: activeQuestionOptions.messageId,
+          ...ctx,
+          quotedText: text
+        });
+        return;
+      }
+    }
     store.startSideChat(text, sourceMessageId);
   }
 
@@ -1223,8 +1249,9 @@
               </button>
             {/if}
             {#if activeQuestionOptions}
-              <div in:fly|global={cardIn(chat.id)}>
+              <div bind:this={questionCardWrapEl} in:fly|global={cardIn(chat.id)}>
               <QuestionOptionsCard
+                bind:this={questionCardRef}
                 messageId={activeQuestionOptions.messageId}
                 questions={activeQuestionOptions.questions}
                 incomingOutcome={store.questionSideChatOutcome?.messageId ===

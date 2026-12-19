@@ -10,6 +10,7 @@
     MessagesSquare
   } from 'lucide-svelte';
   import { renderMarkdown } from '../markdown';
+  import { insertInlineQuote } from '../sideChat';
   import {
     clearQuestionCardState,
     formatQuestionAnswers,
@@ -290,6 +291,47 @@
       question: currentQuestion.question,
       options: currentQuestion.options.map((o) => o.label),
       selectedOption: selectedOption ?? null
+    });
+  }
+
+  export function getCurrentSideChatContext(): SideChatRequest | null {
+    if (!currentQuestion || disabled || submitting) return null;
+    const selectedOption =
+      currentAnswer?.kind === 'preset'
+        ? currentAnswer.text
+        : currentAnswer?.text?.trim() || null;
+    return {
+      questionId: currentQuestion.id,
+      question: currentQuestion.question,
+      options: currentQuestion.options.map((o) => o.label),
+      selectedOption
+    };
+  }
+
+  export function insertQuote(quotedText: string) {
+    if (!currentQuestion || disabled || submitting) return;
+    const draft = otherDrafts[currentQuestion.id] ?? '';
+    const applied = insertInlineQuote(
+      draft,
+      quotedText,
+      otherInputEl?.selectionStart,
+      otherInputEl?.selectionEnd
+    );
+    if (!applied.inserted) return;
+    collapsed = false;
+    otherDrafts = { ...otherDrafts, [currentQuestion.id]: applied.text };
+    answers = {
+      ...answers,
+      [currentQuestion.id]: {
+        kind: 'other',
+        text: applied.text
+      }
+    };
+    persistState();
+    requestAnimationFrame(() => {
+      autoResizeOther();
+      otherInputEl?.focus();
+      otherInputEl?.setSelectionRange(applied.cursorPos, applied.cursorPos);
     });
   }
 

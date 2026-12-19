@@ -2533,14 +2533,18 @@ class AppStore {
     question: string;
     options: string[];
     selectedOption?: string | null;
+    quotedText?: string | null;
   }) {
     if (!this.activeChatId) return;
     this.resetPendingSideChatComposerState(this.activeChatId);
-    const quotedText = buildQuestionSideChatQuote({
-      question: params.question,
-      options: params.options,
-      selectedOption: params.selectedOption
-    });
+    const customQuote = params.quotedText?.trim();
+    const quotedText =
+      customQuote ||
+      buildQuestionSideChatQuote({
+        question: params.question,
+        options: params.options,
+        selectedOption: params.selectedOption
+      });
     this.activeSideChatId = null;
     this.sideChatMessages = [];
     this.pendingSideChat = {
