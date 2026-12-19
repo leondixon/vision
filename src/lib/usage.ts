@@ -169,7 +169,7 @@ export function findUsageGroupForModel(
 
   // Pass 2: keyword / provider family fallback
   const combined = `${baseLabel} ${rawId}`;
-  if (/gemini|neon|carbon|hydrogen|argon/i.test(combined)) {
+  if (/gemini|neon|carbon|helium|hydrogen|argon/i.test(combined)) {
     const geminiGroup = groups.find(
       (g) =>
         /gemini/i.test(g.name) ||

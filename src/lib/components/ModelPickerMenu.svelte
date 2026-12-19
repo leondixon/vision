@@ -1,6 +1,6 @@
 <script lang="ts">
   import { untrack } from 'svelte';
-  import { ChevronDown, ChevronRight, Check, Shield, Zap } from 'lucide-svelte';
+  import { ChevronDown, ChevronRight, Check, Layers, Shield, Zap } from 'lucide-svelte';
   import { store } from '../stores/app.svelte';
   import { shortcutsStore } from '../stores/shortcuts.svelte';
   import { findShortcutForModelFamily, formatAccelerator } from '../shortcuts';
@@ -8,12 +8,15 @@
   import {
     buildUnifiedModelFamilies,
     findFamilyForModel,
+    isOrchestratorCapableFamily,
     parseModelEffort,
     resolveEffortForModel,
     resolveModelForEffort,
+    type EffortLevel,
     type EffortVariant,
     type ModelFamily
   } from '../models';
+  import { shortModelName } from '../teamDisplay';
   import { getPermissionModesForAgent, resolveActivePermissionMode } from '../permissions';
   import { registerEscapeLayer } from '../escapeStack';
   import Popover from './ui/Popover.svelte';
@@ -46,12 +49,14 @@
   let permRowEl = $state<HTMLButtonElement | null>(null);
   let permSubEl = $state<HTMLDivElement | null>(null);
   let permissionsExpanded = $state(false);
+  let orchestrationExpanded = $state(false);
   let effortStopEls = $state<HTMLButtonElement[]>([]);
 
   // Claude-style: short lists stay clean; search only earns its space once the list is long.
   const SEARCH_THRESHOLD = 8;
   const SHORTCUT_COUNT = 4;
   const POPOVER_WIDTH = 'min(296px, calc(100vw - 20px))';
+  const POPOVER_WIDE_WIDTH = 'min(584px, calc(100vw - 20px))';
 
   const instanceUid = Math.random().toString(36).slice(2, 8);
   const pickerKey = `model-picker-${instanceUid}`;
@@ -61,20 +66,60 @@
 
   const selectedModelId = $derived((value ?? store.activeModel ?? 'neon').trim() || 'neon');
   const activeAgentId = $derived(store.activeAgentId);
+  const isOrchestrationActive = $derived(!onChange && activeAgentId === 'orchestration');
+  const effectivePermissionAgentId = $derived(
+    isOrchestrationActive ? store.settings.orchestration_main_agent || 'agy' : activeAgentId
+  );
   /** Only the active-chat picker is affected by a running response; `onChange` pickers edit defaults. */
   const streamLocked = $derived(!onChange && store.isActiveChatStreaming);
   const STREAMING_NOTICE = 'Wait for the response to finish before switching models';
 
   const permissionModes = $derived(
-    getPermissionModesForAgent(activeAgentId, store.providerModels, store.agents)
+    getPermissionModesForAgent(effectivePermissionAgentId, store.providerModels, store.agents)
   );
 
   const activePermissionMode = $derived(
-    resolveActivePermissionMode(activeAgentId, store.settings, store.providerModels, store.agents)
+    resolveActivePermissionMode(
+      effectivePermissionAgentId,
+      store.settings,
+      store.providerModels,
+      store.agents
+    )
   );
 
   const families = $derived(
     buildUnifiedModelFamilies(store.providerModels, store.agents, store.integrations)
+  );
+
+  const orchestratorMainFamilies = $derived(families.filter(isOrchestratorCapableFamily));
+  const orchMainAgent = $derived(store.settings.orchestration_main_agent || 'agy');
+  const orchMainModel = $derived(store.settings.orchestration_main_model || 'gemini-4-neon-high');
+  const orchSubAgent = $derived(store.settings.orchestration_sub_agent || 'agy');
+  const orchSubModel = $derived(store.settings.orchestration_sub_model || 'gemini-4-helium-xhigh');
+
+  const orchMainFamily = $derived(
+    findFamilyForModel(orchMainModel, orchestratorMainFamilies, orchMainAgent) ??
+      orchestratorMainFamilies[0] ??
+      null
+  );
+  const orchMainEffort = $derived(
+    resolveEffortForModel(orchMainModel, orchMainFamily, 'high')
+  );
+  const orchSubFamily = $derived(
+    findFamilyForModel(orchSubModel, families, orchSubAgent) ?? families[0] ?? null
+  );
+  const orchSubEffort = $derived(
+    resolveEffortForModel(orchSubModel, orchSubFamily, 'xhigh')
+  );
+
+  const orchShortPair = $derived.by(() => {
+    const mainName = shortModelName(orchMainFamily?.label || orchMainModel);
+    const subName = shortModelName(orchSubFamily?.label || orchSubModel);
+    return `${mainName} → ${subName}`;
+  });
+
+  const popoverWidth = $derived(
+    !onChange && orchestrationExpanded ? POPOVER_WIDE_WIDTH : POPOVER_WIDTH
   );
 
   const filteredFamilies = $derived.by(() => {
@@ -168,7 +213,9 @@
 
   function pickFamily(fam: ModelFamily) {
     if (streamLocked) return;
-    const alreadySelected = activeFamily?.key === fam.key && activeFamily?.agentId === fam.agentId;
+    orchestrationExpanded = false;
+    const alreadySelected =
+      !isOrchestrationActive && activeFamily?.key === fam.key && activeFamily?.agentId === fam.agentId;
     const desired = activeEffortVariant?.id ?? store.effort;
     const resolved = resolveModelForEffort(fam, desired);
     selectModelId(resolved, fam.agentId);
@@ -179,6 +226,58 @@
     if (alreadySelected || fam.supportedEfforts.length < 2) {
       open = false;
     }
+  }
+
+  function selectOrchestrationMode() {
+    if (streamLocked) return;
+    if (!isOrchestrationActive) {
+      selectModelId(orchMainModel, 'orchestration');
+      orchestrationExpanded = true;
+    } else {
+      orchestrationExpanded = !orchestrationExpanded;
+    }
+  }
+
+  function setOrchMainFamily(fam: ModelFamily) {
+    const desired: EffortLevel = orchMainEffort?.id ?? 'high';
+    const resolved = resolveModelForEffort(fam, desired);
+    const nextAgent = fam.agentId || 'agy';
+    void store.patchSettings({
+      orchestration_main_agent: nextAgent,
+      orchestration_main_model: resolved
+    });
+    if (isOrchestrationActive) {
+      selectModelId(resolved, 'orchestration');
+    }
+  }
+
+  function setOrchMainEffort(variant: EffortVariant) {
+    const nextAgent = orchMainFamily?.agentId || orchMainAgent;
+    void store.patchSettings({
+      orchestration_main_agent: nextAgent,
+      orchestration_main_model: variant.modelId
+    });
+    if (isOrchestrationActive) {
+      selectModelId(variant.modelId, 'orchestration');
+    }
+  }
+
+  function setOrchSubFamily(fam: ModelFamily) {
+    const desired: EffortLevel = orchSubEffort?.id ?? 'xhigh';
+    const resolved = resolveModelForEffort(fam, desired);
+    const nextAgent = fam.agentId || 'agy';
+    void store.patchSettings({
+      orchestration_sub_agent: nextAgent,
+      orchestration_sub_model: resolved
+    });
+  }
+
+  function setOrchSubEffort(variant: EffortVariant) {
+    const nextAgent = orchSubFamily?.agentId || orchSubAgent;
+    void store.patchSettings({
+      orchestration_sub_agent: nextAgent,
+      orchestration_sub_model: variant.modelId
+    });
   }
 
   function pickEffortVariant(variant: EffortVariant) {
@@ -206,7 +305,7 @@
   }
 
   function pickPermissionMode(modeId: string) {
-    void store.setPermissionMode(modeId, activeAgentId);
+    void store.setPermissionMode(modeId, effectivePermissionAgentId);
     collapsePermissions(true);
   }
 
@@ -275,6 +374,7 @@
     if (open) {
       search = '';
       permissionsExpanded = false;
+      orchestrationExpanded = isOrchestrationActive;
       const activeIdx = families.findIndex(
         (f) => f.key === activeFamily?.key && f.agentId === activeFamily?.agentId
       );
@@ -342,17 +442,27 @@
     class:open
     aria-haspopup="dialog"
     aria-expanded={open}
-    aria-label={activeEffortVariant
-      ? `Model: ${activeFamilyLabel}, ${activeEffortVariant.label} effort, ${activePermissionMode.name} permissions`
-      : `Model: ${activeFamilyLabel}, ${activePermissionMode.name} permissions`}
-    title={activeEffortVariant
-      ? `${activeFamilyLabel} (${activeEffortVariant.label}) · ${activePermissionMode.name}`
-      : `${activeFamilyLabel} · ${activePermissionMode.name}`}
+    aria-label={isOrchestrationActive
+      ? `Orchestration: ${orchShortPair}, ${activePermissionMode.name} permissions`
+      : activeEffortVariant
+        ? `Model: ${activeFamilyLabel}, ${activeEffortVariant.label} effort, ${activePermissionMode.name} permissions`
+        : `Model: ${activeFamilyLabel}, ${activePermissionMode.name} permissions`}
+    title={isOrchestrationActive
+      ? `Orchestration (${orchShortPair}) · ${activePermissionMode.name}`
+      : activeEffortVariant
+        ? `${activeFamilyLabel} (${activeEffortVariant.label}) · ${activePermissionMode.name}`
+        : `${activeFamilyLabel} · ${activePermissionMode.name}`}
     onclick={toggleMenu}
   >
-    <span class="mpm-name">{activeFamilyLabel}</span>
-    {#if activeEffortVariant}
-      <span class="mpm-effort">{activeEffortVariant.label}</span>
+    {#if isOrchestrationActive}
+      <Layers size={12} class="mpm-orch-ico" aria-hidden="true" />
+      <span class="mpm-name">Orchestration</span>
+      <span class="mpm-effort">{orchShortPair}</span>
+    {:else}
+      <span class="mpm-name">{activeFamilyLabel}</span>
+      {#if activeEffortVariant}
+        <span class="mpm-effort">{activeEffortVariant.label}</span>
+      {/if}
     {/if}
     {#if showPermissions && activePermissionMode.id !== 'default'}
       <Badge
@@ -381,10 +491,11 @@
     align="end"
     offset={placement === 'down' ? 8 : 10}
     ariaLabel="Model, effort, and permissions selector"
-    minWidth={POPOVER_WIDTH}
-    maxWidth={POPOVER_WIDTH}
+    minWidth={popoverWidth}
+    maxWidth={popoverWidth}
     onkeydown={handleMenuKeydown}
   >
+    <div class="mpm-layout" class:wide={!onChange && orchestrationExpanded}>
     <div class="mpm-body">
       {#if showSearch}
         <div class="mpm-search-wrap">
@@ -432,7 +543,9 @@
               {/if}
               {#each group.items as { fam, idx } (famKey(fam))}
                 {@const isSelected =
-                  activeFamily?.key === fam.key && activeFamily?.agentId === fam.agentId}
+                  !isOrchestrationActive &&
+                  activeFamily?.key === fam.key &&
+                  activeFamily?.agentId === fam.agentId}
                 {@const chatShortcut = !onChange
                   ? findShortcutForModelFamily(fam, families, shortcutsStore.bindings)
                   : null}
@@ -482,7 +595,33 @@
         {/if}
       </div>
 
-      {#if supportedEfforts.length >= 2 && activeEffortVariant}
+      {#if !onChange}
+        <div class="mpm-divider" role="separator"></div>
+
+        <button
+          type="button"
+          class="mpm-row mpm-orch-row"
+          class:selected={isOrchestrationActive}
+          class:expanded={orchestrationExpanded}
+          aria-expanded={orchestrationExpanded}
+          aria-disabled={streamLocked || undefined}
+          title={streamLocked ? STREAMING_NOTICE : `Orchestration (${orchShortPair})`}
+          onclick={selectOrchestrationMode}
+        >
+          <span class="mpm-check-slot" aria-hidden="true">
+            {#if isOrchestrationActive}
+              <Check size={14} class="mpm-check" />
+            {:else}
+              <Layers size={13} class="mpm-row-ico" />
+            {/if}
+          </span>
+          <span class="mpm-row-label">Orchestration</span>
+          <span class="mpm-row-value">{orchShortPair}</span>
+          <ChevronRight size={13} class="mpm-orch-caret" aria-hidden="true" />
+        </button>
+      {/if}
+
+      {#if !isOrchestrationActive && supportedEfforts.length >= 2 && activeEffortVariant}
         <div class="mpm-divider" role="separator"></div>
 
         <div class="mpm-effort-section">
@@ -588,6 +727,103 @@
           </div>
         {/if}
       {/if}
+    </div>
+
+    {#if !onChange && orchestrationExpanded}
+      <div class="mpm-orch-pane" role="region" aria-label="Orchestration agents">
+        <div class="mpm-orch-section">
+          <div class="mpm-orch-hdr">
+            <span class="mpm-orch-title">Orchestrator</span>
+            {#if orchMainEffort}
+              <span class="mpm-orch-badge">{orchMainEffort.label}</span>
+            {/if}
+          </div>
+          <div class="mpm-orch-list" role="radiogroup" aria-label="Orchestrator model">
+            {#each orchestratorMainFamilies as fam (famKey(fam))}
+              {@const checked =
+                orchMainFamily?.key === fam.key && orchMainFamily?.agentId === fam.agentId}
+              <button
+                type="button"
+                class="mpm-orch-opt"
+                class:active={checked}
+                role="radio"
+                aria-checked={checked}
+                onclick={() => setOrchMainFamily(fam)}
+              >
+                <span class="mpm-check-slot" aria-hidden="true">
+                  {#if checked}<Check size={12} class="mpm-check" />{/if}
+                </span>
+                <span class="mpm-orch-opt-label">{fam.label}</span>
+              </button>
+            {/each}
+          </div>
+          {#if orchMainFamily && orchMainFamily.supportedEfforts.length >= 2}
+            <div class="mpm-orch-efforts" role="radiogroup" aria-label="Orchestrator effort">
+              {#each orchMainFamily.supportedEfforts as v (v.id)}
+                {@const checked = orchMainEffort?.id === v.id}
+                <button
+                  type="button"
+                  class="mpm-effort-pill"
+                  class:active={checked}
+                  role="radio"
+                  aria-checked={checked}
+                  onclick={() => setOrchMainEffort(v)}
+                >
+                  {v.label}
+                </button>
+              {/each}
+            </div>
+          {/if}
+        </div>
+
+        <div class="mpm-divider" role="separator"></div>
+
+        <div class="mpm-orch-section">
+          <div class="mpm-orch-hdr">
+            <span class="mpm-orch-title">Sub-agent</span>
+            {#if orchSubEffort}
+              <span class="mpm-orch-badge">{orchSubEffort.label}</span>
+            {/if}
+          </div>
+          <div class="mpm-orch-list" role="radiogroup" aria-label="Sub-agent model">
+            {#each families as fam (famKey(fam))}
+              {@const checked =
+                orchSubFamily?.key === fam.key && orchSubFamily?.agentId === fam.agentId}
+              <button
+                type="button"
+                class="mpm-orch-opt"
+                class:active={checked}
+                role="radio"
+                aria-checked={checked}
+                onclick={() => setOrchSubFamily(fam)}
+              >
+                <span class="mpm-check-slot" aria-hidden="true">
+                  {#if checked}<Check size={12} class="mpm-check" />{/if}
+                </span>
+                <span class="mpm-orch-opt-label">{fam.label}</span>
+              </button>
+            {/each}
+          </div>
+          {#if orchSubFamily && orchSubFamily.supportedEfforts.length >= 2}
+            <div class="mpm-orch-efforts" role="radiogroup" aria-label="Sub-agent effort">
+              {#each orchSubFamily.supportedEfforts as v (v.id)}
+                {@const checked = orchSubEffort?.id === v.id}
+                <button
+                  type="button"
+                  class="mpm-effort-pill"
+                  class:active={checked}
+                  role="radio"
+                  aria-checked={checked}
+                  onclick={() => setOrchSubEffort(v)}
+                >
+                  {v.label}
+                </button>
+              {/each}
+            </div>
+          {/if}
+        </div>
+      </div>
+    {/if}
     </div>
   </Popover>
 </div>
@@ -1085,6 +1321,157 @@
     font-weight: 400;
     line-height: 1.35;
     color: var(--text-muted);
+  }
+
+  .mpm-layout {
+    display: flex;
+    flex-direction: row;
+    align-items: stretch;
+  }
+
+  .mpm-layout.wide .mpm-body {
+    width: 280px;
+    flex-shrink: 0;
+  }
+
+  .mpm-trigger :global(.mpm-orch-ico) {
+    color: var(--accent);
+    flex-shrink: 0;
+  }
+
+  .mpm-orch-row.selected {
+    color: var(--text-strong);
+    font-weight: 500;
+  }
+
+  .mpm-orch-row :global(.mpm-orch-caret) {
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .mpm-orch-pane {
+    flex: 1;
+    min-width: 260px;
+    border-left: 1px solid var(--border-subtle);
+    padding: 8px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    max-height: 420px;
+    overflow-y: auto;
+  }
+
+  .mpm-orch-section {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .mpm-orch-hdr {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 4px;
+  }
+
+  .mpm-orch-title {
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.03em;
+    text-transform: uppercase;
+    color: var(--text-muted);
+  }
+
+  .mpm-orch-badge {
+    font-size: 11px;
+    color: var(--text-secondary);
+  }
+
+  .mpm-orch-list {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+
+  .mpm-orch-opt {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 8px 5px 4px;
+    border: none;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--text-primary);
+    font-size: 12.5px;
+    font-family: inherit;
+    text-align: left;
+    cursor: pointer;
+    transition: background var(--dur-fast, 100ms) var(--ease-out, ease);
+  }
+
+  .mpm-orch-opt:hover {
+    background: var(--bg-surface-hover);
+  }
+
+  .mpm-orch-opt.active {
+    background: var(--bg-surface-hover);
+    color: var(--text-strong);
+    font-weight: 500;
+  }
+
+  .mpm-orch-opt-label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .mpm-orch-efforts {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    padding: 2px 4px 0;
+  }
+
+  .mpm-effort-pill {
+    padding: 3px 8px;
+    border-radius: 999px;
+    border: 1px solid var(--border-subtle);
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 11px;
+    font-family: inherit;
+    cursor: pointer;
+    transition:
+      background var(--dur-fast, 100ms) var(--ease-out, ease),
+      border-color var(--dur-fast, 100ms) var(--ease-out, ease),
+      color var(--dur-fast, 100ms) var(--ease-out, ease);
+  }
+
+  .mpm-effort-pill:hover {
+    background: var(--bg-surface-hover);
+    color: var(--text-primary);
+  }
+
+  .mpm-effort-pill.active {
+    background: var(--accent-soft, var(--bg-surface-hover));
+    border-color: var(--accent);
+    color: var(--text-strong);
+    font-weight: 500;
+  }
+
+  @media (max-width: 640px) {
+    .mpm-layout.wide {
+      flex-direction: column;
+    }
+    .mpm-layout.wide .mpm-body {
+      width: auto;
+    }
+    .mpm-orch-pane {
+      border-left: none;
+      border-top: 1px solid var(--border-subtle);
+      min-width: 0;
+    }
   }
 
   @media (prefers-reduced-motion: reduce) {

@@ -32,7 +32,7 @@ export function routeIntentLabel(intent: string): string {
   return words ? words.charAt(0).toUpperCase() + words.slice(1) : 'Routed';
 }
 
-const MODEL_TIER_NAMES = ['fable', 'opus', 'sonnet', 'haiku', 'carbon', 'neon', 'hydrogen', 'argon', 'grok'];
+const MODEL_TIER_NAMES = ['fable', 'opus', 'sonnet', 'haiku', 'carbon', 'neon', 'helium', 'hydrogen', 'argon', 'grok'];
 
 /** `claude-opus-5-5` → `Opus`, `hydrogen` → `Hydrogen`; unrecognised ids are shown verbatim. */
 export function shortModelName(model: string): string {

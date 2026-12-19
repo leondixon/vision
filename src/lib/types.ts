@@ -319,6 +319,10 @@ export interface AppSettings {
   claude_minimal_mode: boolean;
   linear_api_key: string;
   slack_bot_token: string;
+  orchestration_main_agent: string;
+  orchestration_main_model: string;
+  orchestration_sub_agent: string;
+  orchestration_sub_model: string;
 }
 
 export interface SearchChatHit {

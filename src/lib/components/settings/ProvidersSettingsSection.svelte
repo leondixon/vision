@@ -1,9 +1,11 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
-  import { Cpu, RefreshCw, Sparkles } from 'lucide-svelte';
+  import { Cpu, Layers, RefreshCw, Sparkles } from 'lucide-svelte';
   import {
     buildModelFamiliesForAgent,
+    buildUnifiedModelFamilies,
     findFamilyForModel,
+    isOrchestratorCapableFamily,
     resolveEffortForModel,
     resolveModelForEffort,
     type EffortLevel,
@@ -35,7 +37,15 @@
   type ModelKey = 'antigravity_model' | 'claude_model';
   type EffortFeedbackKey = 'antigravity_effort' | 'claude_effort';
   type PermissionKey = 'antigravity_permission_mode' | 'claude_permission_mode';
-  type SavedFeedbackKey = AutoSaveKey | ModelKey | EffortFeedbackKey | PermissionKey;
+  type SavedFeedbackKey =
+    | AutoSaveKey
+    | ModelKey
+    | EffortFeedbackKey
+    | PermissionKey
+    | 'orch_main'
+    | 'orch_main_effort'
+    | 'orch_sub'
+    | 'orch_sub_effort';
   type IntegrationId = 'antigravity' | 'claude_code';
 
   interface ProviderStatus {
@@ -121,6 +131,105 @@
       activeEffort,
       effortOptions
     };
+  }
+
+  const unifiedFamilies = $derived(
+    buildUnifiedModelFamilies(store.providerModels, store.agents, store.integrations)
+  );
+  const orchMainFamilies = $derived(unifiedFamilies.filter(isOrchestratorCapableFamily));
+  const orchMainFamily = $derived(
+    findFamilyForModel(
+      store.settings.orchestration_main_model || 'gemini-4-neon-high',
+      orchMainFamilies,
+      store.settings.orchestration_main_agent || 'agy'
+    ) ??
+      orchMainFamilies[0] ??
+      null
+  );
+  const orchMainEffort = $derived(
+    resolveEffortForModel(
+      store.settings.orchestration_main_model || 'gemini-4-neon-high',
+      orchMainFamily,
+      'high'
+    )
+  );
+  const orchSubFamily = $derived(
+    findFamilyForModel(
+      store.settings.orchestration_sub_model || 'gemini-4-helium-xhigh',
+      unifiedFamilies,
+      store.settings.orchestration_sub_agent || 'agy'
+    ) ??
+      unifiedFamilies[0] ??
+      null
+  );
+  const orchSubEffort = $derived(
+    resolveEffortForModel(
+      store.settings.orchestration_sub_model || 'gemini-4-helium-xhigh',
+      orchSubFamily,
+      'xhigh'
+    )
+  );
+  const orchMainOptions = $derived<MenuOption[]>(
+    orchMainFamilies.map((f) => ({ id: `${f.agentId ?? 'agy'}:${f.key}`, name: f.label }))
+  );
+  const orchSubOptions = $derived<MenuOption[]>(
+    unifiedFamilies.map((f) => ({ id: `${f.agentId ?? 'agy'}:${f.key}`, name: f.label }))
+  );
+  const orchMainEffortOptions = $derived<MenuOption[]>(
+    (orchMainFamily?.supportedEfforts.length ?? 0) >= 2
+      ? orchMainFamily!.supportedEfforts.map((v) => ({ id: v.id, name: v.label }))
+      : []
+  );
+  const orchSubEffortOptions = $derived<MenuOption[]>(
+    (orchSubFamily?.supportedEfforts.length ?? 0) >= 2
+      ? orchSubFamily!.supportedEfforts.map((v) => ({ id: v.id, name: v.label }))
+      : []
+  );
+
+  async function saveOrchMainFamily(compositeId: string) {
+    const family = orchMainFamilies.find((f) => `${f.agentId ?? 'agy'}:${f.key}` === compositeId);
+    if (!family) return;
+    const desired: EffortLevel = orchMainEffort?.id ?? 'high';
+    const nextModel = resolveModelForEffort(family, desired);
+    const nextAgent = family.agentId || 'agy';
+    await store.patchSettings({
+      orchestration_main_agent: nextAgent,
+      orchestration_main_model: nextModel
+    });
+    if (!destroyed) flashSaved('orch_main');
+  }
+
+  async function saveOrchMainEffort(effortId: string) {
+    if (!orchMainFamily) return;
+    const nextModel = resolveModelForEffort(orchMainFamily, effortId as EffortLevel);
+    await store.patchSettings({
+      orchestration_main_agent: orchMainFamily.agentId || 'agy',
+      orchestration_main_model: nextModel
+    });
+    if (!destroyed) flashSaved('orch_main_effort');
+  }
+
+  async function saveOrchSubFamily(compositeId: string) {
+    const family = unifiedFamilies.find((f) => `${f.agentId ?? 'agy'}:${f.key}` === compositeId);
+    if (!family) return;
+    const desired: EffortLevel = orchSubEffort?.id ?? 'xhigh';
+    const nextModel = resolveModelForEffort(family, desired);
+    const nextAgent = family.agentId || 'agy';
+    await store.patchSettings({
+      orchestration_sub_agent: nextAgent,
+      orchestration_sub_model: nextModel
+    });
+    if (!destroyed) flashSaved('orch_sub');
+  }
+
+  async function saveOrchSubEffort(effortId: string) {
+    if (!orchSubFamily) return;
+    const nextModel = resolveModelForEffort(orchSubFamily, effortId as EffortLevel);
+    await store.patchSettings({
+      orchestration_sub_agent: orchSubFamily.agentId || 'agy',
+      orchestration_sub_model: nextModel
+    });
+    if (!destroyed) flashSaved('orch_sub_effort');
   }
 
   function permissionModes(agent: 'agy' | 'claude'): MenuOption[] {
@@ -415,12 +524,103 @@
       </SettingsCard>
     {/if}
   {/each}
+
+  <SettingsCard>
+    {#snippet icon()}<Layers size={15} aria-hidden="true" />{/snippet}
+    {#snippet heading()}
+      <strong>Orchestration</strong>
+    {/snippet}
+
+    <p class="orch-desc">
+      Pair a high-powered orchestrator with a fast sub-agent for delegated implementation.
+    </p>
+
+    <div class="setting-rows">
+      <SettingRow
+        label="Orchestrator model"
+        labelId="orch-main-model-label"
+        description="Plans work and coordinates sub-agents (Neon, Carbon, Fable, or Opus)."
+      >
+        {#if savedField === 'orch_main'}
+          <span class="saved-hint" role="status">Saved</span>
+        {/if}
+        <SettingsSelectMenu
+          id="orch-main-model"
+          labelId="orch-main-model-label"
+          options={orchMainOptions}
+          value={orchMainFamily ? `${orchMainFamily.agentId ?? 'agy'}:${orchMainFamily.key}` : ''}
+          onSelect={(v) => void saveOrchMainFamily(v)}
+        />
+      </SettingRow>
+
+      {#if orchMainEffortOptions.length > 0 && orchMainEffort}
+        <SettingRow
+          label="Orchestrator effort"
+          labelId="orch-main-effort-label"
+          description="Reasoning depth for the orchestrator."
+        >
+          {#if savedField === 'orch_main_effort'}
+            <span class="saved-hint" role="status">Saved</span>
+          {/if}
+          <SettingsSelectMenu
+            id="orch-main-effort"
+            labelId="orch-main-effort-label"
+            options={orchMainEffortOptions}
+            value={orchMainEffort.id}
+            onSelect={(v) => void saveOrchMainEffort(v)}
+          />
+        </SettingRow>
+      {/if}
+
+      <SettingRow
+        label="Sub-agent model"
+        labelId="orch-sub-model-label"
+        description="Worker model spawned by the orchestrator for coding and parallel lanes."
+      >
+        {#if savedField === 'orch_sub'}
+          <span class="saved-hint" role="status">Saved</span>
+        {/if}
+        <SettingsSelectMenu
+          id="orch-sub-model"
+          labelId="orch-sub-model-label"
+          options={orchSubOptions}
+          value={orchSubFamily ? `${orchSubFamily.agentId ?? 'agy'}:${orchSubFamily.key}` : ''}
+          onSelect={(v) => void saveOrchSubFamily(v)}
+        />
+      </SettingRow>
+
+      {#if orchSubEffortOptions.length > 0 && orchSubEffort}
+        <SettingRow
+          label="Sub-agent effort"
+          labelId="orch-sub-effort-label"
+          description="Reasoning depth for spawned sub-agents."
+        >
+          {#if savedField === 'orch_sub_effort'}
+            <span class="saved-hint" role="status">Saved</span>
+          {/if}
+          <SettingsSelectMenu
+            id="orch-sub-effort"
+            labelId="orch-sub-effort-label"
+            options={orchSubEffortOptions}
+            value={orchSubEffort.id}
+            onSelect={(v) => void saveOrchSubEffort(v)}
+          />
+        </SettingRow>
+      {/if}
+    </div>
+  </SettingsCard>
 </SettingsSection>
 
 <style>
   .setting-rows {
     display: flex;
     flex-direction: column;
+  }
+
+  .orch-desc {
+    margin: 0 0 6px;
+    font-size: 12px;
+    color: var(--text-muted);
   }
 
   .saved-hint {

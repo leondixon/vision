@@ -1630,6 +1630,30 @@ impl Database {
         if let Some(v) = req.slack_bot_token {
             s.slack_bot_token = v.trim().to_string();
         }
+        if let Some(v) = req.orchestration_main_agent {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                s.orchestration_main_agent = trimmed.to_string();
+            }
+        }
+        if let Some(v) = req.orchestration_main_model {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                s.orchestration_main_model = trimmed.to_string();
+            }
+        }
+        if let Some(v) = req.orchestration_sub_agent {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                s.orchestration_sub_agent = trimmed.to_string();
+            }
+        }
+        if let Some(v) = req.orchestration_sub_model {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                s.orchestration_sub_model = trimmed.to_string();
+            }
+        }
         self.save_settings(&s)?;
         Ok(s)
     }

@@ -1264,7 +1264,8 @@ fn match_acp_available_model(session_resp: &Value, desired: &str) -> Option<Stri
     let matched = find_matching_acp_model_id(arr, desired_trimmed).or_else(|| {
         match desired_lower.as_str() {
             "pro" => find_matching_acp_model_id(arr, "neon"),
-            "flash" | "flash_lite" | "flash-lite" => find_matching_acp_model_id(arr, "hydrogen"),
+            "flash" | "flash_lite" | "flash-lite" => find_matching_acp_model_id(arr, "helium")
+                .or_else(|| find_matching_acp_model_id(arr, "hydrogen")),
             _ => None,
         }
     })?;

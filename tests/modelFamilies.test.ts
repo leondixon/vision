@@ -4,6 +4,7 @@ import {
   buildUnifiedModelFamilies,
   findFamilyForModel,
   formatEffortLabel,
+  isOrchestratorCapableFamily,
   parseModelEffort,
   resolveEffortForModel,
   resolveModelForEffort
@@ -25,6 +26,10 @@ const liveAgyModels: IntegrationsModelsResponse = {
       { id: 'gemini-4-carbon-medium', name: 'Gemini 4 Carbon (Medium)', provider: 'antigravity' },
       { id: 'gemini-4-carbon-high', name: 'Gemini 4 Carbon (High)', provider: 'antigravity' },
       { id: 'gemini-4-carbon-low', name: 'Gemini 4 Carbon (Low)', provider: 'antigravity' },
+      { id: 'gemini-4-helium-high', name: 'Gemini 4 Helium (High)', provider: 'antigravity' },
+      { id: 'gemini-4-helium-xhigh', name: 'Gemini 4 Helium (XHigh)', provider: 'antigravity' },
+      { id: 'gemini-4-helium-medium', name: 'Gemini 4 Helium (Medium)', provider: 'antigravity' },
+      { id: 'gemini-4-helium-low', name: 'Gemini 4 Helium (Low)', provider: 'antigravity' },
       { id: 'gemini-4-hydrogen-high', name: 'Gemini 4 Hydrogen (High)', provider: 'antigravity' },
       { id: 'gemini-4-hydrogen-xhigh', name: 'Gemini 4 Hydrogen (XHigh)', provider: 'antigravity' },
       { id: 'gemini-4-hydrogen-medium', name: 'Gemini 4 Hydrogen (Medium)', provider: 'antigravity' },
@@ -59,14 +64,14 @@ describe('model family & supported effort grouping', () => {
     expect(labels).toEqual([
       'Gemini 4 Carbon',
       'Gemini 4 Neon',
-      'Gemini 4 Hydrogen',
+      'Gemini 4 Helium',
       'Claude Opus 5.5',
       'Claude Sonnet 5.5'
     ]);
 
     expect(
       families.some(
-        (f) => /orchestrator/i.test(f.label) || /orchestrator/i.test(f.fallbackModelId)
+        (f) => /orchestrator|hydrogen/i.test(f.label) || /orchestrator|hydrogen/i.test(f.fallbackModelId)
       )
     ).toBe(false);
 
@@ -77,11 +82,17 @@ describe('model family & supported effort grouping', () => {
     const carbon = families.find((f) => f.label === 'Gemini 4 Carbon')!;
     expect(carbon.supportedEfforts.map((e) => e.id)).toEqual(['low', 'medium', 'high']);
 
-    const hydrogen = families.find((f) => f.label === 'Gemini 4 Hydrogen')!;
-    expect(hydrogen.supportedEfforts.map((e) => e.id)).toEqual(['low', 'medium', 'high', 'xhigh']);
+    const helium = families.find((f) => f.label === 'Gemini 4 Helium')!;
+    expect(helium.supportedEfforts.map((e) => e.id)).toEqual(['low', 'medium', 'high', 'xhigh']);
 
     const opus = families.find((f) => f.label === 'Claude Opus 5.5')!;
     expect(opus.supportedEfforts.map((e) => e.id)).toEqual(['low', 'medium', 'high']);
+
+    expect(families.filter(isOrchestratorCapableFamily).map((f) => f.label)).toEqual([
+      'Gemini 4 Carbon',
+      'Gemini 4 Neon',
+      'Claude Opus 5.5'
+    ]);
   });
 
   test('clamps unsupported effort to nearest supported effort when switching models', () => {
@@ -141,7 +152,7 @@ describe('unified multi-provider model routing', () => {
     expect(families.map((f) => ({ label: f.label, agentId: f.agentId }))).toEqual([
       { label: 'Gemini 4 Carbon', agentId: 'agy' },
       { label: 'Gemini 4 Neon', agentId: 'agy' },
-      { label: 'Gemini 4 Hydrogen', agentId: 'agy' },
+      { label: 'Gemini 4 Helium', agentId: 'agy' },
       { label: 'Claude Opus 5.5', agentId: 'agy' },
       { label: 'Claude Sonnet 5.5', agentId: 'agy' }
     ]);
@@ -177,7 +188,7 @@ describe('unified multi-provider model routing', () => {
     expect(families.map((f) => ({ label: f.label, agentId: f.agentId }))).toEqual([
       { label: 'Gemini 4 Carbon', agentId: 'agy' },
       { label: 'Gemini 4 Neon', agentId: 'agy' },
-      { label: 'Gemini 4 Hydrogen', agentId: 'agy' },
+      { label: 'Gemini 4 Helium', agentId: 'agy' },
       { label: 'Claude Fable 5.2', agentId: 'claude' },
       { label: 'Claude Opus 5.5', agentId: 'claude' },
       { label: 'Claude Sonnet 5.5', agentId: 'claude' },

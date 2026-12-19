@@ -20,15 +20,15 @@ Run `clankers clank models --all` first to see live availability across all quot
 |---|---|---|
 | **UI & Design**: components, pages, layout, styling, visual polish, Storybook | `--backend claude --model claude-opus-5-5 --effort high` | `--effort medium` for minor polish; never Gemini, never Sonnet |
 | Architecture, spec, domain modelling, riskiest core logic | `--backend claude --model claude-opus-5-5 --effort high` | `--backend agy --model gemini-4-carbon-high` (second opinion) |
-| Repo scouting, context gathering, impact analysis, read-only audits | `--backend agy --model gemini-4-hydrogen-high` | `--backend agy --model gemini-4-neon-medium` (use `neon-high` only for deep cross-module synthesis) |
-| Backend & domain slices | `--backend agy --model gemini-4-neon-high` | `--backend claude --model claude-sonnet-5-5 --effort high` |
-| Non-visual frontend plumbing (BFF, hooks, API clients) | `--backend claude --model claude-sonnet-5-5 --effort high` | `--backend agy --model gemini-4-neon-high` |
-| Tests, boilerplate, scripts, screenshot capture, mechanical edits, sharded fan-out (`--task`/`--n`) | `--backend agy --model gemini-4-hydrogen-medium` | `--backend agy --model gemini-4-hydrogen-high` |
+| Repo scouting, context gathering, impact analysis, read-only audits | `--backend agy --model gemini-4-helium-high` | `--backend agy --model gemini-4-neon-medium` (use `neon-high` only for deep cross-module synthesis) |
+| Backend, domain & general coding implementation slices (orchestrated) | `--backend agy --model gemini-4-helium-xhigh` | `--backend agy --model gemini-4-neon-high` or `--backend claude --model claude-sonnet-5-5 --effort high` |
+| Non-visual frontend plumbing (BFF, hooks, API clients) | `--backend agy --model gemini-4-helium-xhigh` | `--backend claude --model claude-sonnet-5-5 --effort high` |
+| Tests, boilerplate, scripts, screenshot capture, mechanical edits, sharded fan-out (`--task`/`--n`) | `--backend agy --model gemini-4-helium-high` | `--backend agy --model gemini-4-helium-medium` |
 | Hard multi-file / concurrency debugging | `--backend claude --model claude-opus-5-5 --effort high` | `--backend agy --model gemini-4-neon-high` → `-xhigh` |
 | **Review of Claude-written lanes** (security, edge cases, repo impact) | `--backend agy --model gemini-4-neon-high` | `gemini-4-neon-xhigh` or `gemini-4-carbon-high` |
 | **Review of Gemini-written lanes** (spec drift, contracts, structure) | `--backend claude --model claude-opus-5-5 --effort high` | `--backend claude --model claude-sonnet-5-5 --effort high` |
 
-- **Use the routing table as defaults, not suggestions:** Do not default scouts, audits, scripts, or screenshot capture to Opus/Neon-high; route them to `hydrogen`/`neon-medium`, non-visual frontend plumbing to `sonnet`, and save `opus` for visual UI, architecture/specs, and Gemini-lane reviews.
+- **Use the routing table as defaults, not suggestions:** Use **Gemini 4 Helium** (`gemini-4-helium-xhigh` for coding/implementation lanes, `gemini-4-helium-high` for scouts/tests/sharded fan-out) as the primary fast implementation worker when orchestrated by the coordinator. Save `opus` for visual UI, architecture/specs, hard debugging, and Gemini-lane reviews, and `neon-high` for Claude-lane reviews and deepest Gemini reasoning.
 - **Hard UI/Design & Artifact stop rule:** Anything the user sees goes to **Claude Opus** (`--backend claude --model claude-opus-5-5 --effort high`). If a task requires accessing or editing **Claude Design artifacts** (`Artifact` tool), **stop immediately** before spawning workers and tell the user in chat that this work needs to be done in **Claude Desktop or Claude Code** (the `Artifact` tool does not exist in Roger/Clankers). Local browser testing works fine. If Opus is out of quota with UI work remaining, stop the UI lanes and tell the user — never fall back to Gemini or Sonnet for UI.
 - **Cross-family review rule:** Never review a lane with the same model family that wrote it.
 

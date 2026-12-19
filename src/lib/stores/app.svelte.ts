@@ -283,7 +283,11 @@ const DEFAULT_SETTINGS: AppSettings = {
   acp_permission_mode: 'default',
   claude_minimal_mode: false,
   linear_api_key: '',
-  slack_bot_token: ''
+  slack_bot_token: '',
+  orchestration_main_agent: 'agy',
+  orchestration_main_model: 'gemini-4-neon-high',
+  orchestration_sub_agent: 'agy',
+  orchestration_sub_model: 'gemini-4-helium-xhigh'
 };
 
 function appendMessageOnce(list: ChatMessage[], msg: ChatMessage): ChatMessage[] {

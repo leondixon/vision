@@ -58,13 +58,26 @@ export function getModelBrand(modelIdOrLabel: string | null | undefined): ModelB
   const s = (modelIdOrLabel || '').trim().toLowerCase();
   if (!s) return 'default';
   if (/claude|fable|sonnet|opus|haiku/i.test(s)) return 'claude';
-  if (/gemini|\b(neon|carbon|hydrogen|argon)\b/i.test(s)) return 'gemini';
+  if (/gemini|\b(neon|carbon|helium|hydrogen|argon)\b/i.test(s)) return 'gemini';
   if (/grok/i.test(s)) return 'grok';
   return 'default';
 }
 
 export function isOrchestratorModel(model: Pick<ProviderModelOption, 'id' | 'name'>): boolean {
   return /orchestrator/i.test(model.id) || /orchestrator/i.test(model.name);
+}
+
+/** Retired models hidden from pickers (still parsed/displayed for legacy chats). */
+export function isRetiredModel(model: Pick<ProviderModelOption, 'id' | 'name'>): boolean {
+  return /\bhydrogen\b/i.test(model.id) || /\bhydrogen\b/i.test(model.name);
+}
+
+/** High-powered models eligible to act as the main Orchestrator in Orchestration mode. */
+export function isOrchestratorCapableFamily(
+  fam: Pick<ModelFamily, 'key' | 'label' | 'fallbackModelId'>
+): boolean {
+  const hay = `${fam.label} ${fam.key} ${fam.fallbackModelId}`.toLowerCase();
+  return /\b(neon|carbon|fable|opus)\b/.test(hay);
 }
 
 export function isGeminiModel(model: Pick<ProviderModelOption, 'id' | 'name'>): boolean {
@@ -83,7 +96,7 @@ export function isClaudeModel(model: {
 }
 
 export function groupAntigravityModels(models: ProviderModelOption[]): ModelSelectGroup[] | null {
-  const filtered = models.filter((m) => !isOrchestratorModel(m));
+  const filtered = models.filter((m) => !isOrchestratorModel(m) && !isRetiredModel(m));
   if (filtered.length === 0) return null;
   const geminiModels = filtered.filter(isGeminiModel);
   const otherModels = filtered.filter((m) => !isGeminiModel(m));
@@ -106,6 +119,7 @@ export function getAntigravityModels(
 const ALIAS_LABELS: Record<string, string> = {
   carbon: 'Gemini 4 Carbon',
   neon: 'Gemini 4 Neon',
+  helium: 'Gemini 4 Helium',
   hydrogen: 'Gemini 4 Hydrogen',
   fable: 'Claude Fable',
   opus: 'Claude Opus',
@@ -119,11 +133,12 @@ const DEFAULT_CLAUDE_EFFORTS: EffortLevel[] = ['low', 'medium', 'high', 'xhigh',
 
 function modelPowerRank(fam: ModelFamily): number {
   const hay = `${fam.label} ${fam.key} ${fam.fallbackModelId}`.toLowerCase();
-  // Gemini tiers (strongest first: Carbon -> Neon -> Hydrogen)
+  // Gemini tiers (strongest first: Carbon -> Neon -> Helium -> Hydrogen)
   if (/\bcarbon\b/.test(hay)) return 0;
   if (/\bneon\b/.test(hay)) return 1;
-  if (/\bhydrogen\b/.test(hay)) return 2;
-  if (/\bgemini\b/.test(hay)) return 3;
+  if (/\bhelium\b/.test(hay)) return 2;
+  if (/\bhydrogen\b/.test(hay)) return 3;
+  if (/\bgemini\b/.test(hay)) return 4;
   // Claude tiers (strongest first: Fable -> Opus -> Sonnet -> Haiku)
   if (/\bfable\b/.test(hay)) return 10;
   if (/\bopus\b/.test(hay)) return 11;
@@ -245,7 +260,7 @@ function groupOptionsIntoFamilies(
 
   for (const opt of options) {
     const id = opt.id.trim();
-    if (!id || isOrchestratorModel(opt)) continue;
+    if (!id || isOrchestratorModel(opt) || isRetiredModel(opt)) continue;
     const parsedName = parseModelEffort(opt.name || id);
     const parsedId = parseModelEffort(id);
     const label = parsedName.baseName || parsedId.baseName || id;
@@ -392,13 +407,13 @@ export function buildModelFamiliesForAgent(
         fallbackModelId: 'neon'
       },
       {
-        key: 'gemini-4-hydrogen',
-        label: 'Gemini 4 Hydrogen',
+        key: 'gemini-4-helium',
+        label: 'Gemini 4 Helium',
         agentId: 'agy',
         isDefault: false,
         variants: {},
         supportedEfforts: [],
-        fallbackModelId: 'hydrogen'
+        fallbackModelId: 'helium'
       }
     ];
   }

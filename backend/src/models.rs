@@ -40,6 +40,22 @@ fn default_agent_id() -> String {
     "agy".to_string()
 }
 
+fn default_orchestration_main_agent() -> String {
+    "agy".to_string()
+}
+
+fn default_orchestration_main_model() -> String {
+    "gemini-4-neon-high".to_string()
+}
+
+fn default_orchestration_sub_agent() -> String {
+    "agy".to_string()
+}
+
+fn default_orchestration_sub_model() -> String {
+    "gemini-4-helium-xhigh".to_string()
+}
+
 fn default_project_color() -> String {
     "#1884fc".to_string()
 }
@@ -116,6 +132,14 @@ pub struct AppSettings {
     pub linear_api_key: String,
     #[serde(default)]
     pub slack_bot_token: String,
+    #[serde(default = "default_orchestration_main_agent")]
+    pub orchestration_main_agent: String,
+    #[serde(default = "default_orchestration_main_model")]
+    pub orchestration_main_model: String,
+    #[serde(default = "default_orchestration_sub_agent")]
+    pub orchestration_sub_agent: String,
+    #[serde(default = "default_orchestration_sub_model")]
+    pub orchestration_sub_model: String,
 }
 
 impl Default for AppSettings {
@@ -139,6 +163,10 @@ impl Default for AppSettings {
             claude_minimal_mode: false,
             linear_api_key: String::new(),
             slack_bot_token: String::new(),
+            orchestration_main_agent: default_orchestration_main_agent(),
+            orchestration_main_model: default_orchestration_main_model(),
+            orchestration_sub_agent: default_orchestration_sub_agent(),
+            orchestration_sub_model: default_orchestration_sub_model(),
         }
     }
 }
@@ -163,6 +191,10 @@ pub struct PatchSettingsReq {
     pub claude_minimal_mode: Option<bool>,
     pub linear_api_key: Option<String>,
     pub slack_bot_token: Option<String>,
+    pub orchestration_main_agent: Option<String>,
+    pub orchestration_main_model: Option<String>,
+    pub orchestration_sub_agent: Option<String>,
+    pub orchestration_sub_model: Option<String>,
 }
 
 // ============================================================================

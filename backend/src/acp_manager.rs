@@ -957,18 +957,26 @@ impl AcpSessionManager {
         tx: mpsc::Sender<AcpStreamEvent>,
         mut cancel_rx: oneshot::Receiver<()>,
     ) -> Result<(), String> {
+        let is_orchestration = req.agent_id.eq_ignore_ascii_case("orchestration");
+        let resolved_agent_id = if is_orchestration {
+            let main = req.settings.orchestration_main_agent.trim();
+            if main.is_empty() { "agy" } else { main }
+        } else {
+            req.agent_id.as_str()
+        };
+
         let agent_cfg = self
             .registry
-            .get(&req.agent_id)
+            .get(resolved_agent_id)
             .or_else(|| {
-                if req.agent_id == "claude-cli" {
+                if resolved_agent_id == "claude-cli" {
                     self.registry.get("claude")
                 } else {
                     None
                 }
             })
             .or_else(|| self.registry.get("agy"))
-            .ok_or_else(|| format!("Unknown agent '{}'", req.agent_id))?;
+            .ok_or_else(|| format!("Unknown agent '{}'", resolved_agent_id))?;
 
         if !agent_cfg.enabled {
             return Err(format!("Agent '{}' is disabled", agent_cfg.name));
@@ -988,19 +996,37 @@ impl AcpSessionManager {
                 .await;
         }
 
+        let session_agent_key = if is_orchestration {
+            format!("orchestration:{}", agent_cfg.id)
+        } else {
+            agent_cfg.id.clone()
+        };
         let key = SessionKey {
             chat_id: req.chat_id.clone(),
-            agent_id: agent_cfg.id.clone(),
+            agent_id: session_agent_key,
             cwd: cwd_str.clone(),
         };
 
-        let effective_model = req
-            .model
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| agent_cfg.default_model.clone());
+        let effective_model = if is_orchestration {
+            let main_model = req.settings.orchestration_main_model.trim();
+            if !main_model.is_empty() {
+                main_model.to_string()
+            } else {
+                agent_cfg.default_model.clone()
+            }
+        } else {
+            req.model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| agent_cfg.default_model.clone())
+        };
+        let orchestration_note = if is_orchestration {
+            Some(build_orchestration_note(&agent_cfg.id, &effective_model, &req.settings))
+        } else {
+            None
+        };
 
         let (effective_mode, is_bypass) =
             resolve_effective_permission_mode(&agent_cfg, &req.settings);
@@ -1087,6 +1113,7 @@ impl AcpSessionManager {
             req.project.as_ref(),
             &cwd_path,
             req.branch.as_deref(),
+            orchestration_note.as_deref(),
         );
 
         let prompt_rpc_id = session.next_id();
@@ -2189,6 +2216,45 @@ impl AcpSessionManager {
     }
 }
 
+fn format_clank_sub_agent_flags(sub_agent: &str, sub_model: &str) -> String {
+    let backend = match sub_agent.trim().to_ascii_lowercase().as_str() {
+        "claude" | "claude-cli" => "claude",
+        "cursor" => "cursor",
+        _ => "agy",
+    };
+    let model = sub_model.trim();
+    if backend == "claude" {
+        for suffix in ["-xhigh", "-high", "-medium", "-low", "-max", "-minimal"] {
+            if let Some(base) = model.strip_suffix(suffix) {
+                let effort = suffix.trim_start_matches('-');
+                return format!("--backend claude --model {base} --effort {effort}");
+            }
+        }
+    }
+    format!("--backend {backend} --model {model}")
+}
+
+pub(crate) fn build_orchestration_note(
+    main_agent: &str,
+    main_model: &str,
+    settings: &AppSettings,
+) -> String {
+    let sub_agent = settings.orchestration_sub_agent.trim();
+    let sub_agent = if sub_agent.is_empty() { "agy" } else { sub_agent };
+    let sub_model = settings.orchestration_sub_model.trim();
+    let sub_model = if sub_model.is_empty() {
+        "gemini-4-helium-xhigh"
+    } else {
+        sub_model
+    };
+    let sub_flags = format_clank_sub_agent_flags(sub_agent, sub_model);
+    format!(
+        "Orchestration mode (Clankers): You are acting as the main Orchestrator ({main_agent} / {main_model}). \
+         When a task involves implementation, multi-file changes, scouting, or parallelizable work, plan the lanes and delegate execution to your configured sub-agent ({sub_agent} / {sub_model}) via `clankers clank` using `{sub_flags}` (pass `--chat $CLANKERS_CHAT_ID` on `clankers clank init` so the UI links the Clank). \
+         Review what comes back, integrate, and verify. For trivial single-turn questions, answer directly without spawning workers."
+    )
+}
+
 fn build_acp_prompt(
     history: &[ChatMessage],
     sent_message_ids: &HashSet<String>,
@@ -2197,10 +2263,14 @@ fn build_acp_prompt(
     project: Option<&Project>,
     workspace_dir: &Path,
     branch: Option<&str>,
+    orchestration_note: Option<&str>,
 ) -> String {
     let turns = llm::build_chat_history_turns(history, attachments_dir);
     let body = if sent_message_ids.is_empty() {
         let mut parts = vec![llm::HARNESS_CAPABILITIES_NOTE.to_string()];
+        if let Some(note) = orchestration_note.map(str::trim).filter(|s| !s.is_empty()) {
+            parts.push(note.to_string());
+        }
         if let Some(proj) = project {
             let p = workspace_dir.to_string_lossy();
             if !p.trim().is_empty() {
@@ -2637,6 +2707,7 @@ pub(crate) fn infer_default_context_size(model: &str) -> u64 {
     if lower.contains("gemini")
         || lower.contains("neon")
         || lower.contains("carbon")
+        || lower.contains("helium")
         || lower.contains("hydrogen")
         || lower.contains("argon")
     {
@@ -3039,7 +3110,8 @@ mod tests {
 
         // Fresh agent session (e.g. switching from Gemini to Claude): receives entire chat history
         let fresh_sent = HashSet::new();
-        let fresh_prompt = build_acp_prompt(&history[..3], &fresh_sent, "", tmp, None, tmp, None);
+        let fresh_prompt =
+            build_acp_prompt(&history[..3], &fresh_sent, "", tmp, None, tmp, None, None);
         assert!(fresh_prompt.contains("User: First question"));
         assert!(fresh_prompt.contains("Assistant: Gemini answer"));
         assert!(fresh_prompt.contains("User: Follow up for Claude"));
@@ -3048,15 +3120,33 @@ mod tests {
         let mut same_agent_sent = HashSet::new();
         same_agent_sent.insert("u1".to_string());
         let same_prompt =
-            build_acp_prompt(&history[..3], &same_agent_sent, "", tmp, None, tmp, None);
+            build_acp_prompt(&history[..3], &same_agent_sent, "", tmp, None, tmp, None, None);
         assert_eq!(same_prompt, "Follow up for Claude");
 
         // Switching back to original agent after another agent answered u2 -> a2:
         // skips its own a1, but includes the unseen u2 + a2 exchange plus u3
-        let back_prompt = build_acp_prompt(&history, &same_agent_sent, "", tmp, None, tmp, None);
+        let back_prompt =
+            build_acp_prompt(&history, &same_agent_sent, "", tmp, None, tmp, None, None);
         assert!(!back_prompt.contains("Gemini answer"));
         assert!(back_prompt.contains("User: Follow up for Claude"));
         assert!(back_prompt.contains("Assistant: Claude answer"));
         assert!(back_prompt.contains("User: Back to Gemini"));
+
+        // Orchestration note is injected on fresh session turns
+        let settings = AppSettings::default();
+        let note = build_orchestration_note("agy", "gemini-4-neon-high", &settings);
+        assert!(note.contains("gemini-4-neon-high"));
+        assert!(note.contains("--backend agy --model gemini-4-helium-xhigh"));
+        let orch_prompt = build_acp_prompt(
+            &history[..1],
+            &fresh_sent,
+            "",
+            tmp,
+            None,
+            tmp,
+            None,
+            Some(&note),
+        );
+        assert!(orch_prompt.contains("Orchestration mode (Clankers)"));
     }
 }

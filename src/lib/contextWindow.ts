@@ -37,6 +37,7 @@ export function inferModelContextWindow(modelId: string, agentId = 'agy'): numbe
     lower.includes('gemini') ||
     lower.includes('neon') ||
     lower.includes('carbon') ||
+    lower.includes('helium') ||
     lower.includes('hydrogen') ||
     lower.includes('argon')
   ) {

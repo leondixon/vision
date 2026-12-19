@@ -740,7 +740,7 @@ pub fn select_agent_and_model(
     match intent {
         TurnIntent::QuickChat => {
             if has("agy") {
-                (Some("agy".to_string()), Some("hydrogen".to_string()))
+                (Some("agy".to_string()), Some("helium".to_string()))
             } else if has("claude") {
                 (Some("claude".to_string()), Some("haiku".to_string()))
             } else {
@@ -1374,7 +1374,7 @@ mod tests {
 
         assert_eq!(
             select_agent_and_model(TurnIntent::QuickChat, &persona, &agents),
-            (Some("agy".into()), Some("hydrogen".into()))
+            (Some("agy".into()), Some("helium".into()))
         );
         assert_eq!(
             select_agent_and_model(TurnIntent::ToolAction, &persona, &agents),
@@ -1400,7 +1400,7 @@ mod tests {
 
         assert_eq!(
             select_agent_and_model(TurnIntent::QuickChat, &persona, &agents),
-            (Some("agy".into()), Some("hydrogen".into()))
+            (Some("agy".into()), Some("helium".into()))
         );
         assert_eq!(
             select_agent_and_model(TurnIntent::ToolAction, &persona, &agents),
@@ -1528,7 +1528,7 @@ mod tests {
         let quick = route_turn(&http, true, &persona, "hey!", "user", &agents, false).await;
         assert_eq!(quick.intent, "quick_chat");
         assert_eq!(quick.agent_id.as_deref(), Some("agy"));
-        assert_eq!(quick.model.as_deref(), Some("hydrogen"));
+        assert_eq!(quick.model.as_deref(), Some("helium"));
         assert_eq!(quick.source, "heuristic");
 
         let deep = route_turn(

@@ -78,7 +78,7 @@ export const DEFAULT_MODEL_ALIASES: { value: string; label: string }[] = [
   { value: 'carbon', label: 'Gemini 4 Carbon' },
   { value: 'sonnet', label: 'Claude Sonnet' },
   { value: 'haiku', label: 'Claude Haiku' },
-  { value: 'hydrogen', label: 'Gemini 4 Hydrogen' }
+  { value: 'helium', label: 'Gemini 4 Helium' }
 ];
 
 export const DEFAULT_SHORTCUTS: ShortcutBinding[] = [
