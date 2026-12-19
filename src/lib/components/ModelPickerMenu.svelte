@@ -559,10 +559,6 @@
         </div>
       {/if}
 
-      {#if streamLocked}
-        <p class="mpm-notice" role="note">{STREAMING_NOTICE}</p>
-      {/if}
-
       <!-- Without search the listbox itself takes focus and tracks the highlighted option. -->
       <div
         bind:this={listboxEl}
@@ -1177,16 +1173,6 @@
   .mpm-item.locked {
     opacity: 0.55;
     cursor: not-allowed;
-  }
-
-  .mpm-notice {
-    margin: 0 4px 4px;
-    padding: 6px 8px;
-    border-radius: 8px;
-    background: var(--warning-soft);
-    color: var(--text-primary);
-    font-size: 12px;
-    line-height: 1.35;
   }
 
   .mpm-effort-section {
