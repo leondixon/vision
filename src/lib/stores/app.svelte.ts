@@ -177,6 +177,7 @@ import type {
   LinearIssue,
   MarkdownFileContent,
   McpServerConfig,
+  RoutingSuggestion,
   UpsertMcpServerRequest,
   PermissionOption,
   PermissionOptionTier,
@@ -2002,6 +2003,81 @@ class AppStore {
       this.upsertChat(updated);
     } catch (e: any) {
       this.showErrorToast(e?.message || 'Failed to dismiss overlap warning');
+    }
+  }
+
+  async dismissRoutingSuggestion(chatId: string) {
+    const existing = this.chats.find((c) => c.id === chatId);
+    if (existing?.routing_suggestion) {
+      this.upsertChat({ ...existing, routing_suggestion: null });
+    }
+    try {
+      const updated = await api.updateChat(chatId, { dismiss_routing_suggestion: true });
+      this.upsertChat(updated);
+    } catch (e: any) {
+      this.showErrorToast(e?.message || 'Failed to dismiss suggestion');
+    }
+  }
+
+  async applyRoutingSuggestion(chatId: string, suggestion: RoutingSuggestion) {
+    if (suggestion.kind === 'orchestration') {
+      const nextModel = this.settings.orchestration_main_model || 'gemini-4-neon-high';
+      const existing = this.chats.find((c) => c.id === chatId);
+      if (existing) {
+        this.upsertChat({
+          ...existing,
+          agent_id: 'orchestration',
+          model: nextModel,
+          routing_suggestion: null
+        });
+      }
+      if (this.activeChatId === chatId) {
+        this.pendingAgentId = 'orchestration';
+        this.pendingModel = nextModel;
+      }
+      try {
+        const updated = await api.updateChat(chatId, {
+          agent_id: 'orchestration',
+          model: nextModel,
+          dismiss_routing_suggestion: true
+        });
+        this.upsertChat(updated);
+        this.persistLastChatDefaults();
+        void this.refreshSkills();
+      } catch (e: any) {
+        this.showErrorToast(e?.message || 'Failed to switch to Orchestration');
+      }
+      return;
+    }
+
+    if (suggestion.kind === 'model' && suggestion.target_model) {
+      const nextAgent = suggestion.target_agent_id?.trim() || 'agy';
+      const nextModel = suggestion.target_model.trim();
+      const existing = this.chats.find((c) => c.id === chatId);
+      if (existing) {
+        this.upsertChat({
+          ...existing,
+          agent_id: nextAgent,
+          model: nextModel,
+          routing_suggestion: null
+        });
+      }
+      if (this.activeChatId === chatId) {
+        this.pendingAgentId = nextAgent;
+        this.pendingModel = nextModel;
+      }
+      try {
+        const updated = await api.updateChat(chatId, {
+          agent_id: nextAgent,
+          model: nextModel,
+          dismiss_routing_suggestion: true
+        });
+        this.upsertChat(updated);
+        this.persistLastChatDefaults();
+        void this.refreshSkills();
+      } catch (e: any) {
+        this.showErrorToast(e?.message || 'Failed to switch model');
+      }
     }
   }
 

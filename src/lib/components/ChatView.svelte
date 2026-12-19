@@ -1159,6 +1159,59 @@
             </button>
           {/if}
           <div class="composer-dock-inner">
+            {#if chat.routing_suggestion}
+              {@const routing = chat.routing_suggestion}
+              <div class="topic-divergence-banner" role="status" in:fly|global={cardIn(chat.id)}>
+                <Sparkles size={14} class="divergence-icon" aria-hidden="true" />
+                <div class="divergence-copy">
+                  <span class="divergence-heading">
+                    {#if routing.kind === 'clank'}
+                      Good fit for a <strong>Clank</strong>
+                    {:else if routing.kind === 'orchestration'}
+                      Consider switching to <strong>Orchestration</strong>
+                    {:else}
+                      Better fit: <strong>{routing.label}</strong>
+                    {/if}
+                  </span>
+                  {#if routing.reason}
+                    <span class="divergence-reason">{routing.reason}</span>
+                  {/if}
+                </div>
+                <div class="divergence-actions">
+                  {#if routing.kind === 'clank'}
+                    <button
+                      type="button"
+                      class="divergence-new-btn"
+                      onclick={() => {
+                        void store.dismissRoutingSuggestion(chat.id);
+                        composerRef?.prefillSlashPrefix('/clank');
+                      }}
+                    >
+                      Clank it
+                    </button>
+                  {:else}
+                    <button
+                      type="button"
+                      class="divergence-new-btn"
+                      onclick={() => void store.applyRoutingSuggestion(chat.id, routing)}
+                    >
+                      {routing.kind === 'orchestration'
+                        ? 'Use Orchestration'
+                        : `Switch to ${routing.label}`}
+                    </button>
+                  {/if}
+                  <button
+                    type="button"
+                    class="divergence-dismiss-btn"
+                    aria-label="Dismiss mode suggestion"
+                    title="Keep current mode"
+                    onclick={() => void store.dismissRoutingSuggestion(chat.id)}
+                  >
+                    <X size={13} aria-hidden="true" />
+                  </button>
+                </div>
+              </div>
+            {/if}
             {#if chat.work_overlap}
               {@const overlap = chat.work_overlap}
               <div class="topic-divergence-banner work-overlap-banner" role="status" in:fly|global={cardIn(chat.id)}>

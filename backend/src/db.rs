@@ -307,6 +307,8 @@ impl Database {
         Self::ensure_column(&conn, "chats", "dismissed_divergence_message_id", "TEXT")?;
         Self::ensure_column(&conn, "chats", "work_overlap_json", "TEXT")?;
         Self::ensure_column(&conn, "chats", "dismissed_overlap_work_id", "TEXT")?;
+        Self::ensure_column(&conn, "chats", "routing_suggestion_json", "TEXT")?;
+        Self::ensure_column(&conn, "chats", "dismissed_routing_key", "TEXT")?;
         Self::ensure_column(&conn, "chats", "agent_id", "TEXT NOT NULL DEFAULT 'agy'")?;
         Self::ensure_column(&conn, "chats", "branch", "TEXT")?;
         Self::ensure_column(&conn, "chats", "worktree_path", "TEXT")?;
@@ -390,7 +392,7 @@ impl Database {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, title, title_locked, topic_divergence_json, model, agent_id, project_id, branch, worktree_path, handoff_from_chat_id, parent_chat_id, quoted_text, pinned, archived, context_usage_json, created_by, inbox_state, inbox_badge, inbox_summary, last_message_preview, last_message_at, created_at, updated_at, work_overlap_json, inbox_draft_prompt, inbox_context_json
+                "SELECT id, title, title_locked, topic_divergence_json, model, agent_id, project_id, branch, worktree_path, handoff_from_chat_id, parent_chat_id, quoted_text, pinned, archived, context_usage_json, created_by, inbox_state, inbox_badge, inbox_summary, last_message_preview, last_message_at, created_at, updated_at, work_overlap_json, inbox_draft_prompt, inbox_context_json, routing_suggestion_json
                  FROM chats
                  ORDER BY pinned DESC, COALESCE(NULLIF(last_message_at, ''), updated_at) DESC",
             )
@@ -414,12 +416,17 @@ impl Database {
                     .as_deref()
                     .and_then(|s| serde_json::from_str::<Vec<AttachedContextItem>>(s).ok())
                     .unwrap_or_default();
+                let routing_json: Option<String> = r.get(26)?;
+                let routing_suggestion = routing_json
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<RoutingSuggestion>(s).ok());
                 Ok(Chat {
                     id: r.get(0)?,
                     title: r.get(1)?,
                     title_locked: r.get::<_, i64>(2).unwrap_or(0) != 0,
                     topic_divergence,
                     work_overlap,
+                    routing_suggestion,
                     model: r.get(4)?,
                     agent_id: r.get::<_, String>(5).unwrap_or_else(|_| "agy".to_string()),
                     project_id: r.get(6)?,
@@ -454,7 +461,7 @@ impl Database {
     pub fn get_chat(&self, id: &str) -> Result<Option<Chat>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.query_row(
-            "SELECT id, title, title_locked, topic_divergence_json, model, agent_id, project_id, branch, worktree_path, handoff_from_chat_id, parent_chat_id, quoted_text, pinned, archived, context_usage_json, created_by, inbox_state, inbox_badge, inbox_summary, last_message_preview, last_message_at, created_at, updated_at, work_overlap_json, inbox_draft_prompt, inbox_context_json
+            "SELECT id, title, title_locked, topic_divergence_json, model, agent_id, project_id, branch, worktree_path, handoff_from_chat_id, parent_chat_id, quoted_text, pinned, archived, context_usage_json, created_by, inbox_state, inbox_badge, inbox_summary, last_message_preview, last_message_at, created_at, updated_at, work_overlap_json, inbox_draft_prompt, inbox_context_json, routing_suggestion_json
              FROM chats WHERE id = ?1",
             params![id],
             |r| {
@@ -475,12 +482,17 @@ impl Database {
                     .as_deref()
                     .and_then(|s| serde_json::from_str::<Vec<AttachedContextItem>>(s).ok())
                     .unwrap_or_default();
+                let routing_json: Option<String> = r.get(26)?;
+                let routing_suggestion = routing_json
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<RoutingSuggestion>(s).ok());
                 Ok(Chat {
                     id: r.get(0)?,
                     title: r.get(1)?,
                     title_locked: r.get::<_, i64>(2).unwrap_or(0) != 0,
                     topic_divergence,
                     work_overlap,
+                    routing_suggestion,
                     model: r.get(4)?,
                     agent_id: r.get::<_, String>(5).unwrap_or_else(|_| "agy".to_string()),
                     project_id: r.get(6)?,
@@ -618,6 +630,7 @@ impl Database {
             title_locked: false,
             topic_divergence: None,
             work_overlap: None,
+            routing_suggestion: None,
             model,
             agent_id,
             project_id,
@@ -646,7 +659,9 @@ impl Database {
         let Some(mut chat) = self.get_chat(id)? else {
             return Ok(None);
         };
-        let mut only_dismiss = (req.dismiss_topic_divergence || req.dismiss_work_overlap)
+        let mut only_dismiss = (req.dismiss_topic_divergence
+            || req.dismiss_work_overlap
+            || req.dismiss_routing_suggestion)
             && req.title.is_none()
             && req.title_locked.is_none()
             && req.model.is_none()
@@ -686,17 +701,35 @@ impl Database {
                 .map(|o| o.work_item_id.clone());
             chat.work_overlap = None;
         }
+        let mut dismissed_routing_key: Option<String> = None;
+        if req.dismiss_routing_suggestion {
+            dismissed_routing_key = chat
+                .routing_suggestion
+                .as_ref()
+                .map(RoutingSuggestion::dedupe_key);
+            chat.routing_suggestion = None;
+        }
+        let mut routing_cleared_by_switch = false;
         if let Some(model) = req.model {
             let m = model.trim();
             if !m.is_empty() {
+                if m != chat.model {
+                    routing_cleared_by_switch = true;
+                }
                 chat.model = m.to_string();
             }
         }
         if let Some(agent_id) = req.agent_id {
             let a = agent_id.trim();
             if !a.is_empty() {
+                if a != chat.agent_id {
+                    routing_cleared_by_switch = true;
+                }
                 chat.agent_id = a.to_string();
             }
+        }
+        if routing_cleared_by_switch {
+            chat.routing_suggestion = None;
         }
         if let Some(pid) = req.project_id {
             let p = pid.trim();
@@ -837,6 +870,23 @@ impl Database {
                     params![dismissed_work_id, chat.id],
                 );
             }
+            if req.dismiss_routing_suggestion || routing_cleared_by_switch {
+                let routing_json = chat
+                    .routing_suggestion
+                    .as_ref()
+                    .and_then(|r| serde_json::to_string(r).ok());
+                if let Some(ref key) = dismissed_routing_key {
+                    let _ = conn.execute(
+                        "UPDATE chats SET routing_suggestion_json = ?1, dismissed_routing_key = ?2 WHERE id = ?3",
+                        params![routing_json, key, chat.id],
+                    );
+                } else {
+                    let _ = conn.execute(
+                        "UPDATE chats SET routing_suggestion_json = ?1 WHERE id = ?2",
+                        params![routing_json, chat.id],
+                    );
+                }
+            }
         }
         if req.archived == Some(true) {
             let _ = crate::work::mark_work_item_done_for_chat(self, &chat.id);
@@ -960,6 +1010,58 @@ impl Database {
                 let next_json = next.as_ref().and_then(|o| serde_json::to_string(o).ok());
                 conn.execute(
                     "UPDATE chats SET work_overlap_json = ?1 WHERE id = ?2",
+                    params![next_json, id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        if changed {
+            self.get_chat(id)
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn set_chat_routing_suggestion(
+        &self,
+        id: &str,
+        suggestion: Option<RoutingSuggestion>,
+    ) -> Result<Option<Chat>, String> {
+        let mut changed = false;
+        {
+            let conn = self.conn.lock().map_err(|e| e.to_string())?;
+            let row: Option<(Option<String>, Option<String>)> = conn
+                .query_row(
+                    "SELECT routing_suggestion_json, dismissed_routing_key FROM chats WHERE id = ?1",
+                    params![id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            let Some((current_json, dismissed_key)) = row else {
+                return Ok(None);
+            };
+            let current = current_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<RoutingSuggestion>(s).ok());
+            let next = match suggestion {
+                Some(rs) if dismissed_key.as_deref() != Some(rs.dedupe_key().as_str()) => {
+                    let same = current.as_ref().is_some_and(|c| {
+                        c.dedupe_key() == rs.dedupe_key() && c.reason == rs.reason
+                    });
+                    if !same {
+                        changed = true;
+                        Some(rs)
+                    } else {
+                        current
+                    }
+                }
+                _ => current,
+            };
+            if changed {
+                let next_json = next.as_ref().and_then(|r| serde_json::to_string(r).ok());
+                conn.execute(
+                    "UPDATE chats SET routing_suggestion_json = ?1 WHERE id = ?2",
                     params![next_json, id],
                 )
                 .map_err(|e| e.to_string())?;
@@ -2920,6 +3022,81 @@ mod tests {
         assert_eq!(fresh_div.topic_divergence.as_ref(), Some(&div_m5));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_chat_routing_suggestion_persist_dismiss_and_clear_on_switch() {
+        let db = Database::open_in_memory().unwrap();
+        let chat = db
+            .create_chat(CreateChatReq {
+                title: Some("Redesigning settings modal".into()),
+                model: Some("gemini-4-neon-high".into()),
+                agent_id: Some("agy".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(chat.routing_suggestion.is_none());
+
+        let clank_rs = RoutingSuggestion {
+            kind: "clank".into(),
+            label: "Clank it".into(),
+            target_agent_id: None,
+            target_model: None,
+            reason: "Spans visual UI and Rust backend layers.".into(),
+            message_id: "m1".into(),
+            detected_at: "2026-12-19T13:30:00Z".into(),
+        };
+        let with_rs = db
+            .set_chat_routing_suggestion(&chat.id, Some(clank_rs.clone()))
+            .unwrap()
+            .expect("routing suggestion should be stored");
+        assert_eq!(with_rs.routing_suggestion.as_ref(), Some(&clank_rs));
+
+        // Dismissing clears suggestion and suppresses re-raising the same suggestion
+        let dismissed = db
+            .update_chat(
+                &chat.id,
+                UpdateChatReq {
+                    dismiss_routing_suggestion: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert!(dismissed.routing_suggestion.is_none());
+        assert!(db
+            .set_chat_routing_suggestion(&chat.id, Some(clank_rs))
+            .unwrap()
+            .is_none());
+
+        // A different recommendation can still surface
+        let orch_rs = RoutingSuggestion {
+            kind: "orchestration".into(),
+            label: "Orchestration".into(),
+            target_agent_id: Some("orchestration".into()),
+            target_model: None,
+            reason: "Multi-file implementation suits orchestrator + sub-agent.".into(),
+            message_id: "m2".into(),
+            detected_at: "2026-12-19T13:35:00Z".into(),
+        };
+        let with_orch = db
+            .set_chat_routing_suggestion(&chat.id, Some(orch_rs.clone()))
+            .unwrap()
+            .expect("different suggestion should surface");
+        assert_eq!(with_orch.routing_suggestion.as_ref(), Some(&orch_rs));
+
+        // Switching agent/model clears active routing_suggestion automatically
+        let switched = db
+            .update_chat(
+                &chat.id,
+                UpdateChatReq {
+                    agent_id: Some("orchestration".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert!(switched.routing_suggestion.is_none());
     }
 
     #[test]

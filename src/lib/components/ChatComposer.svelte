@@ -717,6 +717,36 @@
     });
   }
 
+  export function prefillSlashPrefix(prefix: string) {
+    const token = prefix.trim();
+    if (!token) return;
+    const normalized = `${token} `;
+    const trimmedDraft = draft.trimStart();
+    if (trimmedDraft.toLowerCase().startsWith(token.toLowerCase())) {
+      const pos = draft.length;
+      requestAnimationFrame(() => {
+        autoResize();
+        if (!textareaEl) return;
+        textareaEl.focus();
+        textareaEl.setSelectionRange(pos, pos);
+      });
+      return;
+    }
+    draft = trimmedDraft.length > 0 ? `${normalized}${trimmedDraft}` : normalized;
+    const pos = draft.length;
+    slashCursorPos = pos;
+    composerSelection = { start: pos, end: pos };
+    slashDismissedKey = null;
+    atDismissedKey = null;
+    saveDraftFor(draftKey, draft);
+    requestAnimationFrame(() => {
+      autoResize();
+      if (!textareaEl) return;
+      textareaEl.focus();
+      textareaEl.setSelectionRange(pos, pos);
+    });
+  }
+
   function handleInput() {
     slashDismissedKey = null;
     atDismissedKey = null;

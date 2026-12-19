@@ -74,6 +74,16 @@ export interface WorkOverlapSuggestion {
   detected_at: string;
 }
 
+export interface RoutingSuggestion {
+  kind: 'clank' | 'orchestration' | 'model' | string;
+  label: string;
+  target_agent_id?: string | null;
+  target_model?: string | null;
+  reason: string;
+  message_id: string;
+  detected_at: string;
+}
+
 export type WorkStatus = 'in_flight' | 'blocked' | 'review' | 'done';
 
 export interface WorkItem {
@@ -153,6 +163,7 @@ export interface Chat {
   title_locked?: boolean;
   topic_divergence?: TopicDivergenceSuggestion | null;
   work_overlap?: WorkOverlapSuggestion | null;
+  routing_suggestion?: RoutingSuggestion | null;
   model: string;
   agent_id: string;
   project_id: string | null;
@@ -208,6 +219,7 @@ export interface UpdateChatInput {
   title_locked?: boolean;
   dismiss_topic_divergence?: boolean;
   dismiss_work_overlap?: boolean;
+  dismiss_routing_suggestion?: boolean;
   model?: string;
   agent_id?: string;
   project_id?: string;

@@ -25,7 +25,7 @@ pub struct SkillsResponse {
 pub fn builtin_clank_skill() -> SkillInfo {
     SkillInfo {
         name: "clank".to_string(),
-        description: "Launch a multi-provider Clank (Claude subscription + Antigravity Gemini 4) with cross-family review.".to_string(),
+        description: "Explicitly launch a multi-provider Clank (Claude subscription + Antigravity Gemini 4) with cross-family review — only runs when invoked with /clank.".to_string(),
         argument_hint: Some("<goal, issue, or task>".to_string()),
         source: "builtin".to_string(),
         path: None,
@@ -43,25 +43,23 @@ pub fn merge_builtin_skills(mut skills: Vec<SkillInfo>) -> Vec<SkillInfo> {
     skills
 }
 
-/// Returns true if the user message invokes `/clank` as a slash command token
-/// (at start of text or after whitespace, not inside a file path like `foo/clank`).
+/// Returns true if the user message explicitly invokes `/clank` as a slash command
+/// at the start of the message or start of a line (ignoring leading whitespace).
+/// Mid-sentence mentions like `"the /clank skill"` or `"don't run /clank"` do NOT match.
 pub fn invokes_clank_skill(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    let needle = b"/clank";
-    let mut i = 0;
-    while i + needle.len() <= bytes.len() {
-        let slice = &bytes[i..i + needle.len()];
-        if slice.eq_ignore_ascii_case(needle) {
-            let before_ok = i == 0 || bytes[i - 1].is_ascii_whitespace();
-            let after_idx = i + needle.len();
+    const NEEDLE: &[u8] = b"/clank";
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        let bytes = trimmed.as_bytes();
+        if bytes.len() >= NEEDLE.len() && bytes[..NEEDLE.len()].eq_ignore_ascii_case(NEEDLE) {
+            let after_idx = NEEDLE.len();
             let after_ok = after_idx == bytes.len()
                 || bytes[after_idx].is_ascii_whitespace()
                 || matches!(bytes[after_idx], b':' | b',' | b'.' | b'!' | b'?' | b')');
-            if before_ok && after_ok {
+            if after_ok {
                 return true;
             }
         }
-        i += 1;
     }
     false
 }
@@ -199,8 +197,13 @@ mod tests {
     #[test]
     fn detects_clank_slash_invocation_accurately() {
         assert!(invokes_clank_skill("/clank build the swarm UI"));
-        assert!(invokes_clank_skill("please run /clank on CA-123"));
+        assert!(invokes_clank_skill("  /clank build the swarm UI"));
+        assert!(invokes_clank_skill("context line\n/clank on CA-123"));
         assert!(invokes_clank_skill("/CLANK"));
+        // Mid-sentence mentions (e.g. discussing `/clank` or quoted answers) must NOT auto-invoke
+        assert!(!invokes_clank_skill("please explain the /clank skill"));
+        assert!(!invokes_clank_skill("don't run /clank automatically"));
+        assert!(!invokes_clank_skill("1. Guard the /clank skill metadata"));
         assert!(!invokes_clank_skill("look at .agents/skills/clank/SKILL.md"));
         assert!(!invokes_clank_skill("/clankers status"));
         assert!(!invokes_clank_skill("normal message"));

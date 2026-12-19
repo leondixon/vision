@@ -1,5 +1,8 @@
 use crate::integrations;
-use crate::models::{AppSettings, Chat, ChatMessage, TopicDivergenceSuggestion, WorkOverlapSuggestion};
+use crate::models::{
+    AppSettings, Chat, ChatMessage, RoutingSuggestion, TopicDivergenceSuggestion,
+    WorkOverlapSuggestion,
+};
 use crate::routes::AppState;
 use crate::work::{
     self, extract_linear_keys, find_deterministic_overlaps, list_work_items,
@@ -124,6 +127,21 @@ pub struct ChatEvaluationResult {
     pub work_summary: Option<String>,
     pub overlap_work_id: Option<String>,
     pub overlap_reason: Option<String>,
+    pub routing_suggestion: Option<RoutingSuggestion>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawRoutingSuggestion {
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    target_agent_id: Option<String>,
+    #[serde(default)]
+    target_model: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -142,6 +160,8 @@ struct RawEvalPayload {
     overlap_work_id: Option<String>,
     #[serde(default)]
     overlap_reason: Option<String>,
+    #[serde(default)]
+    routing_suggestion: Option<RawRoutingSuggestion>,
 }
 
 /// Deterministically registers/updates the chat's Work Item and checks for exact
@@ -291,11 +311,14 @@ async fn evaluate_and_apply_chat(
         .take(12)
         .collect();
 
-    let (system_prompt, user_prompt) = build_evaluation_prompts_with_work(
+    let has_linked_swarm = !state.swarms.list_for_chat(Some(chat_id)).is_empty();
+
+    let (system_prompt, user_prompt) = build_evaluation_prompts_full(
         &chat,
         project_name.as_deref(),
         &messages,
         &other_active_work,
+        has_linked_swarm,
     );
 
     let Some(raw_output) =
@@ -375,6 +398,20 @@ async fn evaluate_and_apply_chat(
             }
         }
     }
+
+    // Apply execution/model routing suggestion if applicable and not redundant with current chat setup.
+    if let Some(routing) = filter_routing_suggestion_for_chat(
+        eval.routing_suggestion,
+        &chat,
+        &messages,
+        has_linked_swarm,
+    ) {
+        if let Ok(Some(updated_chat)) =
+            state.db.set_chat_routing_suggestion(chat_id, Some(routing))
+        {
+            state.events.publish(ServerEvent::ChatUpdated(updated_chat));
+        }
+    }
 }
 
 fn resolve_eval_workspace(state: &AppState, chat: &Chat, settings: &AppSettings) -> std::path::PathBuf {
@@ -418,8 +455,18 @@ pub fn build_evaluation_prompts_with_work(
     messages: &[ChatMessage],
     other_active_work: &[WorkItem],
 ) -> (String, String) {
-    let system_prompt = r#"You are a fast background summarizer for an AI coding workspace sidebar.
-Given a chat's current title, recent conversation messages (plus any attached context items or files), and optionally a list of OTHER work items currently in flight, reply ONLY with a single valid JSON object (no markdown fences, no commentary):
+    build_evaluation_prompts_full(chat, project_name, messages, other_active_work, false)
+}
+
+pub fn build_evaluation_prompts_full(
+    chat: &Chat,
+    project_name: Option<&str>,
+    messages: &[ChatMessage],
+    other_active_work: &[WorkItem],
+    has_linked_swarm: bool,
+) -> (String, String) {
+    let system_prompt = r#"You are a fast background summarizer and execution-fit classifier for an AI coding workspace.
+Given a chat's current title, current mode/model, recent conversation messages (plus any attached context items or files), and optionally a list of OTHER work items currently in flight, reply ONLY with a single valid JSON object (no markdown fences, no commentary):
 {
   "title": "Short 3-6 word action phrase",
   "diverged": false,
@@ -427,7 +474,8 @@ Given a chat's current title, recent conversation messages (plus any attached co
   "reason": null,
   "work_summary": "One concise sentence (max 140 chars) describing what is being built or fixed",
   "overlap_work_id": null,
-  "overlap_reason": null
+  "overlap_reason": null,
+  "routing_suggestion": null
 }
 
 Rules for "title":
@@ -449,11 +497,36 @@ Rules for "overlap_work_id" (duplicate/overlapping work detection):
 - Only compare against items listed under "Other work currently in flight".
 - Set "overlap_work_id" to the exact ID (e.g. "wrk_...") ONLY if this chat is clearly duplicating or substantially overlapping an existing in-flight item (same Linear ticket, same bug/feature, or same subsystem refactor).
 - Otherwise set "overlap_work_id": null and "overlap_reason": null.
-- When set, provide a crisp 1-sentence "overlap_reason" (max 100 chars)."#
+- When set, provide a crisp 1-sentence "overlap_reason" (max 100 chars).
+
+Rules for "routing_suggestion" (opt-in mode/model recommendation — NEVER auto-runs):
+- Default to null. Emit an object ONLY once the chat's goal and desired outcome are clearly defined AND the current chat mode/model is genuinely a poor or suboptimal fit for the task.
+- Do NOT emit for quick Q&A, early open-ended brainstorming, tiny 1-file tweaks, or when the current mode/model already fits well.
+- Shape when set:
+  {
+    "kind": "clank" | "orchestration" | "model",
+    "label": "Short button/display name (e.g. Clank it, Orchestration, Claude Opus, Gemini 4 Helium)",
+    "target_agent_id": "orchestration" | "claude" | "agy" | null,
+    "target_model": "claude-opus-5-5-high" | "gemini-4-neon-high" | "gemini-4-helium-xhigh" | null,
+    "reason": "One crisp sentence (max 100 chars) explaining why this fits better"
+  }
+- "clank": ONLY when the defined work spans multiple independent layers/tracks (e.g. UI + backend, multi-subsystem refactor, or large feature benefiting from parallel multi-provider lanes + cross-family review) AND "Linked Clank active" is false. Use label "Clank it", target_agent_id null, target_model null.
+- "orchestration": When the defined work is multi-file implementation/scouting that benefits from a lead orchestrator delegating to sub-agents (without needing a full multi-provider Clank), AND current mode is NOT already "orchestration". Use label "Orchestration", target_agent_id "orchestration", target_model null.
+- "model": When a specific single model is clearly a better fit than the current one:
+  - Visual UI, design, layout, CSS, or styling currently on Gemini (agy) -> target_agent_id "claude", target_model "claude-opus-5-5-high", label "Claude Opus".
+  - Deep architecture or hard multi-file debugging currently on a lightweight model (helium/haiku) -> target_agent_id "claude", target_model "claude-opus-5-5-high", label "Claude Opus" (or agy / gemini-4-neon-high / "Gemini 4 Neon").
+  - Mechanical edits, tests, scripts, or repo scouting currently on a heavy model -> target_agent_id "agy", target_model "gemini-4-helium-xhigh", label "Gemini 4 Helium".
+- NEVER suggest a mode or model family the chat is already using."#
         .to_string();
 
     let mut lines: Vec<String> = Vec::new();
     lines.push(format!("Current sidebar title: {}", chat.title.trim()));
+    lines.push(format!(
+        "Current chat mode/model: {} / {}",
+        chat.agent_id.trim(),
+        chat.model.trim()
+    ));
+    lines.push(format!("Linked Clank active: {has_linked_swarm}"));
     if chat.title_locked {
         lines.push("Note: title was manually renamed by the user (keep evaluating divergence).".to_string());
     }
@@ -597,10 +670,19 @@ pub fn parse_evaluation_output(
         .as_deref()
         .and_then(sanitize_reason);
 
+    let latest_user_id = user_messages
+        .last()
+        .map(|m| m.id.clone())
+        .unwrap_or_default();
+    let routing_suggestion = parsed
+        .routing_suggestion
+        .and_then(|raw_rs| parse_routing_suggestion(raw_rs, &latest_user_id));
+
     if title.is_none()
         && divergence.is_none()
         && work_summary.is_none()
         && overlap_work_id.is_none()
+        && routing_suggestion.is_none()
     {
         return None;
     }
@@ -611,7 +693,150 @@ pub fn parse_evaluation_output(
         work_summary,
         overlap_work_id,
         overlap_reason,
+        routing_suggestion,
     })
+}
+
+fn parse_routing_suggestion(
+    raw: RawRoutingSuggestion,
+    latest_user_id: &str,
+) -> Option<RoutingSuggestion> {
+    if latest_user_id.is_empty() {
+        return None;
+    }
+    let kind = raw.kind.as_deref()?.trim().to_ascii_lowercase();
+    if !matches!(kind.as_str(), "clank" | "orchestration" | "model") {
+        return None;
+    }
+
+    let reason = raw.reason.as_deref().and_then(sanitize_reason)?;
+
+    let (target_agent_id, target_model, default_label) = match kind.as_str() {
+        "clank" => (None, None, "Clank it".to_string()),
+        "orchestration" => (
+            Some("orchestration".to_string()),
+            None,
+            "Orchestration".to_string(),
+        ),
+        "model" => {
+            let agent = raw
+                .target_agent_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| matches!(s.to_ascii_lowercase().as_str(), "agy" | "claude" | "cursor"))
+                .map(|s| s.to_ascii_lowercase());
+            let model = raw
+                .target_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("null"))
+                .map(str::to_string)?;
+            let inferred_agent = agent.unwrap_or_else(|| {
+                let lower = model.to_ascii_lowercase();
+                if lower.contains("claude")
+                    || lower.contains("opus")
+                    || lower.contains("sonnet")
+                    || lower.contains("haiku")
+                    || lower.contains("fable")
+                {
+                    "claude".to_string()
+                } else {
+                    "agy".to_string()
+                }
+            });
+            let fallback_label = model.clone();
+            (Some(inferred_agent), Some(model), fallback_label)
+        }
+        _ => return None,
+    };
+
+    let label = raw
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("null"))
+        .map(|s| truncate_chars(s, 36))
+        .unwrap_or(default_label);
+
+    Some(RoutingSuggestion {
+        kind,
+        label,
+        target_agent_id,
+        target_model,
+        reason,
+        message_id: latest_user_id.to_string(),
+        detected_at: Utc::now().to_rfc3339(),
+    })
+}
+
+fn model_family_key(model: &str) -> Option<&'static str> {
+    let lower = model.trim().to_ascii_lowercase();
+    if lower.contains("opus") {
+        Some("opus")
+    } else if lower.contains("sonnet") {
+        Some("sonnet")
+    } else if lower.contains("haiku") {
+        Some("haiku")
+    } else if lower.contains("fable") {
+        Some("fable")
+    } else if lower.contains("neon") {
+        Some("neon")
+    } else if lower.contains("carbon") {
+        Some("carbon")
+    } else if lower.contains("helium") {
+        Some("helium")
+    } else if lower.contains("hydrogen") {
+        Some("hydrogen")
+    } else {
+        None
+    }
+}
+
+pub(crate) fn filter_routing_suggestion_for_chat(
+    suggestion: Option<RoutingSuggestion>,
+    chat: &Chat,
+    messages: &[ChatMessage],
+    has_linked_swarm: bool,
+) -> Option<RoutingSuggestion> {
+    let rs = suggestion?;
+    match rs.kind.as_str() {
+        "clank" => {
+            if has_linked_swarm {
+                return None;
+            }
+            let already_clanked = messages
+                .iter()
+                .any(|m| m.role == "user" && crate::skills::invokes_clank_skill(&m.content));
+            if already_clanked {
+                return None;
+            }
+            Some(rs)
+        }
+        "orchestration" => {
+            if chat.agent_id.eq_ignore_ascii_case("orchestration") {
+                return None;
+            }
+            Some(rs)
+        }
+        "model" => {
+            let target_agent = rs.target_agent_id.as_deref().unwrap_or("");
+            let target_model = rs.target_model.as_deref().unwrap_or("");
+            if chat.agent_id.eq_ignore_ascii_case(target_agent) {
+                if chat.model.eq_ignore_ascii_case(target_model) {
+                    return None;
+                }
+                if let (Some(cur_fam), Some(tgt_fam)) =
+                    (model_family_key(&chat.model), model_family_key(target_model))
+                {
+                    if cur_fam == tgt_fam {
+                        return None;
+                    }
+                }
+            }
+            Some(rs)
+        }
+        _ => None,
+    }
 }
 
 fn extract_json_object(raw: &str) -> Option<&str> {
@@ -1064,6 +1289,7 @@ mod tests {
             title_locked: false,
             topic_divergence: None,
             work_overlap: None,
+            routing_suggestion: None,
             model: "neon".into(),
             agent_id: "agy".into(),
             project_id: None,
@@ -1112,5 +1338,76 @@ mod tests {
         assert!(user.contains("Repository: clankers"));
         assert!(user.contains("ENG-42 Add cancellation to dashboard"));
         assert!(user.contains("dashboard-cancel.png"));
+        assert!(user.contains("Current chat mode/model: agy / neon"));
+    }
+
+    #[test]
+    fn parse_and_filter_routing_suggestions() {
+        let msgs = vec![
+            make_msg("m1", "user", "Let's redesign the settings modal and add a new backend API + DB schema"),
+            make_msg("m2", "assistant", "Sounds good, here is the plan across UI and Rust backend."),
+        ];
+        let raw_clank = r#"{"title":"Redesigning settings modal","routing_suggestion":{"kind":"clank","label":"Clank it","reason":"Spans visual UI and Rust backend layers."}}"#;
+        let parsed = parse_evaluation_output(raw_clank, &msgs).expect("should parse");
+        let rs = parsed.routing_suggestion.expect("should have routing suggestion");
+        assert_eq!(rs.kind, "clank");
+        assert_eq!(rs.label, "Clank it");
+        assert_eq!(rs.message_id, "m1");
+
+        let mut chat = Chat {
+            id: "c1".into(),
+            title: "Redesigning settings modal".into(),
+            title_locked: false,
+            topic_divergence: None,
+            work_overlap: None,
+            routing_suggestion: None,
+            model: "gemini-4-neon-high".into(),
+            agent_id: "agy".into(),
+            project_id: None,
+            branch: None,
+            worktree_path: None,
+            handoff_from_chat_id: None,
+            parent_chat_id: None,
+            quoted_text: None,
+            pinned: false,
+            archived: false,
+            context_usage: None,
+            created_by: None,
+            inbox_state: None,
+            inbox_badge: None,
+            inbox_summary: None,
+            inbox_draft_prompt: None,
+            inbox_context_items: Vec::new(),
+            last_message_preview: String::new(),
+            last_message_at: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+
+        // Clank suggestion passes when no swarm linked, suppressed when swarm linked
+        assert!(filter_routing_suggestion_for_chat(Some(rs.clone()), &chat, &msgs, false).is_some());
+        assert!(filter_routing_suggestion_for_chat(Some(rs), &chat, &msgs, true).is_none());
+
+        // Orchestration suggestion suppressed if already in orchestration mode
+        let raw_orch = r#"{"routing_suggestion":{"kind":"orchestration","label":"Orchestration","target_agent_id":"orchestration","reason":"Multi-file work suits orchestrator + sub-agents."}}"#;
+        let orch = parse_evaluation_output(raw_orch, &msgs)
+            .expect("should parse")
+            .routing_suggestion
+            .expect("orch suggestion");
+        assert!(filter_routing_suggestion_for_chat(Some(orch.clone()), &chat, &msgs, false).is_some());
+        chat.agent_id = "orchestration".into();
+        assert!(filter_routing_suggestion_for_chat(Some(orch), &chat, &msgs, false).is_none());
+
+        // Model suggestion suppressed if already on same model family
+        let raw_model = r#"{"routing_suggestion":{"kind":"model","label":"Claude Opus","target_agent_id":"claude","target_model":"claude-opus-5-5-high","reason":"Visual UI work fits Claude Opus best."}}"#;
+        let model_rs = parse_evaluation_output(raw_model, &msgs)
+            .expect("should parse")
+            .routing_suggestion
+            .expect("model suggestion");
+        chat.agent_id = "agy".into();
+        assert!(filter_routing_suggestion_for_chat(Some(model_rs.clone()), &chat, &msgs, false).is_some());
+        chat.agent_id = "claude".into();
+        chat.model = "claude-opus-5-5-medium".into();
+        assert!(filter_routing_suggestion_for_chat(Some(model_rs), &chat, &msgs, false).is_none());
     }
 }

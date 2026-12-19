@@ -246,6 +246,42 @@ pub struct WorkOverlapSuggestion {
     pub detected_at: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RoutingSuggestion {
+    /// `"clank"`, `"orchestration"`, or `"model"`
+    pub kind: String,
+    /// Short user-facing label, e.g. `"Clank it"`, `"Orchestration"`, `"Claude Opus"`
+    pub label: String,
+    #[serde(default)]
+    pub target_agent_id: Option<String>,
+    #[serde(default)]
+    pub target_model: Option<String>,
+    pub reason: String,
+    pub message_id: String,
+    pub detected_at: String,
+}
+
+impl RoutingSuggestion {
+    /// Stable dedupe/dismissal key so dismissing a suggestion suppresses re-raising the
+    /// same recommendation on the same chat.
+    pub fn dedupe_key(&self) -> String {
+        format!(
+            "{}:{}:{}",
+            self.kind.trim().to_ascii_lowercase(),
+            self.target_agent_id
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase(),
+            self.target_model
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase()
+        )
+    }
+}
+
 pub const MAX_INBOX_BADGE_CHARS: usize = 40;
 pub const MAX_INBOX_SUMMARY_CHARS: usize = 500;
 pub const MAX_INBOX_DRAFT_PROMPT_CHARS: usize = 8000;
@@ -307,6 +343,8 @@ pub struct Chat {
     pub topic_divergence: Option<TopicDivergenceSuggestion>,
     #[serde(default)]
     pub work_overlap: Option<WorkOverlapSuggestion>,
+    #[serde(default)]
+    pub routing_suggestion: Option<RoutingSuggestion>,
     pub model: String,
     #[serde(default = "default_agent_id")]
     pub agent_id: String,
@@ -381,6 +419,8 @@ pub struct UpdateChatReq {
     pub dismiss_topic_divergence: bool,
     #[serde(default)]
     pub dismiss_work_overlap: bool,
+    #[serde(default)]
+    pub dismiss_routing_suggestion: bool,
     pub model: Option<String>,
     pub agent_id: Option<String>,
     /// Pass `Some("")` to clear `project_id` to `None`.

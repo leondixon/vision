@@ -1,14 +1,19 @@
 ---
 name: clank
+disable-model-invocation: true
 description: >-
-  Launch a multi-provider Clank (`clankers clank`): split work into
-  parallel lanes across Claude (your Claude subscription — Claude Opus for all
-  UI, design, and Claude Design) and Antigravity Gemini 4 (`agy`), review every
-  lane across model families, integrate, and verify.
+  ONLY invoke when the user explicitly types `/clank` or explicitly asks to
+  launch a Clank. NEVER self-invoke, proactively suggest running, or load this
+  skill on your own. Launch a multi-provider Clank (`clankers clank`): split
+  work into parallel lanes across Claude (your Claude subscription — Claude
+  Opus for all UI, design, and Claude Design) and Antigravity Gemini 4 (`agy`),
+  review every lane across model families, integrate, and verify.
 argument-hint: "<goal, issue, or task>"
 ---
 
 # Clank — Multi-Provider Coordinator (`clankers clank`)
+
+> **Explicit invocation only:** NEVER run `clankers clank` or start a Clank on your own. Only use this skill when the user explicitly invoked `/clank` or explicitly asked to launch a Clank.
 
 Orchestrate this task as a multi-provider clank hosted directly in Clankers using the `clankers clank` CLI (already on `PATH`, authenticated automatically via `CLANKERS_API_URL` and `CLANKERS_SESSION_TOKEN`). You are the **coordinator**: plan the lanes, brief the clankers, judge what comes back, and integrate — delegate technical edits, research, tests, and reviews to clankers.
 

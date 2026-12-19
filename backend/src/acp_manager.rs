@@ -2216,22 +2216,55 @@ impl AcpSessionManager {
     }
 }
 
-fn format_clank_sub_agent_flags(sub_agent: &str, sub_model: &str) -> String {
-    let backend = match sub_agent.trim().to_ascii_lowercase().as_str() {
+fn normalize_provider_key(agent: &str) -> &'static str {
+    match agent.trim().to_ascii_lowercase().as_str() {
         "claude" | "claude-cli" => "claude",
         "cursor" => "cursor",
         _ => "agy",
-    };
-    let model = sub_model.trim();
-    if backend == "claude" {
-        for suffix in ["-xhigh", "-high", "-medium", "-low", "-max", "-minimal"] {
-            if let Some(base) = model.strip_suffix(suffix) {
-                let effort = suffix.trim_start_matches('-');
-                return format!("--backend claude --model {base} --effort {effort}");
-            }
-        }
     }
-    format!("--backend {backend} --model {model}")
+}
+
+fn format_agy_subagent_model_name(sub_model: &str) -> String {
+    let lower = sub_model.trim().to_ascii_lowercase();
+    let family = if lower.contains("helium") {
+        Some("Gemini Helium")
+    } else if lower.contains("neon") {
+        Some("Gemini Neon")
+    } else if lower.contains("carbon") {
+        Some("Gemini Carbon")
+    } else if lower.contains("hydrogen") {
+        Some("Gemini Hydrogen")
+    } else {
+        None
+    };
+    let effort = if lower.ends_with("-xhigh") {
+        Some("XHigh")
+    } else if lower.ends_with("-high") {
+        Some("High")
+    } else if lower.ends_with("-medium") {
+        Some("Medium")
+    } else if lower.ends_with("-low") {
+        Some("Low")
+    } else {
+        None
+    };
+    match (family, effort) {
+        (Some(f), Some(e)) => format!("{f} ({e})"),
+        _ => sub_model.trim().to_string(),
+    }
+}
+
+fn format_claude_subagent_model_alias(sub_model: &str) -> String {
+    let lower = sub_model.trim().to_ascii_lowercase();
+    if lower.contains("haiku") {
+        "haiku".to_string()
+    } else if lower.contains("sonnet") {
+        "sonnet".to_string()
+    } else if lower.contains("opus") || lower.contains("fable") {
+        "opus".to_string()
+    } else {
+        sub_model.trim().to_string()
+    }
 }
 
 pub(crate) fn build_orchestration_note(
@@ -2247,11 +2280,33 @@ pub(crate) fn build_orchestration_note(
     } else {
         sub_model
     };
-    let sub_flags = format_clank_sub_agent_flags(sub_agent, sub_model);
+    let main_provider = normalize_provider_key(main_agent);
+    let sub_provider = normalize_provider_key(sub_agent);
+
+    let delegation_guidance = match (main_provider, sub_provider) {
+        ("agy", "agy") => {
+            let model_name = format_agy_subagent_model_name(sub_model);
+            format!(
+                "delegate execution using your native `invoke_subagent` tool with `Model: \"{model_name}\"`"
+            )
+        }
+        ("claude", "claude") => {
+            let alias = format_claude_subagent_model_alias(sub_model);
+            format!(
+                "delegate execution using your native sub-agent tool (`Agent`/`Task`) with model `{alias}`"
+            )
+        }
+        _ => {
+            "delegate execution using your own native sub-agent tool when appropriate (or handle it directly)"
+                .to_string()
+        }
+    };
+
     format!(
-        "Orchestration mode (Clankers): You are acting as the main Orchestrator ({main_agent} / {main_model}). \
-         When a task involves implementation, multi-file changes, scouting, or parallelizable work, plan the lanes and delegate execution to your configured sub-agent ({sub_agent} / {sub_model}) via `clankers clank` using `{sub_flags}` (pass `--chat $CLANKERS_CHAT_ID` on `clankers clank init` so the UI links the Clank). \
-         Review what comes back, integrate, and verify. For trivial single-turn questions, answer directly without spawning workers."
+        "Orchestration mode (Clankers): You are acting as the main Orchestrator ({main_agent} / {main_model}) with preferred sub-agent {sub_agent} / {sub_model}. \
+         When a task involves implementation, multi-file changes, scouting, or parallelizable work, plan the approach and {delegation_guidance}. \
+         Do NOT invoke `clankers clank` or launch a Clank swarm — Orchestration mode is separate from Clank, and Clank may only be invoked when the user explicitly asks for `/clank`. \
+         Review what comes back, integrate, and verify. For trivial single-turn questions, answer directly without spawning sub-agents."
     )
 }
 
@@ -3132,11 +3187,14 @@ mod tests {
         assert!(back_prompt.contains("Assistant: Claude answer"));
         assert!(back_prompt.contains("User: Back to Gemini"));
 
-        // Orchestration note is injected on fresh session turns
+        // Orchestration note is injected on fresh session turns and never instructs running `clankers clank`
         let settings = AppSettings::default();
         let note = build_orchestration_note("agy", "gemini-4-neon-high", &settings);
         assert!(note.contains("gemini-4-neon-high"));
-        assert!(note.contains("--backend agy --model gemini-4-helium-xhigh"));
+        assert!(note.contains("invoke_subagent"));
+        assert!(note.contains("Gemini Helium (XHigh)"));
+        assert!(note.contains("Do NOT invoke `clankers clank`"));
+        assert!(!note.contains("clankers clank init"));
         let orch_prompt = build_acp_prompt(
             &history[..1],
             &fresh_sent,

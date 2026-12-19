@@ -111,7 +111,7 @@ pub fn build_chat_history_turns(
         .collect()
 }
 
-pub const HARNESS_CAPABILITIES_NOTE: &str = "Harness capabilities (Roger/Clankers): Claude's `Artifact` tool (Claude Design canvas) does NOT exist in this harness. If a task requires accessing or editing Claude artifacts (typically UI prototyping), stop immediately and inform the user in chat that this chat needs to be done in Claude Desktop or Claude Code — never attempt to call `Artifact` or scrape `claude.ai/artifact`. Local browser testing works normally.";
+pub const HARNESS_CAPABILITIES_NOTE: &str = "Harness capabilities (Roger/Clankers): Claude's `Artifact` tool (Claude Design canvas) does NOT exist in this harness. If a task requires accessing or editing Claude artifacts (typically UI prototyping), stop immediately and inform the user in chat that this chat needs to be done in Claude Desktop or Claude Code — never attempt to call `Artifact` or scrape `claude.ai/artifact`. Local browser testing works normally. Never invoke `clankers clank` or launch a Clank swarm on your own — Clank is strictly opt-in and may ONLY be used when the user explicitly invokes `/clank` or explicitly asks you to launch a Clank.";
 
 pub fn build_system_prompt_with_workspace(
     project: Option<&Project>,
@@ -121,7 +121,7 @@ pub fn build_system_prompt_with_workspace(
     let mut parts = vec![
         "You are a helpful, concise AI assistant in Clankers.".to_string(),
         "Respond clearly using markdown when helpful.".to_string(),
-        "Built-in skill `/clank` is available in every chat to orchestrate multi-provider swarms via the `clankers clank` CLI.".to_string(),
+        "Built-in skill `/clank` is strictly opt-in — ONLY invoke `clankers clank` when the user explicitly invokes `/clank` or asks to launch a Clank; never self-invoke it.".to_string(),
         HARNESS_CAPABILITIES_NOTE.to_string(),
     ];
     if let Some(proj) = project {
