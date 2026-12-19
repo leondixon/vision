@@ -42,7 +42,7 @@
 
   let open = $state(false);
   let search = $state('');
-  let highlightedIndex = $state(0);
+  let highlightedIndex = $state(-1);
   let triggerEl = $state<HTMLButtonElement | null>(null);
   let searchInputEl = $state<HTMLInputElement | null>(null);
   let listboxEl = $state<HTMLDivElement | null>(null);
@@ -51,6 +51,8 @@
   let permissionsExpanded = $state(false);
   let orchestrationExpanded = $state(false);
   let effortStopEls = $state<HTMLButtonElement[]>([]);
+  let orchMainEffortStopEls = $state<HTMLButtonElement[]>([]);
+  let orchSubEffortStopEls = $state<HTMLButtonElement[]>([]);
 
   // Claude-style: short lists stay clean; search only earns its space once the list is long.
   const SEARCH_THRESHOLD = 8;
@@ -159,14 +161,37 @@
     return idx >= 0 ? idx : 0;
   });
 
-  const sliderFillWidth = $derived.by(() => {
-    const n = supportedEfforts.length;
-    if (n < 2) return '0px';
-    if (activeEffortIndex <= 0) return '26px';
-    if (activeEffortIndex >= n - 1) return 'calc(100% - 4px)';
-    const ratio = activeEffortIndex / (n - 1);
+  function computeSliderFillWidth(count: number, activeIdx: number): string {
+    if (count < 2) return '0px';
+    if (activeIdx <= 0) return '26px';
+    if (activeIdx >= count - 1) return 'calc(100% - 4px)';
+    const ratio = activeIdx / (count - 1);
     return `calc(14px + (100% - 32px) * ${ratio} + 12px)`;
+  }
+
+  const sliderFillWidth = $derived(
+    computeSliderFillWidth(supportedEfforts.length, activeEffortIndex)
+  );
+
+  const orchMainEfforts = $derived<EffortVariant[]>(orchMainFamily?.supportedEfforts ?? []);
+  const orchMainEffortIndex = $derived.by(() => {
+    if (!orchMainEffort || orchMainEfforts.length === 0) return 0;
+    const idx = orchMainEfforts.findIndex((v) => v.id === orchMainEffort.id);
+    return idx >= 0 ? idx : 0;
   });
+  const orchMainSliderFillWidth = $derived(
+    computeSliderFillWidth(orchMainEfforts.length, orchMainEffortIndex)
+  );
+
+  const orchSubEfforts = $derived<EffortVariant[]>(orchSubFamily?.supportedEfforts ?? []);
+  const orchSubEffortIndex = $derived.by(() => {
+    if (!orchSubEffort || orchSubEfforts.length === 0) return 0;
+    const idx = orchSubEfforts.findIndex((v) => v.id === orchSubEffort.id);
+    return idx >= 0 ? idx : 0;
+  });
+  const orchSubSliderFillWidth = $derived(
+    computeSliderFillWidth(orchSubEfforts.length, orchSubEffortIndex)
+  );
 
   const famKey = (fam: ModelFamily) => `${fam.agentId ?? 'default'}:${fam.key}`;
 
@@ -188,12 +213,16 @@
   const showGroupHeaders = $derived(new Set(families.map((f) => f.agentId)).size > 1);
 
   $effect(() => {
-    if (highlightedIndex >= filteredFamilies.length) {
-      highlightedIndex = Math.max(0, filteredFamilies.length - 1);
+    if (filteredFamilies.length === 0) {
+      highlightedIndex = -1;
+    } else if (highlightedIndex >= filteredFamilies.length) {
+      highlightedIndex = filteredFamilies.length - 1;
     }
   });
 
-  const highlightedFamily = $derived(filteredFamilies[highlightedIndex] ?? null);
+  const highlightedFamily = $derived(
+    highlightedIndex >= 0 ? (filteredFamilies[highlightedIndex] ?? null) : null
+  );
   const activeDescendantId = $derived(
     highlightedFamily ? optionId(`${highlightedFamily.agentId ?? 'default'}-${highlightedFamily.key}`) : undefined
   );
@@ -230,6 +259,7 @@
 
   function selectOrchestrationMode() {
     if (streamLocked) return;
+    highlightedIndex = -1;
     if (!isOrchestrationActive) {
       selectModelId(orchMainModel, 'orchestration');
       orchestrationExpanded = true;
@@ -289,19 +319,26 @@
   }
 
   // Roving radiogroup: arrows/Home/End select and move DOM focus to the newly checked radio.
-  function handleEffortKeydown(e: KeyboardEvent) {
-    const n = supportedEfforts.length;
-    if (streamLocked || n < 2) return;
+  function handleSliderKeydown(
+    e: KeyboardEvent,
+    variants: EffortVariant[],
+    activeIdx: number,
+    onPick: (variant: EffortVariant) => void,
+    stopEls: HTMLButtonElement[],
+    disabled = false
+  ) {
+    const n = variants.length;
+    if (disabled || n < 2) return;
     let nextIdx: number;
-    if (e.key === 'ArrowRight' || e.key === 'ArrowUp') nextIdx = Math.min(n - 1, activeEffortIndex + 1);
-    else if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') nextIdx = Math.max(0, activeEffortIndex - 1);
+    if (e.key === 'ArrowRight' || e.key === 'ArrowUp') nextIdx = Math.min(n - 1, activeIdx + 1);
+    else if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') nextIdx = Math.max(0, activeIdx - 1);
     else if (e.key === 'Home') nextIdx = 0;
     else if (e.key === 'End') nextIdx = n - 1;
     else return;
     e.preventDefault();
     e.stopPropagation();
-    pickEffortVariant(supportedEfforts[nextIdx]);
-    effortStopEls[nextIdx]?.focus();
+    onPick(variants[nextIdx]);
+    stopEls[nextIdx]?.focus();
   }
 
   function pickPermissionMode(modeId: string) {
@@ -366,19 +403,24 @@
 
   function closeMenu(restoreFocus = false) {
     open = false;
+    highlightedIndex = -1;
     if (restoreFocus) requestAnimationFrame(() => triggerEl?.focus());
   }
 
-  function toggleMenu() {
+  function toggleMenu(e: MouseEvent) {
     open = !open;
     if (open) {
       search = '';
       permissionsExpanded = false;
       orchestrationExpanded = isOrchestrationActive;
-      const activeIdx = families.findIndex(
-        (f) => f.key === activeFamily?.key && f.agentId === activeFamily?.agentId
-      );
-      highlightedIndex = activeIdx >= 0 ? activeIdx : 0;
+      if (e.detail === 0 && !isOrchestrationActive) {
+        const activeIdx = families.findIndex(
+          (f) => f.key === activeFamily?.key && f.agentId === activeFamily?.agentId
+        );
+        highlightedIndex = activeIdx >= 0 ? activeIdx : -1;
+      } else {
+        highlightedIndex = -1;
+      }
       requestAnimationFrame(() => (searchInputEl ?? listboxEl)?.focus());
     }
   }
@@ -409,13 +451,16 @@
     if (e.key === 'ArrowDown') {
       e.preventDefault();
       if (filteredFamilies.length > 0) {
-        highlightedIndex = (highlightedIndex + 1) % filteredFamilies.length;
+        highlightedIndex =
+          highlightedIndex < 0 ? 0 : (highlightedIndex + 1) % filteredFamilies.length;
       }
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
       if (filteredFamilies.length > 0) {
         highlightedIndex =
-          (highlightedIndex - 1 + filteredFamilies.length) % filteredFamilies.length;
+          highlightedIndex < 0
+            ? filteredFamilies.length - 1
+            : (highlightedIndex - 1 + filteredFamilies.length) % filteredFamilies.length;
       }
     } else if (
       (e.key === 'Home' || e.key === 'End') &&
@@ -427,7 +472,7 @@
       }
     } else if (e.key === 'Enter' || (e.key === ' ' && focused === listboxEl)) {
       e.preventDefault();
-      const fam = filteredFamilies[highlightedIndex];
+      const fam = highlightedIndex >= 0 ? filteredFamilies[highlightedIndex] : undefined;
       if (fam) pickFamily(fam);
     }
   }
@@ -528,6 +573,8 @@
         aria-disabled={streamLocked || undefined}
         aria-activedescendant={showSearch ? undefined : activeDescendantId}
         tabindex={showSearch ? undefined : 0}
+        onmouseleave={() => (highlightedIndex = -1)}
+        onblur={() => (highlightedIndex = -1)}
       >
         {#if filteredFamilies.length === 0}
           <div class="mpm-empty" role="presentation">No matching models</div>
@@ -569,6 +616,9 @@
                   tabindex="-1"
                   title={streamLocked ? STREAMING_NOTICE : undefined}
                   onmouseenter={() => (highlightedIndex = idx)}
+                  onmouseleave={() => {
+                    if (highlightedIndex === idx) highlightedIndex = -1;
+                  }}
                   onmousedown={(e) => e.preventDefault()}
                   onclick={() => pickFamily(fam)}
                 >
@@ -636,7 +686,15 @@
             aria-label={`Reasoning effort for ${activeFamilyLabel}`}
             aria-disabled={streamLocked || undefined}
             tabindex="-1"
-            onkeydown={handleEffortKeydown}
+            onkeydown={(e) =>
+              handleSliderKeydown(
+                e,
+                supportedEfforts,
+                activeEffortIndex,
+                pickEffortVariant,
+                effortStopEls,
+                streamLocked
+              )}
           >
             <div class="mpm-slider-fill" style:width={sliderFillWidth}></div>
             <div class="mpm-slider-stops">
@@ -734,7 +792,7 @@
         <div class="mpm-orch-section">
           <div class="mpm-orch-hdr">
             <span class="mpm-orch-title">Orchestrator</span>
-            {#if orchMainEffort}
+            {#if orchMainEffort && orchMainEfforts.length < 2}
               <span class="mpm-orch-badge">{orchMainEffort.label}</span>
             {/if}
           </div>
@@ -757,21 +815,47 @@
               </button>
             {/each}
           </div>
-          {#if orchMainFamily && orchMainFamily.supportedEfforts.length >= 2}
-            <div class="mpm-orch-efforts" role="radiogroup" aria-label="Orchestrator effort">
-              {#each orchMainFamily.supportedEfforts as v (v.id)}
-                {@const checked = orchMainEffort?.id === v.id}
-                <button
-                  type="button"
-                  class="mpm-effort-pill"
-                  class:active={checked}
-                  role="radio"
-                  aria-checked={checked}
-                  onclick={() => setOrchMainEffort(v)}
-                >
-                  {v.label}
-                </button>
-              {/each}
+          {#if orchMainEfforts.length >= 2 && orchMainEffort}
+            <div class="mpm-orch-effort">
+              <div class="mpm-orch-effort-hdr">
+                <span class="mpm-orch-effort-label">Effort</span>
+                <span class="mpm-effort-val">{orchMainEffort.label}</span>
+              </div>
+              <div
+                class="mpm-slider-track"
+                role="radiogroup"
+                aria-label="Orchestrator effort"
+                tabindex="-1"
+                onkeydown={(e) =>
+                  handleSliderKeydown(
+                    e,
+                    orchMainEfforts,
+                    orchMainEffortIndex,
+                    setOrchMainEffort,
+                    orchMainEffortStopEls
+                  )}
+              >
+                <div class="mpm-slider-fill" style:width={orchMainSliderFillWidth}></div>
+                <div class="mpm-slider-stops">
+                  {#each orchMainEfforts as opt, idx (opt.id)}
+                    {@const checked = opt.id === orchMainEffort.id}
+                    <button
+                      type="button"
+                      class="mpm-stop"
+                      class:active={checked}
+                      role="radio"
+                      aria-checked={checked}
+                      aria-label={`Orchestrator ${opt.label} effort`}
+                      tabindex={idx === orchMainEffortIndex ? 0 : -1}
+                      title={opt.label}
+                      bind:this={orchMainEffortStopEls[idx]}
+                      onclick={() => setOrchMainEffort(opt)}
+                    >
+                      <span class="mpm-dot" class:active={checked}></span>
+                    </button>
+                  {/each}
+                </div>
+              </div>
             </div>
           {/if}
         </div>
@@ -781,7 +865,7 @@
         <div class="mpm-orch-section">
           <div class="mpm-orch-hdr">
             <span class="mpm-orch-title">Sub-agent</span>
-            {#if orchSubEffort}
+            {#if orchSubEffort && orchSubEfforts.length < 2}
               <span class="mpm-orch-badge">{orchSubEffort.label}</span>
             {/if}
           </div>
@@ -804,21 +888,47 @@
               </button>
             {/each}
           </div>
-          {#if orchSubFamily && orchSubFamily.supportedEfforts.length >= 2}
-            <div class="mpm-orch-efforts" role="radiogroup" aria-label="Sub-agent effort">
-              {#each orchSubFamily.supportedEfforts as v (v.id)}
-                {@const checked = orchSubEffort?.id === v.id}
-                <button
-                  type="button"
-                  class="mpm-effort-pill"
-                  class:active={checked}
-                  role="radio"
-                  aria-checked={checked}
-                  onclick={() => setOrchSubEffort(v)}
-                >
-                  {v.label}
-                </button>
-              {/each}
+          {#if orchSubEfforts.length >= 2 && orchSubEffort}
+            <div class="mpm-orch-effort">
+              <div class="mpm-orch-effort-hdr">
+                <span class="mpm-orch-effort-label">Effort</span>
+                <span class="mpm-effort-val">{orchSubEffort.label}</span>
+              </div>
+              <div
+                class="mpm-slider-track"
+                role="radiogroup"
+                aria-label="Sub-agent effort"
+                tabindex="-1"
+                onkeydown={(e) =>
+                  handleSliderKeydown(
+                    e,
+                    orchSubEfforts,
+                    orchSubEffortIndex,
+                    setOrchSubEffort,
+                    orchSubEffortStopEls
+                  )}
+              >
+                <div class="mpm-slider-fill" style:width={orchSubSliderFillWidth}></div>
+                <div class="mpm-slider-stops">
+                  {#each orchSubEfforts as opt, idx (opt.id)}
+                    {@const checked = opt.id === orchSubEffort.id}
+                    <button
+                      type="button"
+                      class="mpm-stop"
+                      class:active={checked}
+                      role="radio"
+                      aria-checked={checked}
+                      aria-label={`Sub-agent ${opt.label} effort`}
+                      tabindex={idx === orchSubEffortIndex ? 0 : -1}
+                      title={opt.label}
+                      bind:this={orchSubEffortStopEls[idx]}
+                      onclick={() => setOrchSubEffort(opt)}
+                    >
+                      <span class="mpm-dot" class:active={checked}></span>
+                    </button>
+                  {/each}
+                </div>
+              </div>
             </div>
           {/if}
         </div>
@@ -1414,8 +1524,12 @@
     background: var(--bg-surface-hover);
   }
 
+  .mpm-orch-opt:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: -2px;
+  }
+
   .mpm-orch-opt.active {
-    background: var(--bg-surface-hover);
     color: var(--text-strong);
     font-weight: 500;
   }
@@ -1426,38 +1540,24 @@
     white-space: nowrap;
   }
 
-  .mpm-orch-efforts {
+  .mpm-orch-effort {
     display: flex;
-    flex-wrap: wrap;
-    gap: 4px;
-    padding: 2px 4px 0;
+    flex-direction: column;
+    gap: 6px;
+    padding: 4px 4px 2px;
   }
 
-  .mpm-effort-pill {
-    padding: 3px 8px;
-    border-radius: 999px;
-    border: 1px solid var(--border-subtle);
-    background: transparent;
-    color: var(--text-secondary);
-    font-size: 11px;
-    font-family: inherit;
-    cursor: pointer;
-    transition:
-      background var(--dur-fast, 100ms) var(--ease-out, ease),
-      border-color var(--dur-fast, 100ms) var(--ease-out, ease),
-      color var(--dur-fast, 100ms) var(--ease-out, ease);
+  .mpm-orch-effort-hdr {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 12px;
+    padding: 0 2px;
   }
 
-  .mpm-effort-pill:hover {
-    background: var(--bg-surface-hover);
-    color: var(--text-primary);
-  }
-
-  .mpm-effort-pill.active {
-    background: var(--accent-soft, var(--bg-surface-hover));
-    border-color: var(--accent);
-    color: var(--text-strong);
-    font-weight: 500;
+  .mpm-orch-effort-label {
+    color: var(--text-muted);
   }
 
   @media (max-width: 640px) {
@@ -1479,6 +1579,7 @@
     .mpm-item,
     .mpm-row,
     .mpm-sub-item,
+    .mpm-orch-opt,
     .mpm-row :global(.mpm-row-caret),
     .mpm-slider-fill,
     .mpm-dot {
